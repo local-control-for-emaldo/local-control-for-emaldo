@@ -322,6 +322,20 @@ pub struct PolicyConfig {
     /// also covers the bleed, which no discharge clamp can stop.
     #[serde(default = "default_absolute_min")]
     pub absolute_min_percent: f64,
+
+    /// Emergency recharge: when the SoC sits *below* `absolute_min_percent`
+    /// (e.g. after a long outage, a recalibrated BMS, or a cold spell that ate
+    /// the reserve), charge back up to it at any price, capped by
+    /// `charge_limit_w`. This is a last-resort safety floor, not a planning
+    /// behaviour: the normal defend logic only *stops* discharge. Off by
+    /// default (0 = disabled) so a deliberate deep-discharge evening is not
+    /// turned into an expensive import.
+    #[serde(default)]
+    pub emergency_charge_enabled: bool,
+    /// Headroom above `absolute_min_percent` to recharge to, in percent
+    /// (default 1 %), so the cycle does not sit exactly on the line.
+    #[serde(default = "default_emergency_charge_margin")]
+    pub emergency_charge_margin_percent: f64,
     /// Charge power limit in watts (0 = vendor default / no policy limit).
     #[serde(default)]
     pub charge_limit_w: i32,
@@ -606,6 +620,10 @@ fn default_reserve() -> f64 {
 // housekeeping bleed at this bank's ~15 kWh), so the defence has room to act
 // and the reserve above it can still be planned with — the old 20% default
 // equalled the reserve, which left the Cost optimizer no room at all.
+fn default_emergency_charge_margin() -> f64 {
+    1.0
+}
+
 fn default_absolute_min() -> f64 {
     10.0
 }
@@ -634,6 +652,8 @@ fn default_watchdog() -> u64 {
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
+            emergency_charge_enabled: false,
+            emergency_charge_margin_percent: 1.0,
             enabled: true,
             mode: default_mode(),
             reserve_percent: default_reserve(),

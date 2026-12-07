@@ -655,6 +655,27 @@ fn defend_absolute_min(
     if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor || w > 0 {
         return (w, reason);
     }
+    // Emergency recharge (opt-in): below the absolute minimum, charge back up
+    // to it at any price instead of just holding. Capped by the charge limit
+    // and refused at/above the max SOC, so it can never overrun the pack; the
+    // rule repeats each tick until the target is met.
+    if p.emergency_charge_enabled
+        && st.battery.capacity_wh > 0.0
+        && st.battery.soc_percent < p.optimizer.max_soc_percent
+    {
+        let target = (floor + p.emergency_charge_margin_percent.max(0.0)).min(p.optimizer.max_soc_percent);
+        let need_wh = ((target - st.battery.soc_percent).max(0.0)) / 100.0 * st.battery.capacity_wh;
+        let cap_w = if p.charge_limit_w > 0 { p.charge_limit_w } else { 3000 };
+        let slot_w = (need_wh * 4.0).ceil() as i32; // Wh over 0.25 h -> W
+        let w = slot_w.clamp(1, cap_w);
+        return (
+            w,
+            format!(
+                "absolute-min emergency recharge: soc={:.1}% < {floor:.0}%, charging +{w}W to {target:.1}% (was: {reason})",
+                st.battery.soc_percent
+            ),
+        );
+    }
     let bleed = if p.optimizer.self_consumption_w > 0.0 {
         p.optimizer.self_consumption_w
     } else {
@@ -723,6 +744,9 @@ fn plain_summary(
             "The plan expected no sun, but the PV is producing: the inverters stay on and store the surplus ({}).",
             power(setpoint_w)
         );
+    }
+    if reason.starts_with("absolute-min emergency recharge") {
+        return format!("Battery is below its protected minimum ({soc:.0}%) — charging at any price back up to the minimum.");
     }
     if reason.starts_with("absolute-min defence") {
         return format!(
@@ -1526,6 +1550,26 @@ mod tests {
         let mut c2 = cfg_with("idle");
         c2.optimizer.self_consumption_w = 250.0;
         assert_eq!(defend_absolute_min(&c2, &state_with_battery(8.0), 170.0, 0, "idle".into()).0, 250);
+    }
+
+    #[test]
+    fn emergency_charge_refills_to_the_absolute_min() {
+        let mut c = cfg_with("idle"); // absolute_min 10, margin 1, charge cap 3000
+        // Off by default: below the floor it only holds.
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 0, "idle".into());
+        assert_eq!(w, 170);
+        // Enabled: charges toward floor + margin (11 %) instead of holding.
+        c.emergency_charge_enabled = true;
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 0, "idle".into());
+        assert!(w > 0 && w <= c.charge_limit_w, "w={w}");
+        assert!(r.contains("emergency recharge"), "{r}");
+        // (11-6)% of 15 kWh = 750 Wh over a 0.25 h slot = 3000 W, at the cap
+        // (the test config caps charging at 2000 W).
+        assert_eq!(w, c.charge_limit_w);
+        // At/above the floor nothing happens; a charging setpoint is left alone.
+        assert_eq!(defend_absolute_min(&c, &state_with_battery(11.0), 170.0, 0, "idle".into()).0, 0);
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 3000, "charge".into());
+        assert_eq!((w, r.as_str()), (3000, "charge"));
     }
 
     #[test]

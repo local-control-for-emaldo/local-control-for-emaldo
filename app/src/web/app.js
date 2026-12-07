@@ -1558,6 +1558,8 @@ function fillSettingsFields(CFG) {
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
   $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  if ($("cfg_emerg")) $("cfg_emerg").checked = !!po.emergency_charge_enabled;
+  if ($("cfg_emerg_margin")) $("cfg_emerg_margin").value = po.emergency_charge_margin_percent ?? 1;
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
@@ -1739,6 +1741,10 @@ async function saveSettings() {
     display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
+  if ($("cfg_emerg")) {
+    c.policy.emergency_charge_enabled = $("cfg_emerg").checked;
+    c.policy.emergency_charge_margin_percent = Math.max(0, n("cfg_emerg_margin", 1));
+  }
   if ($("cfg_hist_raw")) {
     c.history = { raw_days: Math.max(1, n("cfg_hist_raw", 30)), rollup_days: Math.max(0, n("cfg_hist_rollup", 0)) };
   }
