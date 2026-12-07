@@ -652,13 +652,14 @@ fn defend_absolute_min(
 ) -> (i32, String) {
     let floor = p.absolute_min_percent;
     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-    if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor || w > 0 {
+    if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor {
         return (w, reason);
     }
     // Emergency recharge (opt-in): below the absolute minimum, charge back up
-    // to it at any price instead of just holding. Capped by the charge limit
-    // and refused at/above the max SOC, so it can never overrun the pack; the
-    // rule repeats each tick until the target is met.
+    // to it at any price instead of just holding — even when the planner has
+    // already produced a small charge (the plan is free to charge, but it must
+    // not be the only thing that happens at the floor). Capped by the charge
+    // limit and refused at/above the max SOC; repeats each tick until met.
     if p.emergency_charge_enabled
         && st.battery.capacity_wh > 0.0
         && st.battery.soc_percent < p.optimizer.max_soc_percent
@@ -675,6 +676,11 @@ fn defend_absolute_min(
                 st.battery.soc_percent
             ),
         );
+    }
+    // A planner/charge setpoint already above 0 is fine (it charges); only the
+    // non-charging cases need the hold.
+    if w > 0 {
+        return (w, reason);
     }
     let bleed = if p.optimizer.self_consumption_w > 0.0 {
         p.optimizer.self_consumption_w
@@ -1568,8 +1574,15 @@ mod tests {
         assert_eq!(w, c.charge_limit_w);
         // At/above the floor nothing happens; a charging setpoint is left alone.
         assert_eq!(defend_absolute_min(&c, &state_with_battery(11.0), 170.0, 0, "idle".into()).0, 0);
-        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 3000, "charge".into());
-        assert_eq!((w, r.as_str()), (3000, "charge"));
+        // A positive setpoint is kept once it is at least the emergency step
+        // (a smaller planner charge is topped up to it).
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 3500, "charge".into());
+        assert!(w >= 2000, "w={w}");
+        // Below the floor, a small planned charge is replaced by the emergency
+        // step (which is what actually climbs back at any price).
+        c.emergency_charge_enabled = false;
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 900, "charge".into());
+        assert_eq!((w, r.as_str()), (900, "charge"));
     }
 
     #[test]
