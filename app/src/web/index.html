@@ -186,6 +186,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   .side-tree { flex:none; position:static; margin-bottom:0; max-height:38vh; overflow-y:auto; }
 }
 
+/* Batteries tab: one tile per cell, the highest and lowest marked. */
+.cells { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; margin:8px 0; }
+.cell { background:#061018; border:1px solid var(--line); border-radius:6px; padding:4px 2px; text-align:center; font-size:12px; }
+.cell small { display:block; color:var(--mut); font-size:10px; }
+.cell.high { border-color:var(--load); color:var(--load); }
+.cell.low { border-color:var(--grid); color:var(--grid); }
+@media (max-width:640px) { .cells { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+
 /* Hardware tab. Wide tables scroll inside their card. */
 .meter { margin:6px 0 10px; }
 .meter .kv { border:0; padding:0 0 3px; }
@@ -203,6 +211,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <h1>Local control for Emaldo</h1>
   <nav id="nav">
     <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="batteries" data-pane="batteries">Batteries</button>
     <button data-tab="history" data-pane="history">History</button>
     <button data-tab="plan" data-pane="plan">Plan</button>
     <button data-tab="schedule" data-pane="schedule">Schedule</button>
@@ -324,6 +333,19 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div id="d_sources" class="small"></div>
   </div>
   <p data-pane="bridge" data-admin><button id="refresh" class="primary">Refresh from module</button> <span id="refresh-msg" class="muted small"></span></p>
+</section>
+
+<!-- ------------------------------------------------------------ batteries -->
+<section id="batteries" hidden>
+  <div class="card">
+    <h2>Balance</h2>
+    <div id="bal_summary"></div>
+    <p class="small" id="bal_full"></p>
+    <p class="muted small">Balancing between cells is done by each pack's own electronics; this program cannot command it.
+      What it can do is let the battery reach 100 % now and then. With this kind of cell, differences are hard to
+      see in the middle of the range and show clearly only near full or near empty.</p>
+  </div>
+  <div id="bal_packs"></div>
 </section>
 
 <!-- ------------------------------------------------------------ history -->

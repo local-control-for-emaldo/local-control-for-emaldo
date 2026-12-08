@@ -660,3 +660,15 @@ For keeping the battery charged (backup power) more than for the last cent
 
 Raise the reserve to hold more at all times. Backup power needs the inverters
 on, so consider turning "Sleep when idle" off.
+
+## Batteries tab and balance
+
+Shows every pack's readings, all cell voltages and temperature sensors (from the
+CAN reports the driver already polls) and the differences between packs.
+
+The driver cannot command balancing: its only control frame to a pack closes
+the charge MOS. Balancing is left to the packs' own electronics. What the
+settings can offer is the periodic full charge (`full_charge_interval_days`,
+default 14), which is disabled while the hard maximum is below 99 %. To use it,
+raise the hard maximum to 100 % and keep the everyday maximum (Settings →
+Planner, "max charge to SOC") where you want it.

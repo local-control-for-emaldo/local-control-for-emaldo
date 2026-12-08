@@ -399,6 +399,8 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         charge_mos_open: bak.charge_mos_open(),
         charging: bak.charging(),
         last_seen: crate::telemetry::now_unix(),
+        temps_c: bak.temps_c,
+        cells_mv: bak.cells_mv,
     })
 }
 
@@ -651,6 +653,8 @@ mod tests {
         assert_eq!(b.cabinet, 1);
         assert_eq!(b.position, 2);
         assert_eq!(b.cell_count, 16);
+        assert_eq!((b.cells_mv.len(), b.temps_c.len()), (16, 6));
+        assert_eq!(b.cells_mv.iter().min(), Some(&b.cell_min_mv));
         assert_eq!(b.cell_min_mv, 0x0cda);
         assert_eq!(b.cell_max_mv, 0x0ce0);
         assert_eq!(b.cell_avg_mv, 3293);
@@ -709,6 +713,7 @@ mod tests {
             charge_mos_open: false,
             charging: false,
             last_seen: 0,
+            ..Default::default()
         };
         let packs = vec![
             mk(1, 56, 9875, 52270, -6420),

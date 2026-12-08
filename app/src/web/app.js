@@ -207,6 +207,81 @@ function wireUsers() {
   });
 }
 
+// ---------------------------------------------------------------- batteries
+
+// The hard maximum decides whether a full charge can ever happen.
+let hardMaxSoc = null;
+
+async function openBatteries() {
+  renderBatteries(snap);
+  const [limits] = await Promise.all([call("/api/v1/hardlimits"), CFG ? null : loadConfig()]);
+  if (limits.ok && limits.j && limits.j.limits) hardMaxSoc = limits.j.limits.max_soc_percent;
+  renderBatteries(snap);
+}
+
+const packName = (p) => p.cabinet + "." + p.position;
+const spread = (values) => Math.max(...values) - Math.min(...values);
+
+/// Whether and when the periodic full charge, the balancing opportunity, runs.
+function fullChargeText(now) {
+  const op = (CFG && CFG.policy && CFG.policy.optimizer) || null;
+  if (hardMaxSoc === null || !op) return "";
+  if (hardMaxSoc < 99) {
+    return "Periodic full charge: OFF. Your hard limit stops charging at " + hardMaxSoc +
+      " %, so the battery never reaches the top where cells balance (Settings → Battery → Hard safety limits).";
+  }
+  if (!op.full_charge_interval_days) return "Periodic full charge: off in the configuration.";
+  const due = (op.full_charge_last || 0) + op.full_charge_interval_days * 86400;
+  const when = !op.full_charge_last ? "counting from now" : due <= now ? "due now" : "next from " + new Date(due * 1000).toLocaleDateString();
+  return "Periodic full charge: every " + op.full_charge_interval_days + " days, " + when + ".";
+}
+
+function packCard(p, now) {
+  const cells = p.cells_mv || [];
+  const high = Math.max(...cells), low = Math.min(...cells);
+  const tile = (mv, i) => {
+    const mark = high === low ? "" : mv === high ? " high" : mv === low ? " low" : "";
+    return `<div class="cell${mark}"><small>${i + 1}</small>${(mv / 1000).toFixed(3)}</div>`;
+  };
+  const volts = p.voltage_mv / 1000, amps = p.current_ma / 1000;
+  const rows = [
+    ["State of charge", p.soc_percent + " %"],
+    ["Health", p.health_percent + " %"],
+    ["Voltage / current", volts.toFixed(2) + " V · " + amps.toFixed(1) + " A"],
+    ["Power (+ = charging)", Math.round(volts * amps) + " W"],
+    ["Capacity", (p.full_charge / 100).toFixed(1) + " Ah"],
+    ["Charge cycles", p.discharges],
+    ["Cells lowest / average / highest", p.cell_min_mv + " / " + p.cell_avg_mv + " / " + p.cell_max_mv + " mV"],
+    ["Cell difference", (p.cell_max_mv - p.cell_min_mv) + " mV"],
+    ["Temperatures", (p.temps_c || []).map((c) => c.toFixed(0) + " °C").join(" · ")],
+    ["Charge path", p.charge_mos_open ? "open (will not charge)" : "closed"],
+    ["Last reading", Math.max(0, Math.round(now - p.last_seen)) + " s ago"],
+  ];
+  return `<div class="card"><h2>Battery ${esc(packName(p))}</h2>` +
+    `<div class="soc-bar"><span style="width:${Number(p.soc_percent)}%"></span></div>` +
+    rows.map(([k, v]) => `<div class="kv"><span class="muted">${esc(k)}</span><b>${esc(v)}</b></div>`).join("") +
+    `<div class="cells">${cells.map(tile).join("")}</div></div>`;
+}
+
+function renderBatteries(st) {
+  const packs = (st && st.can && st.can.batteries) || [];
+  const now = Date.now() / 1000;
+  $("bal_full").textContent = fullChargeText(now);
+  if (!packs.length) {
+    $("bal_summary").innerHTML = '<span class="muted">No battery packs have reported yet.</span>';
+    $("bal_packs").innerHTML = "";
+    return;
+  }
+  const worst = packs.reduce((a, b) => (b.cell_max_mv - b.cell_min_mv > a.cell_max_mv - a.cell_min_mv ? b : a));
+  $("bal_summary").innerHTML = kv([
+    ["Difference in charge between batteries", spread(packs.map((p) => p.soc_percent)) + " % points"],
+    ["Difference in voltage between batteries", (spread(packs.map((p) => p.voltage_mv)) / 1000).toFixed(2) + " V"],
+    ["Difference in current between batteries", (spread(packs.map((p) => p.current_ma)) / 1000).toFixed(1) + " A"],
+    ["Largest cell difference", (worst.cell_max_mv - worst.cell_min_mv) + " mV (battery " + packName(worst) + ")"],
+  ]);
+  $("bal_packs").innerHTML = packs.map((p) => packCard(p, now)).join("");
+}
+
 // ---------------------------------------------------------------- side tree
 // Settings and System show one page at a time. A page is any element with
 // data-node="Group|Name"; the tree is built from those that apply to this role,
@@ -439,7 +514,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "schedule", "settings", "hardware", "system", "logs"]
+  ["setup", "login", "overview", "batteries", "history", "plan", "schedule", "settings", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -504,7 +579,8 @@ function applyRolePanes() {
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
     // Every tab exists in both roles except the raw log view, which reads
     // the bridge's log file.
-    b.hidden = b.dataset.tab === "logs" && ROLE !== "bridge";
+    // The per-pack view reads the driver's own CAN telemetry.
+    b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") || (b.dataset.tab === "batteries" && ROLE !== "driver");
   });
 }
 
@@ -910,6 +986,7 @@ function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
   window.LASTSTATE = st;
+  if (!$("batteries").hidden) renderBatteries(st);
   const pv   = (st.pv && st.pv.power_w) || 0;
   const grid = (st.grid && st.grid.net_w) || 0;
   const bat  = st.battery.power_w || 0;
@@ -2704,6 +2781,7 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   if (b.dataset.tab === "system") { if (ROLE === "bridge") loadSystem(); }
   if (b.dataset.tab === "logs") loadLogs();
   if (b.dataset.tab === "plan") loadStatus();
+  if (b.dataset.tab === "batteries") openBatteries();
   if (b.dataset.tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
   if (b.dataset.tab === "hardware") startHardware();
   if (TREE_SECTIONS.includes(b.dataset.tab)) showTreePage(b.dataset.tab);
