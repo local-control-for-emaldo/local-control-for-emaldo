@@ -217,6 +217,55 @@ pub fn prune_cache(dir: &Path, area: &str, today: &str, keep_days: u64) {
 /// long, so looking back does not fetch the same days again after each refresh.
 pub const HISTORY_DAYS: u64 = 31;
 
+/// Nord Pool's own rate (units of `currency` per EUR) in a day response.
+pub fn parse_rate(body: &str) -> Option<f64> {
+    let reply: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    reply["exchangeRate"].as_f64().filter(|r| r.is_finite() && *r > 0.0)
+}
+
+/// Exchange rate per delivery date, from Nord Pool. A published day keeps its
+/// rate, so each is asked for once and remembered.
+pub fn day_rates(
+    dir: &Path,
+    area: &str,
+    currency: &str,
+    dates: &[String],
+    mut fetcher: impl FnMut(&str) -> Result<String, String>,
+) -> std::collections::BTreeMap<String, f64> {
+    let path = dir.join(format!("rates-{currency}.json"));
+    let mut known: std::collections::BTreeMap<String, f64> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    for date in dates {
+        if known.contains_key(date) {
+            continue;
+        }
+        let url = build_url(area, date, currency);
+        if let Some(rate) = fetcher(&url).ok().as_deref().and_then(parse_rate) {
+            known.insert(date.clone(), rate);
+            changed = true;
+        }
+    }
+    // ISO dates sort by age, so the first entries are the oldest.
+    while known.len() > 2 * HISTORY_DAYS as usize {
+        known.pop_first();
+    }
+    if changed {
+        if let Err(e) = store_rates(&path, &known) {
+            eprintln!("prices: cannot save {}: {e}", path.display());
+        }
+    }
+    known
+}
+
+fn store_rates(path: &Path, rates: &std::collections::BTreeMap<String, f64>) -> std::io::Result<()> {
+    let partial = path.with_extension("json.tmp");
+    std::fs::write(&partial, serde_json::to_string(rates)?)?;
+    std::fs::rename(partial, path)
+}
+
 /// A published day never changes, so the cache is preferred over the API.
 fn published_day(
     dir: &Path,
@@ -542,6 +591,27 @@ mod tests {
             Err("offline".into())
         });
         assert_eq!(again.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_rates_are_asked_for_once() {
+        let dir = std::env::temp_dir().join(format!("lce-rates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dates = ["2026-12-07".to_string(), "2026-12-08".to_string()];
+        let rates = day_rates(&dir, "SE4", "SEK", &dates, |url| {
+            assert!(url.contains("currency=SEK"), "{url}");
+            if url.contains("2026-12-07") {
+                Ok(r#"{"exchangeRate":11.25}"#.into())
+            } else {
+                Ok("2".into()) // what the API sends for an unpublished day
+            }
+        });
+        assert_eq!(rates.get("2026-12-07"), Some(&11.25));
+        assert_eq!(rates.len(), 1);
+        let again = day_rates(&dir, "SE4", "SEK", &dates[..1], |_| unreachable!());
+        assert_eq!(again, rates);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

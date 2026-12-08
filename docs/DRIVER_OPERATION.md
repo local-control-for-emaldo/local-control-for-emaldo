@@ -480,9 +480,11 @@ it is at or below `policy.absolute_min_percent`, whatever the price:
   per slot, at most 31 days. Missing days are fetched from Nord Pool once and
   kept, so price day files are retained at least 31 days even if
   `paths.price_cache_days` is lower. Past buying prices use today's tariff.
-- The page shows kronor. The browser fetches the EUR/SEK rate from
-  `api.frankfurter.dev`; without it the page shows EUR. The planner, the stored
-  settings, logs, MQTT and the e-ink panel stay in EUR.
+- Settings, "Show prices in" (`prices.display_currency`): SEK or EUR; unset means
+  SEK in Swedish areas. Display only. `prices.currency` stays the planner's.
+- SEK uses Nord Pool's own exchange rate for each delivery day, remembered in
+  `rates-SEK.json` next to the price files. Without a rate the page shows EUR.
+  Stored settings, logs, MQTT and the e-ink panel stay in EUR.
 
 ## Main fuse guard
 

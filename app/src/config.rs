@@ -698,10 +698,27 @@ pub struct PricesConfig {
     /// Nordpool delivery area, e.g. "SE4".
     pub area: String,
     pub currency: String,
+    /// Currency the web UI shows prices in: "EUR", "SEK", or empty to choose by
+    /// area. Display only; `currency` above is what the planner calculates in.
+    pub display_currency: String,
     /// Local UTC offset in seconds used to key delivery days (+3600 = CET/WET+1).
     pub tz_offset_secs: i64,
     /// Background refresh interval (seconds); day-ahead changes once a day.
     pub refresh_secs: u64,
+}
+
+impl PricesConfig {
+    /// The currency to show. Conversion is only offered from a EUR market.
+    pub fn shown_currency(&self) -> &str {
+        if self.currency != "EUR" {
+            return &self.currency;
+        }
+        match self.display_currency.as_str() {
+            "SEK" => "SEK",
+            "" if self.area.starts_with("SE") => "SEK",
+            _ => "EUR",
+        }
+    }
 }
 
 impl Default for PricesConfig {
@@ -710,6 +727,7 @@ impl Default for PricesConfig {
             enabled: false,
             area: "SE4".into(),
             currency: "EUR".into(),
+            display_currency: String::new(),
             tz_offset_secs: 3600,
             refresh_secs: 6 * 3600,
         }

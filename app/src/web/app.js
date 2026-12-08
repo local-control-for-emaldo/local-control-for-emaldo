@@ -285,45 +285,41 @@ function applyRolePanes() {
 }
 
 // ---------------------------------------------------------------- currency
-// The driver and the planner work in the market's currency (EUR). The page
-// shows kronor, converted here with the European Central Bank's rate as served
-// by frankfurter.dev. Only the browser asks, and sends nothing about the site.
+// The planner works in the market currency (EUR). The page can show kronor
+// instead, using Nord Pool's rate for each delivery day as the driver reports
+// it. The choice is the "Show prices in" setting.
 
-const FX_URL = "https://api.frankfurter.dev/v2/rate/EUR/SEK";
-const FX_KEY = "lce.eur_sek";
-const FX_MAX_AGE_MS = 6 * 3600 * 1000;
-const FX_RETRY_MS = 5 * 60 * 1000;
-let FX = readStoredRate();
+const RATE_MAX_AGE_MS = 15 * 60 * 1000;
+const RATE_RETRY_MS = 60 * 1000;
+// currency: what to show; rate: shown units per market unit, for today.
+let FX = { currency: null, rate: null, at: 0 };
 let fxTriedAt = 0;
 
-function validRate(v) {
-  return !!v && typeof v.rate === "number" && v.rate > 0 && isFinite(v.rate);
+// The newest day's rate that is not in the future, else any known one.
+function currentRate(slots, now) {
+  const known = slots.filter((s) => s.rate > 0);
+  const started = known.filter((s) => s.start <= now);
+  const pick = started.length ? started[started.length - 1] : known[0];
+  return pick ? pick.rate : null;
 }
 
-function readStoredRate() {
-  try {
-    const v = JSON.parse(localStorage.getItem(FX_KEY));
-    return validRate(v) ? v : null;
-  } catch (e) {
-    return null; // storage blocked or damaged: fetch again
-  }
-}
-
-// A rate that cannot be refreshed stays in use; its date is shown.
 async function refreshRate() {
   const now = Date.now();
-  if ((FX && now - FX.at < FX_MAX_AGE_MS) || now - fxTriedAt < FX_RETRY_MS) return;
+  if (now - FX.at < RATE_MAX_AGE_MS || now - fxTriedAt < RATE_RETRY_MS) return;
   fxTriedAt = now;
-  try {
-    const reply = await fetch(FX_URL, { credentials: "omit", referrerPolicy: "no-referrer" });
-    const body = await reply.json();
-    if (!reply.ok || !validRate(body)) throw new Error("no rate in the reply");
-    FX = { rate: body.rate, date: String(body.date || ""), at: now };
-    localStorage.setItem(FX_KEY, JSON.stringify(FX));
-    refreshPriceTexts();
-  } catch (e) {
-    console.warn("exchange rate:", e);
-  }
+  const seconds = Math.floor(now / 1000);
+  const r = await call("/api/v1/prices/range?from=" + (seconds - 86400) + "&to=" + (seconds + 900));
+  if (!r.ok || !r.j || !r.j.display_currency) return;
+  const rate = currentRate(r.j.slots || [], seconds);
+  FX = { currency: r.j.display_currency, rate, at: rate === null ? 0 : now };
+  refreshPriceTexts();
+}
+
+// Asks again right away, after the setting changed.
+function resetRate() {
+  FX = { currency: null, rate: null, at: 0 };
+  fxTriedAt = 0;
+  refreshRate();
 }
 
 function marketCurrency() {
@@ -331,15 +327,17 @@ function marketCurrency() {
   return (p && p.currency) || "EUR";
 }
 
-// Kronor per unit of the market currency, or null when unknown.
-function sekPerUnit() {
-  const currency = marketCurrency();
-  if (currency === "SEK") return 1;
-  return currency === "EUR" && FX ? FX.rate : null;
+// Whether amounts are converted; false while no rate is known.
+function converting() {
+  return FX.rate !== null && FX.currency !== marketCurrency();
 }
 
-function priceUnit() { return sekPerUnit() === null ? marketCurrency() : "kr"; }
-function toShownPrice(value) { const r = sekPerUnit(); return r === null ? value : value * r; }
+function priceUnit() {
+  const currency = converting() ? FX.currency : marketCurrency();
+  return currency === "SEK" ? "kr" : currency;
+}
+// `rate` is the delivery day's own rate when the caller has it.
+function toShownPrice(value, rate) { return converting() ? value * (rate || FX.rate) : value; }
 function fmtPrice(value) { return toShownPrice(value).toFixed(2) + " " + priceUnit() + "/kWh"; }
 function fmtMoney(value) { return value == null ? "?" : toShownPrice(value).toFixed(2) + " " + priceUnit(); }
 
@@ -348,11 +346,13 @@ function convertEurText(text, rate) {
   if (!rate) return text;
   return String(text).replace(/(-?\d+(?:\.\d+)?) EUR\b(?!\/MWh)/g, (all, n) => (n * rate).toFixed(2) + " kr");
 }
-function localPriceText(text) { return convertEurText(text, marketCurrency() === "EUR" && FX ? FX.rate : null); }
+function localPriceText(text) {
+  return convertEurText(text, converting() && FX.currency === "SEK" && marketCurrency() === "EUR" ? FX.rate : null);
+}
 
 function exchangeNote() {
-  if (marketCurrency() === "SEK") return "market prices in kr";
-  return FX ? "1 EUR = " + FX.rate.toFixed(2) + " kr (" + FX.date + ")" : "exchange rate unavailable, showing " + marketCurrency();
+  if (converting()) return "Nord Pool rate: 1 " + marketCurrency() + " = " + FX.rate.toFixed(2) + " " + priceUnit();
+  return FX.currency && FX.currency !== marketCurrency() ? "no exchange rate yet, showing " + marketCurrency() : "prices in " + priceUnit();
 }
 
 // The settings are stored in EUR; show what each one is in kronor.
@@ -372,7 +372,7 @@ function updateKrHints() {
       input.addEventListener("input", updateKrHints);
     }
     const value = parseFloat(input.value);
-    hint.textContent = FX && isFinite(value) ? "≈ " + (value * FX.rate).toFixed(3) + " kr/kWh" : "";
+    hint.textContent = converting() && isFinite(value) ? "≈ " + (value * FX.rate).toFixed(3) + " " + priceUnit() + "/kWh" : "";
   }
 }
 
@@ -1004,7 +1004,7 @@ function bucketSamples(samples, step, from, until) {
 // Published prices where there are any; the plan fills in the rest.
 function planPrices(published, plan, from, to) {
   const byStart = new Map(plan.map((s) => [s.start, { t: s.start, price: s.price, estimated: !!s.estimated }]));
-  for (const p of published) byStart.set(p.start, { t: p.start, price: p.import, estimated: false });
+  for (const p of published) byStart.set(p.start, { t: p.start, price: p.import, rate: p.rate, estimated: false });
   return Array.from(byStart.values()).filter((p) => p.t >= from && p.t < to).sort((a, b) => a.t - b.t);
 }
 
@@ -1093,7 +1093,7 @@ function renderPlanner(st) {
   const prices = lst && lst.prices;
   const days = PLANHIST.days;
   const [from, to] = planWindow(days, now, hasTomorrowPrices(prices, now));
-  const key = [from, to, Math.floor(now / 900)].join(":");
+  const key = [from, to, Math.floor(now / 900), FX.currency].join(":");
   if (PLANHIST.key !== key) loadPlanHistory(key, from, to);
 
   const step = days > 4 ? 3600 : 900;
@@ -1109,7 +1109,7 @@ function renderPlanner(st) {
   const x = (t) => padL + ((t - from) / (to - from)) * (W - 2 * padL);
   const width = (secs) => Math.max(1, x(from + secs) - x(from));
 
-  const shown = line.map((p) => toShownPrice(p.price));
+  const shown = line.map((p) => toShownPrice(p.price, p.rate));
   let pmin = shown.length ? Math.min(...shown) : 0, pmax = shown.length ? Math.max(...shown) : 1;
   if (pmax === pmin) pmax = pmin + 0.01;
   const pvmax = Math.max(1, ...past.map((b) => b.pv), ...planned.map((s) => s.pv_w || 0));
@@ -1148,7 +1148,7 @@ function renderPlanner(st) {
   planned.forEach((s) => { g += bar(s.start, 900, s.power_w || 0, 0.85); });
 
   // Estimated prices (not yet published) are dotted.
-  const asPoint = (p) => ({ t: p.t, v: toShownPrice(p.price) });
+  const asPoint = (p) => ({ t: p.t, v: toShownPrice(p.price, p.rate) });
   const priceStyle = 'stroke="var(--grid)" stroke-width="2" opacity="0.9"';
   g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
   g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
@@ -1762,7 +1762,10 @@ function fillSettingsFields(CFG) {
   $("cfg_mqtt_dprefix").value = m.discovery_prefix || "homeassistant";
   $("cfg_prices_enabled").value = String(!!pr.enabled);
   $("cfg_prices_area").value = pr.area || "";
-  $("cfg_prices_currency").value = pr.currency || "EUR";
+  // Empty means "by area"; show what that amounts to.
+  const shownCurrency = pr.display_currency || ((pr.area || "").startsWith("SE") ? "SEK" : "EUR");
+  $("cfg_prices_display").value = shownCurrency;
+  if (FX.currency && FX.currency !== shownCurrency) resetRate(); // changed elsewhere
   $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
   $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
   $("cfg_solar_enabled").value = String(!!so.enabled);
@@ -1901,7 +1904,7 @@ async function saveSettings() {
   });
   c.prices = Object.assign(c.prices || {}, {
     enabled: b("cfg_prices_enabled"), area: $("cfg_prices_area").value,
-    currency: $("cfg_prices_currency").value, tz_offset_secs: n("cfg_prices_tz", 3600),
+    display_currency: $("cfg_prices_display").value, tz_offset_secs: n("cfg_prices_tz", 3600),
     refresh_secs: n("cfg_prices_refresh", 21600),
   });
   const so = c.solar || {};
@@ -1966,7 +1969,7 @@ async function saveSettings() {
   const r = await call("/api/v1/config", { config: c });
   const j = r.j || {};
   msg("cfg_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
-  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); }
+  if (r.ok) { CFG = j; $("s_cfg").textContent = JSON.stringify(j, null, 2); resetRate(); }
 }
 
 // Country presets, mirroring TariffConfig::preset_values() in tariff.rs.
