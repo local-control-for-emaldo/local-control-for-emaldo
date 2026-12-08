@@ -609,6 +609,7 @@ function renderDriverState(st) {
   $("power").innerHTML = kv([
     ["solar", fmtkW(pv)], ["grid", fmtkW(grid) + (grid > 0 ? " import" : grid < 0 ? " export" : "")],
     ["battery", fmtkW(bat)], ["load", fmtkW(load)],
+    ["external solar", extPvPower(st.external_pv)],
     ["updated", new Date((st.updated_at || 0) * 1000).toLocaleTimeString()],
   ]);
   const pol = st.policy || {};
@@ -689,6 +690,15 @@ function fuseText(f) {
   const phases = f.phase_a.map((a, i) => "L" + (i + 1) + " " + a.toFixed(1)).join(" · ");
   return "Main fuse protection: " + phases + " A (limit " + f.limit_a.toFixed(1) + " A)"
     + (f.limiting ? " — limiting charging now" : "");
+}
+
+// The external inverter's reading for the Overview power card. Kept apart from
+// "solar" (the battery's own PV input) because it is not part of those figures.
+// Undefined, which hides the row, when no inverter is configured.
+function extPvPower(e) {
+  if (!e || !e.enabled) return undefined;
+  if (!e.connected) return "not connected";
+  return fmtkW(e.ac_power_w) + " · " + e.status;
 }
 
 // One line about the external solar inverter; empty when it is not in use.
