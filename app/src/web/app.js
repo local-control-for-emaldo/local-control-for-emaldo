@@ -31,6 +31,109 @@ let planAppying = false;
 const app = {};
 let CFG = null;
 
+// ---------------------------------------------------------------- hard limits and updates
+
+const HL_FIELDS = [
+  ["hl_min", "min_soc_percent", "minimum level", "%"],
+  ["hl_max", "max_soc_percent", "maximum level", "%"],
+  ["hl_load", "max_fuse_load_percent", "maximum fuse load", "%"],
+  ["hl_fuse", "max_main_fuse_a", "largest main fuse", "A"],
+  ["hl_power", "max_power_w", "maximum power", "W"],
+];
+
+function showHardLimits(view) {
+  HL_FIELDS.forEach(([id, key]) => { $(id).value = view.limits[key]; });
+  $("hl_fault").hidden = !view.fault;
+  $("hl_fault").textContent = view.fault ? view.fault + " — charging and discharging are blocked." : "";
+}
+
+async function loadHardLimits() {
+  const r = await call("api/v1/hardlimits");
+  if (r.ok && r.j) showHardLimits(r.j);
+}
+
+function closeHardLimitConfirm() {
+  $("hl_confirm").hidden = true;
+  $("hl_code_in").value = "";
+  $("hl_pw2").value = "";
+}
+
+async function reviewHardLimits() {
+  closeHardLimitConfirm();
+  const limits = {};
+  for (const [id, key, name] of HL_FIELDS) {
+    if ($(id).value.trim() === "") return msg("hl_msg", "Fill in the " + name + ".", "err");
+    limits[key] = Number($(id).value);
+  }
+  const r = await call("api/v1/hardlimits/propose", { password: $("hl_pw").value, limits });
+  $("hl_pw").value = "";
+  if (!r.ok) return msg("hl_msg", (r.j && r.j.error) || "Not accepted.", "err");
+  const changes = HL_FIELDS.filter(([, key]) => r.j.current[key] !== r.j.proposed[key])
+    .map(([, key, name, unit]) => `${name}: ${r.j.current[key]} → ${r.j.proposed[key]} ${unit}`);
+  $("hl_changes").textContent = changes.length ? "Changes: " + changes.join("; ") : "No value differs.";
+  $("hl_code").textContent = r.j.code;
+  $("hl_confirm").hidden = false;
+  msg("hl_msg", "Nothing has changed yet.");
+}
+
+async function confirmHardLimits() {
+  const r = await call("api/v1/hardlimits/confirm",
+    { password: $("hl_pw2").value, code: $("hl_code_in").value.trim() });
+  if (!r.ok) return msg("hl_msg", (r.j && r.j.error) || "Not accepted.", "err");
+  closeHardLimitConfirm();
+  showHardLimits(r.j);
+  msg("hl_msg", "Hard limits changed.", "ok");
+}
+
+let latestVersion = null;
+
+function showUpdate(s) {
+  latestVersion = s.update_available ? s.latest : null;
+  $("up_state").innerHTML = kv([
+    ["installed version", s.current],
+    ["latest release", s.latest || (s.checked_at ? "–" : "not checked")],
+    ["access token", s.token_set ? "saved" : "not set"],
+  ]);
+  $("up_install").disabled = !(latestVersion && s.installable);
+  const blocked = latestVersion && !s.installable ? " (this run cannot install it)" : "";
+  msg("up_msg", s.message ? s.message + blocked : "");
+}
+
+async function loadUpdate() {
+  const r = await call("api/v1/update");
+  if (r.ok && r.j) showUpdate(r.j);
+}
+
+async function checkUpdate() {
+  msg("up_msg", "Checking…");
+  const r = await call("api/v1/update/check", {});
+  if (r.ok && r.j) showUpdate(r.j);
+  else msg("up_msg", "Check failed.", "err");
+}
+
+async function saveUpdateToken() {
+  const r = await call("api/v1/update/token", { password: $("up_pw").value, token: $("up_token").value });
+  if (!r.ok) return msg("up_msg", (r.j && r.j.error) || "Not saved.", "err");
+  $("up_pw").value = "";
+  $("up_token").value = "";
+  showUpdate(r.j);
+  msg("up_msg", "Token updated.", "ok");
+}
+
+async function installUpdate() {
+  if (!latestVersion) return;
+  if (!confirm("Install " + latestVersion + " and restart? Battery control pauses for a moment.")) return;
+  $("up_install").disabled = true;
+  msg("up_msg", "Downloading and checking…");
+  const r = await call("api/v1/update/install", { password: $("up_pw").value, version: latestVersion });
+  $("up_pw").value = "";
+  if (!r.ok) {
+    $("up_install").disabled = false;
+    return msg("up_msg", (r.j && r.j.error) || "Update failed.", "err");
+  }
+  msg("up_msg", r.j.message + " Reload this page in a minute.", "ok");
+}
+
 // ---------------------------------------------------------------- plumbing
 
 /// Raw fetch for both APIs: bridge answers `{ok}`, driver answers the object
@@ -1692,6 +1795,12 @@ function wireDriverSettings() {
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
   $("save-settings").addEventListener("click", saveSettings);
   $("reload-config").addEventListener("click", loadConfig);
+  $("hl_review").addEventListener("click", reviewHardLimits);
+  $("hl_apply").addEventListener("click", confirmHardLimits);
+  $("hl_cancel").addEventListener("click", closeHardLimitConfirm);
+  $("up_check").addEventListener("click", checkUpdate);
+  $("up_save_token").addEventListener("click", saveUpdateToken);
+  $("up_install").addEventListener("click", installUpdate);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
@@ -1895,7 +2004,7 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x === b); });
   show(b.dataset.tab);
   if (b.dataset.tab === "schedule") loadSchedule();
-  if (b.dataset.tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else loadConfig(); }
+  if (b.dataset.tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else { loadConfig(); loadHardLimits(); loadUpdate(); } }
   if (b.dataset.tab === "system") { if (ROLE === "bridge") loadSystem(); }
   if (b.dataset.tab === "logs") loadLogs();
   if (b.dataset.tab === "plan") loadStatus();

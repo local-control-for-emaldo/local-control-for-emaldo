@@ -16,6 +16,12 @@ roles** — it either keeps the vendor app and takes over its cloud, or it
 replaces the vendor app on the buses — plus shared reverse-engineering and
 test bench tooling. The roles differ in what they keep and what they give up.
 
+## This fork
+
+This is a private fork with added safety limits and web UI changes. Coming from
+the original project? Read **[First use of this fork](docs/FORK_FIRST_USE.md)**
+before installing anything.
+
 ## Documentation & screenshots
 
 Curious what this looks like before installing anything? The

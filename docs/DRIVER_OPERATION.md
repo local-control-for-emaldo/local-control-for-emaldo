@@ -485,3 +485,48 @@ apply without a restart. Modbus TCP has no login.
 Display only: the figures are not part of `telemetry.pv`, the derived house
 load, the PV forecast or the planner. The derived load (`pv + grid - battery`)
 therefore reads low while an AC-coupled inverter produces.
+
+## Hard safety limits
+
+`hardlimits.json`, next to the config file, holds limits that settings,
+schedules, MQTT and API commands and software updates cannot exceed. It is
+created on first start and never overwritten by an update.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `min_soc_percent` | 10 | no discharging at or below this level |
+| `max_soc_percent` | 95 | no charging at or above this level |
+| `max_fuse_load_percent` | 90 | highest fuse guard limit |
+| `max_main_fuse_a` | 20 | largest main fuse the settings may claim |
+| `max_power_w` | 10000 | charge and discharge ceiling |
+
+- Enforced in the policy engine and again in the register controller. Raw
+  writes to other registers (voltages, switches) are refused.
+- The fuse guard cannot be switched off.
+- Without battery data newer than 60 s, no charging or discharging is ordered.
+- An unreadable or invalid file blocks charging and discharging.
+- A maximum below 99 % disables the periodic full (balancing) charge.
+- Change them on the Settings page: password, review, then the shown code and
+  the password again. A hand edit takes effect after a restart. The replaced
+  file is kept as `hardlimits.json.<time>.bak`.
+
+Limits of the protection: the driver role only; solar charging on the DC side
+may not follow the setpoint; a program update replaces the code that enforces
+them.
+
+## Software update
+
+The Settings page compares the running version with the newest release of this
+fork and installs it on request (admin password required).
+
+- Needs a GitHub token saved on the page (for the owner, fine-grained with
+  read-only Contents access; see [First use](FORK_FIRST_USE.md)); it is stored in `update-token` (mode 0600).
+- Only the program file `lce` is replaced, never settings, limits, token, state
+  or unit files. The previous program goes to `backups/update-<time>/`.
+- The download is checked against the release's `SHA256SUMS` (this detects a
+  damaged download; releases are not signed).
+- If the new program does not report itself healthy within 3 minutes, a
+  systemd timer restores the previous one.
+- Publish a release with `app/deploy/release.sh` after raising the version in
+  `app/Cargo.toml`.
+

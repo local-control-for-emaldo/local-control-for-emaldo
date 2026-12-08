@@ -103,8 +103,14 @@ fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32) -> i32 {
     let headroom_per_phase = (0..PHASES)
         .map(|i| {
             let volts = st.meter.voltage_v[i];
-            let direction = if st.meter.power_w[i] < 0 { -1.0 } else { 1.0 };
-            volts * (cfg.limit_a() - direction * st.meter.current_a[i])
+            let exported_w = f64::from(-st.meter.power_w[i].min(0));
+            if exported_w > 0.0 {
+                // The measured current also holds reactive current, which
+                // charging would not cancel.
+                volts * cfg.limit_a() + exported_w
+            } else {
+                volts * (cfg.limit_a() - st.meter.current_a[i])
+            }
         })
         .fold(f64::INFINITY, f64::min);
     (from_grid + headroom_per_phase * PHASES as f64).max(0.0) as i32
@@ -197,6 +203,15 @@ mod tests {
         let st = state([1.0; 3], NOW);
         assert_eq!(guard.limit(&cfg(), &st, 5000, NOW).0, 1000);
         assert_eq!(guard.limit(&cfg(), &st, 5000, NOW + 5).0, 1000);
+    }
+
+    #[test]
+    fn an_exporting_phase_gets_room_for_its_exported_power_only() {
+        // Seen on the real meter: 2.24 A of current while exporting 137 W.
+        let mut st = state([2.24; 3], NOW);
+        st.meter.power_w = [-137; 3];
+        let allowed = allowed_charge_w(&cfg(), &st, 0);
+        assert_eq!(allowed, ((230.0 * 16.0 + 137.0) * 3.0) as i32);
     }
 
     #[test]

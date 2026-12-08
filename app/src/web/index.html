@@ -47,6 +47,9 @@
   .mut { color: var(--mut); }
   #msg { min-height: 20px; color:var(--acc2); }
   #msg.err { color:var(--danger); }
+  button:disabled { opacity:.45; cursor:default; }
+  .small.err { color:var(--danger); }
+  .small.ok { color:var(--acc2); }
   .hidden { display:none; }
   .pill { display:inline-block; padding:3px 11px; border-radius:999px; background:#ffffff14; font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
@@ -539,7 +542,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       limited number of connections.</p>
     <h3>Main fuse protection</h3>
     <div class="row">
-      <div><label><input id="cfg_fuse_on" type="checkbox" checked> Limit charging to protect the main fuses</label></div>
+      <div><label><input id="cfg_fuse_on" type="checkbox" checked disabled> Limit charging to protect the main fuses (always on: hard limit)</label></div>
       <div><label>Main fuse size (A per phase)</label><input id="cfg_fuse_a" type="number" min="6" max="125" step="1" value="16"></div>
       <div><label>Limit at (% of fuse size)</label><input id="cfg_fuse_pct" type="number" min="50" max="100" step="1" value="80"></div>
     </div>
@@ -573,6 +576,48 @@ body:not(.adv) [data-adv] { display:none !important; }
     <p><button id="save-settings" class="primary">Save settings</button>
       <button id="reload-config">Reload</button> <span id="cfg_msg" class="muted small"></span></p>
     <details data-adv><summary class="muted small">Raw configuration (read-only)</summary><pre id="s_cfg" class="mono small">–</pre></details>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>Hard safety limits</h2>
+    <p class="muted small">Kept in their own file, <code>hardlimits.json</code>. Settings, schedules, remote commands
+      and updates cannot go past them. A change needs your password twice and a confirmation code.</p>
+    <p id="hl_fault" class="small err" hidden></p>
+    <div class="row">
+      <div><label>Minimum battery level (%)</label><input id="hl_min" type="number" min="5" max="50" step="1"></div>
+      <div><label>Maximum battery level (%)</label><input id="hl_max" type="number" min="50" max="100" step="1"></div>
+      <div><label>Maximum load (% of main fuse)</label><input id="hl_load" type="number" min="50" max="100" step="1"></div>
+      <div><label>Largest main fuse (A per phase)</label><input id="hl_fuse" type="number" min="6" max="125" step="1"></div>
+      <div><label>Maximum power (W)</label><input id="hl_power" type="number" min="0" max="10000" step="100"></div>
+    </div>
+    <label>Password <input id="hl_pw" type="password" autocomplete="off"></label>
+    <p><button id="hl_review">Review change</button> <span id="hl_msg" class="muted small"></span></p>
+    <div id="hl_confirm" hidden>
+      <p id="hl_changes" class="small"></p>
+      <p class="small">To confirm, type the code <b id="hl_code" class="mono"></b> and your password again.</p>
+      <div class="row">
+        <div><label>Confirmation code</label><input id="hl_code_in" inputmode="numeric" autocomplete="off"></div>
+        <div><label>Password again</label><input id="hl_pw2" type="password" autocomplete="off"></div>
+      </div>
+      <p><button id="hl_apply" class="primary">Confirm change</button> <button id="hl_cancel">Cancel</button></p>
+    </div>
+  </div>
+
+  <div class="card" data-pane="driver">
+    <h2>Software update</h2>
+    <p class="muted small">Updates come from this fork's GitHub releases. Only the program is replaced: settings,
+      hard limits and recorded data are never touched. The previous version returns by itself if the new one does
+      not start properly.</p>
+    <div id="up_state"></div>
+    <p><button id="up_check">Check for update</button> <span id="up_msg" class="muted small"></span></p>
+    <label>Password (needed to install or to save the token) <input id="up_pw" type="password" autocomplete="off"></label>
+    <p><button id="up_install" class="primary" disabled>Update now</button></p>
+    <details><summary class="muted small">GitHub access token</summary>
+      <p class="muted small">For the repository owner: a fine-grained token with read-only <i>Contents</i> access. It is stored on
+        this device only and never shown again. Save it empty to remove it.</p>
+      <label>Token <input id="up_token" type="password" autocomplete="off"></label>
+      <p><button id="up_save_token">Save token</button></p>
+    </details>
   </div>
 
   <div class="card">

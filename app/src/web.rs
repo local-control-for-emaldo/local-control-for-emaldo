@@ -29,8 +29,11 @@ static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
 pub type CmdHandler =
     Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
 
+mod safety_api;
+
 pub struct WebServer {
     cfg: Arc<ConfigStore>,
+    updater: crate::update::Updater,
     telem: Arc<TelemStore>,
     sessions: Mutex<HashMap<String, Instant>>,
     started: Instant,
@@ -44,12 +47,18 @@ pub struct WebServer {
 }
 
 impl WebServer {
+    /// Reports this build healthy to a pending update's rollback timer.
+    pub fn report_healthy_later(&self) {
+        self.updater.report_healthy_later(self.telem.clone());
+    }
+
     pub fn new(
         cfg: Arc<ConfigStore>,
         telem: Arc<TelemStore>,
         tls: Option<Arc<rustls::ServerConfig>>,
     ) -> Arc<WebServer> {
         Arc::new(WebServer {
+            updater: crate::update::Updater::new(cfg.dir(), env!("CARGO_PKG_VERSION")),
             cfg,
             telem,
             sessions: Mutex::new(HashMap::new()),
@@ -792,6 +801,12 @@ impl WebServer {
                 self.handle_password(stream, &body);
             }
             ("POST", "/api/v1/logout") => self.handle_logout(stream, &headers, secure),
+            (method, path) if path.starts_with("/api/v1/hardlimits") || path.starts_with("/api/v1/update") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                self.safety_api(stream, method, path, &body);
+            }
             _ => {
                 let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#);
             }
@@ -1113,6 +1128,10 @@ impl WebServer {
                 config::FUSE_LIMIT_PERCENT_RANGE.end()
             );
             let _ = respond(stream, 400, "application/json", error.as_bytes());
+            return;
+        }
+        if let Some(why) = self.cfg.limits().current().new_violation(&self.cfg.get().policy, &in_cfg.policy) {
+            let _ = respond_json(stream, 400, &serde_json::json!({"error": why}));
             return;
         }
         if !in_cfg.external_pv.valid() {

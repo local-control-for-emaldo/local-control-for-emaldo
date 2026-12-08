@@ -33,6 +33,10 @@ use std::time::Duration;
 /// same engine: the driver takes them from its TOML store, the bridge role from
 /// the `policy` / `control` sections of its `config.json`.
 pub trait PolicySource: Send + Sync {
+    /// Limits no policy may exceed. The bridge role has none.
+    fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
+        None
+    }
     fn policy(&self) -> crate::config::PolicyConfig;
     fn control(&self) -> crate::config::ControlConfig;
     /// Clear a one-shot override table whose 24 h deadline has passed.
@@ -158,13 +162,26 @@ impl Engine {
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
-            let cfg = self.src.policy();
+            let mut cfg = self.src.policy();
             let control = self.src.control();
-            if !cfg.enabled {
-                continue;
+            let limits = self.src.hard_limits();
+            if let Some(limits) = limits {
+                limits.current().apply_to_policy(&mut cfg);
             }
             let st = self.telem.current();
             let now = crate::telemetry::now_unix();
+            // A setpoint stays latched in the inverters, so this runs even
+            // when the policy is off, asleep or hands-off.
+            if limits.is_some_and(|l| l.current().breached(&st, now)) {
+                self.act.apply_safety(0, "hard limit: battery level limit reached");
+                last_sent = None;
+            }
+            if !cfg.enabled {
+                if crate::fuse::overloaded(&cfg.fuse_guard, &st, now) && st.battery.power_w > 100.0 {
+                    self.act.apply_safety(0, "fuse guard: main fuse limit exceeded");
+                }
+                continue;
+            }
 
             // One-shot schedule override: past its 24 h deadline every
             // slot has run exactly once — clear the table. schedule_slot
@@ -411,6 +428,17 @@ impl Engine {
             } else {
                 reason
             };
+            // Hard limits, after everything that can ask for power.
+            let (setpoint_w, reason) = match limits {
+                Some(limits) => {
+                    let soc = crate::hardlimits::usable_soc(&st, now);
+                    match limits.gate(setpoint_w, soc) {
+                        (w, Some(why)) => (w, format!("hard limit ({why}): {setpoint_w} W held to {w} W; {reason}")),
+                        (w, None) => (w, reason),
+                    }
+                }
+                None => (setpoint_w, reason),
+            };
             let cs = self.act.status();
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
@@ -456,7 +484,7 @@ impl Engine {
                 last_sent = Some(reg);
                 ticks_since_send = 0;
                 // Only a reduction is urgent; the ramp back up is not.
-                if reg < wanted_w && cs.confirmed_w.is_none_or(|current| reg < current) {
+                if reg.abs() < wanted_w.abs() && cs.confirmed_w.is_none_or(|current| reg.abs() < current.abs()) {
                     self.act.apply_safety(reg, &reason);
                 } else {
                     self.act.apply(reg, &reason);

@@ -214,7 +214,7 @@ impl Controller {
             st.write_count += 1;
             st.snapshot_taken |= rec.result == "written+verified";
             if rec.result == "written+verified" {
-                st.verified.insert(req.register, req.value);
+                st.verified.insert(req.register, rec.value);
             }
             let snap = st.clone();
             drop(st);
@@ -269,6 +269,25 @@ impl Controller {
                 spec.name, req.value, req.source));
             return rec;
         }
+        // Gate 2b: hard limits. A violating setpoint is lowered rather than
+        // refused, because refusing would leave the previous one latched.
+        let value = match self.hard_limited(req, phases) {
+            Ok((value, why)) => {
+                if let Some(why) = why {
+                    rec.reason = format!("hard limit ({why}): {} -> {value}; {}", req.value, rec.reason);
+                    self.telem.add_event("warn", "control", format!(
+                        "hard limit ({why}): {}={} lowered to {value} ({})", spec.name, req.value, req.source));
+                }
+                rec.value = value;
+                value
+            }
+            Err(why) => {
+                rec.result = format!("rejected: {why}");
+                self.telem.add_event("warn", "control", format!(
+                    "rejected write {}={} ({}): {why}", spec.name, req.value, req.source));
+                return rec;
+            }
+        };
         // Gate 3: rate limits.
         if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback" || req.source == SAFETY_SOURCE) {
             rec.result = format!("rejected: {why}");
@@ -298,7 +317,7 @@ impl Controller {
         // the UART (modbus::read_frame). Defaults to 1500 ms: the real
         // inverters answer slower than the bench fakes.
         let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.clamp(200, 10_000));
-        let raw = (req.value as i64 & 0xFFFF) as u16;
+        let raw = (value as i64 & 0xFFFF) as u16;
         // Use read-modify-write on the 6-register setpoint block for any
         // register inside it, FC06 for everything else.
         if fanout {
@@ -307,7 +326,7 @@ impl Controller {
             // window under the bus lock; no separate read pass.
             // A system-wide wattage is divided per phase first: the bank
             // delivers phases x register value otherwise.
-            let per = if req.system_watts { req.value / phases } else { req.value };
+            let per = if req.system_watts { value / phases } else { value };
             let per_raw = (per as i64 & 0xFFFF) as u16;
             let results = {
                 crate::modbus::probe(&format!("write_setpoint_all enter ports={:?}", self.bus.port_indices()));
@@ -395,6 +414,32 @@ impl Controller {
             }
         }
         rec
+    }
+
+    /// The register value the hard limits allow for this request, and why it
+    /// differs from the requested one.
+    fn hard_limited(&self, req: &WriteRequest, phases: i32) -> Result<(i32, Option<String>), String> {
+        use crate::regs::hs_control::{BAT_MAX_POWER, MAX_POWER};
+        let cfg = self.cfg.get();
+        let limits = self.cfg.limits();
+        // Register units -> whole-bank watts.
+        let scale = cfg.control.power_scale.max(1);
+        let per_unit = if req.system_watts { scale } else { scale.saturating_mul(phases) };
+        match req.register {
+            MAX_POWER => {
+                let soc = crate::hardlimits::usable_soc(&self.telem.current(), crate::telemetry::now_unix());
+                let (watts, why) = limits.gate(req.value.saturating_mul(per_unit), soc);
+                Ok((if why.is_some() { watts / per_unit } else { req.value }, why))
+            }
+            // A cap only: it cannot move energy, but must not exceed ours.
+            BAT_MAX_POWER => {
+                let top = limits.current().max_power_w / per_unit;
+                let value = req.value.clamp(-top, top);
+                Ok((value, (value != req.value).then(|| "power cap above the maximum".into())))
+            }
+            // Charge voltages and switches could defeat the level limits.
+            _ => Err("register is locked by the hard limits".into()),
+        }
     }
 
     fn rate_check(&self, register: u16, min_interval_ms: u64, max_per_min: u32, bypass: bool) -> Result<(), String> {
@@ -519,6 +564,12 @@ impl Controller {
                 Ok((addr, val))
             })
             .collect::<Result<_, String>>()?;
+        // Never restore a non-zero setpoint: nothing would hold it to the
+        // hard limits afterwards.
+        let want: Vec<(u16, u16)> = want
+            .into_iter()
+            .map(|(a, v)| (a, if a == crate::regs::hs_control::MAX_POWER { 0 } else { v }))
+            .collect();
         // Per-port read-modify-write of the setpoint block and FC06 for the
         // rest, then verify EVERY register on EVERY port. Done per port, so
         // a slow inverter is never asked to answer a new request before its
@@ -703,7 +754,7 @@ impl RegisterActuator {
 }
 
 /// Write source that bypasses the rate limits (never the other gates).
-const SAFETY_SOURCE: &str = "fuse-guard";
+const SAFETY_SOURCE: &str = "safety";
 
 impl RegisterActuator {
     fn send(&self, watts: i32, source: &str, reason: &str) {
@@ -767,7 +818,12 @@ mod tests {
         )
         .unwrap();
         let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
-        let ctrl = Controller::new(cfg.clone(), TelemStore::new(), Bus::new(), dir.clone());
+        let telem = TelemStore::new();
+        telem.update(|s| {
+            s.battery.modules = 1;
+            s.battery.soc_percent = 50.0;
+        });
+        let ctrl = Controller::new(cfg.clone(), telem, Bus::new(), dir.clone());
         let act = RegisterActuator::new(cfg.clone(), ctrl.clone());
 
         act.apply(2500, "test: charge");
@@ -796,6 +852,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
         assert!(journal.contains(&clamped), "{journal}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every path to the inverters passes the controller, so the hard limits
+    /// have to hold here even for a raw API write.
+    #[test]
+    fn the_controller_enforces_the_hard_limits() {
+        let dir = std::env::temp_dir().join(format!("emaldo-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver": {"control": {"power_scale": 1, "writes_enabled": false}}}"#,
+        )
+        .unwrap();
+        let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+        let telem = TelemStore::new();
+        telem.update(|s| {
+            s.battery.modules = 1;
+            s.battery.soc_percent = 96.0;
+        });
+        let ctrl = Controller::new(cfg, telem, Bus::new(), dir.clone());
+        ctrl.request(crate::regs::hs_control::MAX_POWER, 2000, "api", "charge a full battery");
+        ctrl.request(crate::regs::hs_control::BAT_CHARGE_VOLTAGE, 560, "api", "raise the voltage");
+        let journal = loop {
+            let j = std::fs::read_to_string(dir.join("writes.log")).unwrap_or_default();
+            if j.lines().count() >= 2 {
+                break j;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let lines: Vec<&str> = journal.lines().collect();
+        assert!(lines[0].contains("\"value\":0") && lines[0].contains("hard limit"), "{journal}");
+        assert!(lines[1].contains("rejected"), "{journal}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

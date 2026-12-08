@@ -1139,6 +1139,8 @@ impl Default for HardwareConfig {
 
 pub struct Store {
     inner: RwLock<Config>,
+    /// Loaded from its own file; saving the config never touches it.
+    limits: crate::hardlimits::LimitStore,
     path: PathBuf,
     /// Serializes save() end to end (read-modify-write). Web handlers,
     /// MQTT/HA commands and the policy engine all save; without this lock two
@@ -1511,6 +1513,9 @@ pub mod shared {
 
 /// The driver's config store answers the policy loop's two sections.
 impl crate::policy::PolicySource for Store {
+    fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
+        Some(self.limits())
+    }
     fn policy(&self) -> PolicyConfig {
         self.inner.read().unwrap().policy.clone()
     }
@@ -1641,6 +1646,9 @@ impl Store {
         cfg.policy.clamp_power_limits();
         Ok(Arc::new(Store {
             inner: RwLock::new(cfg),
+            limits: crate::hardlimits::LimitStore::load(
+                path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
             path: path.to_path_buf(),
             save_lock: std::sync::Mutex::new(()),
         }))
@@ -1649,6 +1657,10 @@ impl Store {
     /// Directory holding the config (and our state files: journal, history).
     pub fn dir(&self) -> std::path::PathBuf {
         self.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    pub fn limits(&self) -> &crate::hardlimits::LimitStore {
+        &self.limits
     }
 
     pub fn get(&self) -> Config {

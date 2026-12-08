@@ -10,3 +10,9 @@ docs/boot0.img
 emulator/logs/
 bucket/
 __pycache__/
+# Settings, limits and credentials belong to an installation, never to the repo
+config.json
+config.bak
+hardlimits.json
+hardlimits.json.*
+update-token

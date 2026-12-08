@@ -31,6 +31,7 @@ mod eds;
 mod extpv;
 mod font;
 mod fuse;
+mod hardlimits;
 mod geo;
 mod mcu;
 mod meter;
@@ -59,6 +60,7 @@ mod sleep;
 mod tariff;
 mod telemetry;
 mod tls;
+mod update;
 mod util;
 mod web;
 
@@ -1018,6 +1020,13 @@ fn main() {
         }
     };
     let _ = std::fs::create_dir_all(&state_dir);
+    if let Err(e) = store.limits().ensure_file() {
+        eprintln!("hard limits: {e}");
+    }
+    if let Some(fault) = store.limits().fault() {
+        eprintln!("hard limits: {fault}; charging and discharging are blocked");
+        telem.add_event("error", "limits", format!("{fault}; charging and discharging are blocked"));
+    }
     let dev_id = util::device_id(&state_dir);
     let bus = bus::Bus::new();
     // Single write controller for the whole process (its worker thread
@@ -1386,6 +1395,8 @@ fn main() {
             eprintln!("web: plain HTTP (LAN only) on {}", cfg0.web.http_listen_addr);
         }
     }
+
+    server.report_healthy_later();
 
     if store.get().admin.password_hash.is_empty() {
         eprintln!("FIRST BOOT: open https://<device-ip>:4443/ to run the setup wizard");
