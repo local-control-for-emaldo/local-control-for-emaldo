@@ -12,6 +12,7 @@
 // WOULD-WRITEs. The bridge role keeps them off: the vendor app controls.
 // No OTA, no vendor cloud, vendor app and identity files untouched.
 
+mod accounts;
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
 mod boost;
@@ -34,6 +35,7 @@ mod font;
 mod fuse;
 mod hardlimits;
 mod geo;
+mod hardware;
 mod mcu;
 mod meter;
 mod history;

@@ -854,12 +854,25 @@ impl Default for HistoryConfig {
     }
 }
 
+/// Which register map the external inverter speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalPvKind {
+    /// SolarEdge and other SunSpec inverters. The default, so that settings
+    /// saved before there was a choice keep their meaning.
+    #[default]
+    Sunspec,
+    /// Growatt, any model (see extpv/growatt.rs).
+    Growatt,
+}
+
 /// External solar inverter read over Modbus TCP (see extpv.rs). Modbus has no
 /// login: the address, port and unit id are all it takes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalPvConfig {
     pub enabled: bool,
+    pub kind: ExternalPvKind,
     /// IP address or host name of the inverter.
     pub host: String,
     pub port: u16,
@@ -869,7 +882,13 @@ pub struct ExternalPvConfig {
 impl Default for ExternalPvConfig {
     fn default() -> Self {
         // 1502 and unit 1 are SolarEdge's usual values.
-        ExternalPvConfig { enabled: false, host: String::new(), port: 1502, unit_id: 1 }
+        ExternalPvConfig {
+            enabled: false,
+            kind: ExternalPvKind::default(),
+            host: String::new(),
+            port: 1502,
+            unit_id: 1,
+        }
     }
 }
 

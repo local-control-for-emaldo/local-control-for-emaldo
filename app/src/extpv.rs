@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// External solar inverter (AC side) over Modbus TCP: SolarEdge / SunSpec.
+// External solar inverter (AC side) over Modbus TCP: SolarEdge / SunSpec here,
+// Growatt in extpv/growatt.rs. The user picks the make in the settings.
 //
-// Read-only by construction: the only function code ever sent is FC03 (read
-// holding registers). The values are shown to the user; they do not enter the
-// battery's own PV or load figures.
+// Read-only by construction: the only function codes ever sent are FC03 and
+// FC04 (read holding / input registers). The values are shown to the user;
+// they do not enter the battery's own PV or load figures.
 //
-// Register addresses are the SunSpec map at base 40000 (zero-based) that
+// SunSpec register addresses are the map at base 40000 (zero-based) that
 // SolarEdge inverters publish: common block at 40000, inverter model
 // 101/102/103 at 40069.
 //
 // SolarEdge accepts only a limited number of Modbus TCP connections, so one
 // connection is kept open and reused.
 
-use crate::config::{ExternalPvConfig, Store as ConfigStore};
+mod growatt;
+
+use crate::config::{ExternalPvConfig, ExternalPvKind, Store as ConfigStore};
 use crate::telemetry::{now_unix, ExternalPvState};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -24,6 +27,7 @@ const BASE: u16 = 40000;
 /// 40000..=40109: common block plus the inverter model up to its status.
 const BLOCK_LEN: u16 = 110;
 const FC_READ_HOLDING: u8 = 0x03;
+const FC_READ_INPUT: u8 = 0x04;
 const POLL_SECS: u64 = 10;
 const RETRY_SECS: u64 = 30;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,7 +82,7 @@ fn status_name(code: u16) -> String {
     }
 }
 
-/// Decode the register block read from `BASE`.
+/// Decode the SunSpec register block read from `BASE`.
 pub fn decode(regs: &[u16]) -> Result<Reading, String> {
     if regs.len() < BLOCK_LEN as usize {
         return Err("short register block".into());
@@ -100,10 +104,13 @@ pub fn decode(regs: &[u16]) -> Result<Reading, String> {
     })
 }
 
-/// Minimal Modbus TCP client for FC03.
+/// Minimal Modbus TCP client for the two register reads.
 struct Client {
     stream: TcpStream,
     transaction: u16,
+    /// Index into `growatt::MAPS` once one has answered with data; forgotten
+    /// with the connection.
+    growatt_map: Option<usize>,
 }
 
 impl Client {
@@ -119,14 +126,18 @@ impl Client {
             .set_read_timeout(Some(IO_TIMEOUT))
             .and_then(|_| stream.set_write_timeout(Some(IO_TIMEOUT)))
             .map_err(|e| e.to_string())?;
-        Ok(Client { stream, transaction: 0 })
+        Ok(Client {
+            stream,
+            transaction: 0,
+            growatt_map: None,
+        })
     }
 
-    fn read_holding(&mut self, unit: u8, start: u16, count: u16) -> Result<Vec<u16>, String> {
+    fn read(&mut self, function: u8, unit: u8, start: u16, count: u16) -> Result<Vec<u16>, String> {
         self.transaction = self.transaction.wrapping_add(1);
         let mut request = Vec::with_capacity(12);
         request.extend_from_slice(&self.transaction.to_be_bytes());
-        request.extend_from_slice(&[0, 0, 0, 6, unit, FC_READ_HOLDING]);
+        request.extend_from_slice(&[0, 0, 0, 6, unit, function]);
         request.extend_from_slice(&start.to_be_bytes());
         request.extend_from_slice(&count.to_be_bytes());
         self.stream.write_all(&request).map_err(|e| format!("send failed: {e}"))?;
@@ -139,11 +150,11 @@ impl Client {
         }
         let mut body = vec![0u8; length - 1];
         self.stream.read_exact(&mut body).map_err(|e| format!("truncated answer: {e}"))?;
-        if body[0] == FC_READ_HOLDING | 0x80 {
+        if body[0] == function | 0x80 {
             return Err(format!("inverter refused the read (exception {})", body.get(1).unwrap_or(&0)));
         }
         let expected = usize::from(count) * 2;
-        if body[0] != FC_READ_HOLDING || body.len() != expected + 2 {
+        if body[0] != function || body.len() != expected + 2 {
             return Err("unexpected answer".into());
         }
         Ok(body[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect())
@@ -154,15 +165,49 @@ fn poll(client: &mut Option<Client>, cfg: &ExternalPvConfig) -> Result<Reading, 
     if client.is_none() {
         *client = Some(Client::connect(cfg.host.trim(), cfg.port)?);
     }
-    let result = client
-        .as_mut()
-        .expect("connected above")
-        .read_holding(cfg.unit_id, BASE, BLOCK_LEN)
-        .and_then(|regs| decode(&regs));
+    let result = read_inverter(client.as_mut().expect("connected above"), cfg);
     if result.is_err() {
         *client = None; // start over with a fresh connection
     }
     result
+}
+
+fn read_inverter(client: &mut Client, cfg: &ExternalPvConfig) -> Result<Reading, String> {
+    match cfg.kind {
+        ExternalPvKind::Sunspec => {
+            decode(&client.read(FC_READ_HOLDING, cfg.unit_id, BASE, BLOCK_LEN)?)
+        }
+        ExternalPvKind::Growatt => read_growatt(client, cfg.unit_id),
+    }
+}
+
+fn read_growatt_map(client: &mut Client, unit: u8, map: &growatt::Map) -> Result<Reading, String> {
+    let regs = client.read(FC_READ_INPUT, unit, map.start, map.len)?;
+    growatt::decode(map, &regs)
+}
+
+/// Use the map found earlier, or try each until one has data. With none, the
+/// first answer stands (a new inverter reads all zeros) and the search is
+/// repeated at the next poll. A refusal leaves the connection usable.
+fn read_growatt(client: &mut Client, unit: u8) -> Result<Reading, String> {
+    if let Some(found) = client.growatt_map {
+        return read_growatt_map(client, unit, &growatt::MAPS[found]);
+    }
+    let mut fallback: Option<Result<Reading, String>> = None;
+    for (index, map) in growatt::MAPS.iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(growatt::REQUEST_GAP);
+        }
+        let result = read_growatt_map(client, unit, map);
+        if result.as_ref().is_ok_and(growatt::has_data) {
+            client.growatt_map = Some(index);
+            return result;
+        }
+        if !matches!(fallback, Some(Ok(_))) {
+            fallback = Some(result);
+        }
+    }
+    fallback.expect("there is at least one map")
 }
 
 /// Background poller. Settings are re-read every cycle, so changes made in
@@ -301,11 +346,107 @@ mod tests {
                 socket.write_all(&answer).unwrap();
             }
         });
-        let cfg = ExternalPvConfig { enabled: true, host: "127.0.0.1".into(), port, unit_id: 1 };
+        let cfg = ExternalPvConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        };
         let mut client = None;
         assert_eq!(poll(&mut client, &cfg).unwrap().ac_power_w, 4321.0);
         assert_eq!(poll(&mut client, &cfg).unwrap().ac_power_w, 4321.0);
         server.join().unwrap();
+    }
+
+    /// What the fake inverter does with a read of one register map.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Refuse,
+        /// Register block whose lifetime energy has this low word (tenths of kWh).
+        Energy(u16),
+    }
+
+    /// Fake Growatt that serves `polls` polls over one connection and returns
+    /// the start address of every request, with the readings.
+    fn growatt_polls(
+        standard: Answer,
+        tl_x: Answer,
+        polls: usize,
+        requests: usize,
+    ) -> (Vec<u16>, Vec<Result<Reading, String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut starts = Vec::new();
+            for _ in 0..requests {
+                let mut request = [0u8; 12];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(request[7], FC_READ_INPUT);
+                let start = u16::from_be_bytes([request[8], request[9]]);
+                let words = usize::from(u16::from_be_bytes([request[10], request[11]]));
+                starts.push(start);
+                let (map, answer) = if start == growatt::STANDARD.start {
+                    (growatt::STANDARD, standard)
+                } else {
+                    (growatt::TL_X, tl_x)
+                };
+                assert_eq!(words, usize::from(map.len));
+                let body = match answer {
+                    Answer::Refuse => vec![request[6], FC_READ_INPUT | 0x80, 2],
+                    Answer::Energy(low) => {
+                        let mut regs = vec![0u16; words];
+                        // The energy total is the last pair in both maps.
+                        regs[words - 1] = low;
+                        let mut body = vec![request[6], FC_READ_INPUT, (words * 2) as u8];
+                        body.extend(regs.iter().flat_map(|r| r.to_be_bytes()));
+                        body
+                    }
+                };
+                let mut reply = request[0..4].to_vec();
+                reply.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                reply.extend(body);
+                socket.write_all(&reply).unwrap();
+            }
+            starts
+        });
+        let cfg = ExternalPvConfig {
+            enabled: true,
+            kind: ExternalPvKind::Growatt,
+            host: "127.0.0.1".into(),
+            port,
+            unit_id: 1,
+        };
+        let mut client = None;
+        let readings = (0..polls).map(|_| poll(&mut client, &cfg)).collect();
+        (server.join().unwrap(), readings)
+    }
+
+    fn energies(readings: &[Result<Reading, String>]) -> Vec<f64> {
+        readings.iter().map(|r| r.as_ref().unwrap().lifetime_kwh).collect()
+    }
+
+    #[test]
+    fn growatt_uses_the_first_map_when_it_has_data() {
+        let (starts, readings) = growatt_polls(Answer::Energy(100), Answer::Refuse, 2, 2);
+        assert_eq!(starts, [0, 0]);
+        assert_eq!(energies(&readings), [10.0, 10.0]);
+    }
+
+    #[test]
+    fn growatt_finds_the_other_map_and_remembers_it() {
+        for standard in [Answer::Refuse, Answer::Energy(0)] {
+            let (starts, readings) = growatt_polls(standard, Answer::Energy(50), 2, 3);
+            assert_eq!(starts, [0, 3000, 3000]);
+            assert_eq!(energies(&readings), [5.0, 5.0]);
+        }
+    }
+
+    #[test]
+    fn a_new_growatt_reading_zeros_is_shown_and_searched_again() {
+        let (starts, readings) = growatt_polls(Answer::Energy(0), Answer::Refuse, 2, 4);
+        assert_eq!(starts, [0, 3000, 0, 3000]);
+        assert_eq!(energies(&readings), [0.0, 0.0]);
     }
 
     #[test]

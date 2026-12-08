@@ -530,10 +530,23 @@ the driver. It is not a replacement for the fuses.
 
 ## External solar inverter (Modbus TCP)
 
-`external_pv` (`enabled`, `host`, `port` 1502, `unit_id` 1) reads a SolarEdge /
-SunSpec inverter (`app/src/extpv.rs`): model, AC and DC power, lifetime energy
-and status, every 10 s over one reused connection. Only FC03 is sent. Settings
+`external_pv` (`enabled`, `kind`, `host`, `port`, `unit_id`) reads one inverter
+(`app/src/extpv.rs`): model, AC and DC power, lifetime energy and status, every
+10 s over one reused connection. Only FC03 and FC04 (reads) are sent. Settings
 apply without a restart. Modbus TCP has no login.
+
+| `kind` | Inverter | Registers |
+|---|---|---|
+| `sunspec` (default) | SolarEdge / SunSpec, usually port 1502 | holding, from 40000 |
+| `growatt` | Growatt, no model to choose | input 0-56 or 3000-3052 |
+
+Growatt addresses are from "Growatt Inverter Modbus RTU Protocol II" V1.13:
+PV power 1 / 3001, AC power 35 / 3023, lifetime energy 55 / 3051 (all 32-bit,
+tenths), state in register 0 / low byte of 3000. The protocol lists the 3000
+group for TL-X / TL-XH, so the poller finds the map itself: the one from 0, or,
+if that is refused or has no lifetime energy, the one from 3000. The result is
+kept until the connection drops. Growatt needs an
+RS-485 to Modbus TCP gateway. Not tested against a real Growatt.
 
 Display only: the figures are not part of `telemetry.pv`, the derived house
 load, the PV forecast or the planner. The derived load (`pv + grid - battery`)
@@ -583,3 +596,29 @@ fork and installs it on request (admin password required).
 - Publish a release with `app/deploy/release.sh` after raising the version in
   `app/Cargo.toml`.
 
+
+## User accounts (driver role)
+
+The built-in `admin` account keeps its password in the config, as before. More
+users are added on the Settings page and stored in `users.json` next to the
+config (owner-readable only, passwords hashed).
+
+- **admin**: may change everything.
+- **viewer**: may see every page, including settings and hardware data, but may
+  only change their own password. The server enforces this (`web/auth.rs`):
+  an endpoint is admin-only unless listed there.
+- Every account change asks for the acting admin's password again.
+- Removing a user or resetting their password signs them out at once.
+- An unreadable `users.json` is reported and left untouched; only the built-in
+  `admin` can then sign in. `--reset-web-password` clears only that account.
+- Home Assistant/MQTT commands are not tied to web accounts.
+- The bridge role keeps its own user list, where every user is an admin.
+
+## Hardware tab
+
+Read-only facts from `/proc`, `/sys`, a few query commands and the telemetry the
+driver already has: processor, memory, temperatures, filesystems, storage
+chip, network, processes, battery, versions, services, devices and packages.
+Usage and traffic are measured over half a second and refreshed every 5 s while
+the tab is open; versions and lists are cached for a minute. Process command
+lines are not shown, as they can hold passwords. Viewers see this tab too.

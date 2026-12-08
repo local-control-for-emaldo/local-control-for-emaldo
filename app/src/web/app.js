@@ -8,6 +8,8 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 let ROLE = "";
+// "admin" or "viewer"; the bridge role has admins only.
+let ACCESS = "admin";
 let snap = null;
 let es = null;
 let timer = null;
@@ -134,6 +136,192 @@ async function installUpdate() {
   msg("up_msg", r.j.message + " Reload this page in a minute.", "ok");
 }
 
+// ---------------------------------------------------------------- access and accounts
+
+function applyAccess(probe) {
+  ACCESS = probe.access || "admin";
+  document.body.classList.toggle("viewer", ACCESS === "viewer");
+  const who = $("whoami");
+  who.hidden = !probe.user;
+  who.textContent = probe.user ? probe.user + (ACCESS === "viewer" ? " · view only" : "") : "";
+}
+
+/// Show values to a viewer without letting them be edited. The plan model
+/// selector stays usable (it only previews), as does their own password.
+function lockForViewer() {
+  if (ACCESS !== "viewer") return;
+  document.querySelectorAll("#plan input, #schedule input, #schedule select, #settings input, #settings select, #system input, #system select")
+    .forEach((e) => { if (!["pw-cur", "pw-new"].includes(e.id)) e.disabled = true; });
+}
+
+function userRow(u) {
+  const name = esc(u.name);
+  if (u.builtin) return `<tr><td>${name}</td><td>admin (built in)</td><td></td></tr>`;
+  const option = (v) => `<option value="${v}"${u.access === v ? " selected" : ""}>${v}</option>`;
+  return `<tr><td>${name}</td><td><select data-access="${name}">${option("viewer")}${option("admin")}</select></td>` +
+    `<td><button class="ghost" data-reset="${name}">New password</button> <button class="ghost" data-remove="${name}">Remove</button></td></tr>`;
+}
+
+function showUsers(view) {
+  $("users").innerHTML = "<tr><th>user</th><th>access</th><th></th></tr>" + view.users.map(userRow).join("");
+  $("users_fault").hidden = !view.fault;
+  $("users_fault").textContent = view.fault ? view.fault + " — only the built-in admin can sign in." : "";
+}
+
+async function loadUsers() {
+  const r = await call("/api/v1/users");
+  if (r.ok && r.j && r.j.users) showUsers(r.j);
+}
+
+async function changeUser(change, done) {
+  change.admin_password = $("users_pw").value;
+  if (!change.admin_password) { msg("users_msg", "Enter your password first.", "err"); loadUsers(); return false; }
+  msg("users_msg", "Saving…"); // password hashing takes a few seconds on the unit
+  const r = await call("/api/v1/users", change);
+  if (!r.ok) { msg("users_msg", (r.j && r.j.error) || "Not saved.", "err"); loadUsers(); return false; }
+  showUsers(r.j);
+  msg("users_msg", done, "ok");
+  return true;
+}
+
+function wireUsers() {
+  $("user_add").addEventListener("click", async () => {
+    const change = { action: "create", name: $("user_name").value, access: $("user_access").value, password: $("user_password").value };
+    if (await changeUser(change, "User added.")) { $("user_name").value = ""; $("user_password").value = ""; }
+  });
+  $("users").addEventListener("change", (e) => {
+    const name = e.target.dataset.access;
+    if (name) changeUser({ action: "set_access", name, access: e.target.value }, "Access changed.");
+  });
+  $("users").addEventListener("click", (e) => {
+    const { reset, remove } = e.target.dataset;
+    if (reset) {
+      const password = $("user_password").value;
+      if (!password) return msg("users_msg", "Type the new password in the password field below, then press again.", "err");
+      changeUser({ action: "set_password", name: reset, password }, "Password changed for " + reset + ".")
+        .then((ok) => { if (ok) $("user_password").value = ""; });
+    }
+    if (remove && confirm("Remove the user " + remove + "?")) changeUser({ action: "delete", name: remove }, "User removed.");
+  });
+}
+
+// ---------------------------------------------------------------- side tree
+// Settings and System show one page at a time. A page is any element with
+// data-node="Group|Name"; the tree is built from those that apply to this role,
+// access level and Advanced choice.
+
+const TREE_SECTIONS = ["settings", "system"];
+// The chosen page per section, and the groups the user has folded.
+const treePage = {};
+const treeFolded = new Set();
+
+function pageApplies(element) {
+  for (let e = element; e && !e.classList.contains("tree-body"); e = e.parentElement) {
+    if (e.dataset.pane && e.dataset.pane !== ROLE) return false;
+    if ("adv" in e.dataset && !advOn()) return false;
+    if ("admin" in e.dataset && ACCESS === "viewer") return false;
+  }
+  return true;
+}
+
+function showTreePage(sectionId) {
+  const section = $(sectionId);
+  const pages = Array.from(section.querySelectorAll("[data-node]"));
+  const names = pages.filter(pageApplies).map((e) => e.dataset.node);
+  if (!names.includes(treePage[sectionId])) treePage[sectionId] = names[0];
+  pages.forEach((e) => e.classList.toggle("tree-off", e.dataset.node !== treePage[sectionId]));
+  // A card holding several pages (and their save row) shows with any of them.
+  section.querySelectorAll(".tree-host").forEach((host) =>
+    host.classList.toggle("tree-off", !host.querySelector("[data-node]:not(.tree-off)")));
+  drawTree(sectionId, names);
+}
+
+function drawTree(sectionId, names) {
+  const groups = new Map();
+  names.forEach((name) => {
+    const group = name.split("|")[0];
+    groups.set(group, (groups.get(group) || []).concat(name));
+  });
+  const leaf = (name) => {
+    const on = name === treePage[sectionId] ? ' class="on" aria-current="page"' : "";
+    return `<button type="button" data-page="${esc(name)}"${on}>${esc(name.split("|")[1])}</button>`;
+  };
+  $(sectionId).querySelector(".side-tree").innerHTML = Array.from(groups, ([group, leaves]) =>
+    `<details data-group="${esc(group)}"${treeFolded.has(group) ? "" : " open"}><summary>${esc(group)}</summary>${leaves.map(leaf).join("")}</details>`).join("");
+}
+
+function wireTrees() {
+  TREE_SECTIONS.forEach((id) => {
+    const tree = $(id).querySelector(".side-tree");
+    tree.addEventListener("click", (e) => {
+      const page = e.target.dataset.page;
+      if (!page) return;
+      treePage[id] = page;
+      showTreePage(id);
+    });
+    // toggle does not bubble, hence the capture.
+    tree.addEventListener("toggle", (e) => {
+      const group = e.target.dataset.group;
+      if (e.target.open) treeFolded.delete(group);
+      else treeFolded.add(group);
+    }, true);
+  });
+}
+
+// ---------------------------------------------------------------- hardware
+
+const HARDWARE_POLL_MS = 5000;
+let hardwareTimer = null;
+// Which cards the user opened or folded, kept across refreshes.
+const hardwareOpen = {};
+
+function hardwareCard(s) {
+  const open = s.title in hardwareOpen ? hardwareOpen[s.title] : !s.collapsed;
+  const meters = s.meters.map((m) =>
+    `<div class="meter"><div class="kv"><span>${esc(m.label)}</span><b>${esc(m.text)}</b></div>` +
+    `<div class="soc-bar"><span style="width:${Number(m.percent).toFixed(1)}%"></span></div></div>`).join("");
+  const rows = s.rows.map(([k, v]) => `<div class="kv"><span class="muted">${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  const cells = (tag, list) => "<tr>" + list.map((c) => `<${tag} title="${esc(c)}">${esc(c)}</${tag}>`).join("") + "</tr>";
+  const table = s.table
+    ? `<div class="hw-scroll"><table>${cells("th", s.table.columns)}${s.table.rows.map((r) => cells("td", r)).join("")}</table></div>`
+    : "";
+  return `<details class="card hw-card" data-title="${esc(s.title)}"${open ? " open" : ""}><summary>${esc(s.title)}</summary>${meters}${rows}${table}</details>`;
+}
+
+function showHardware(id, report) {
+  const box = $(id);
+  // Keep the sideways position of wide tables across a refresh.
+  const scrolled = Array.from(box.querySelectorAll(".hw-scroll"), (e) => e.scrollLeft);
+  box.innerHTML = report.sections.map(hardwareCard).join("");
+  box.querySelectorAll(".hw-scroll").forEach((e, i) => { e.scrollLeft = scrolled[i] || 0; });
+  box.querySelectorAll("details").forEach((d) => d.addEventListener("toggle", () => { hardwareOpen[d.dataset.title] = d.open; }));
+}
+
+async function loadHardware(path, id) {
+  const r = await call(path).catch(() => null);
+  if (r && r.status === 401) { stopHardware(); show("login"); return; }
+  const ok = r && r.ok && r.j && r.j.sections;
+  msg("hw_msg", ok ? "Updated " + new Date().toLocaleTimeString() + "." : "Could not read from the unit.", ok ? "" : "err");
+  if (ok) showHardware(id, r.j);
+}
+
+/// One request at a time: the unit is slow enough for them to pile up.
+async function pollHardware(timer) {
+  if (!document.hidden) await loadHardware("/api/v1/hardware", "hw_live");
+  if (hardwareTimer === timer) hardwareTimer = setTimeout(() => pollHardware(hardwareTimer), HARDWARE_POLL_MS);
+}
+
+function startHardware() {
+  stopHardware();
+  hardwareTimer = setTimeout(() => pollHardware(hardwareTimer), 0);
+  loadHardware("/api/v1/hardware/info", "hw_info");
+}
+
+function stopHardware() {
+  clearTimeout(hardwareTimer);
+  hardwareTimer = null;
+}
+
 // ---------------------------------------------------------------- plumbing
 
 /// Raw fetch for both APIs: bridge answers `{ok}`, driver answers the object
@@ -249,12 +437,14 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "schedule", "settings", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "schedule", "settings", "hardware", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
   $("nav").hidden = which === "setup" || which === "login";
   $("mode").hidden = which === "setup" || which === "login";
+  if (which === "setup" || which === "login") $("whoami").hidden = true;
+  if (which !== "hardware") stopHardware();
   // The footer (and its sign-out link) only belongs on the authenticated app,
   // not on the first-run setup or login cards.
   const appPane = which !== "setup" && which !== "login";
@@ -422,8 +612,6 @@ function refreshPriceTexts() {
 async function loadCreds() {
   // Shows/hides the user field and offers a default name; the submit path
   // reads the input itself.
-  const field = $("cred-field");
-  if (field) field.hidden = ROLE !== "bridge";
   if (ROLE !== "bridge") return;
   const r = await call("/api/v1/config");
   const names = ((r.j || {}).users) || [];
@@ -439,6 +627,7 @@ async function boot() {
   // field and the submit fell back to a default name.
   ROLE = j.role || "";
   applyRolePanes();
+  applyAccess(j);
   await loadCreds();
   if (j.setup_required) { show("setup"); return; }
   if (!j.authed) { show("login"); return; }
@@ -460,7 +649,8 @@ async function doSetup() {
 async function doLogin() {
   const user = ($("li_user") && $("li_user").value.trim()) || "admin";
   const r = await call("/api/v1/login", { user, password: $("li_pw").value });
-  if (r.ok) { $("li_pw").value = ""; boot(); }
+  // A fresh page, so nothing filled or locked for an earlier user remains.
+  if (r.ok) { $("li_pw").value = ""; location.reload(); }
   else msg("li-msg", r.status === 401 ? "unknown user or wrong password" : ("log in failed: HTTP " + r.status), "warn");
 }
 
@@ -469,11 +659,8 @@ async function doLogout() {
   if (es) { es.close(); es = null; }
   clearInterval(timer);
   timer = null;
-  // Another user may log in next: drop the cached history and the range.
-  HIST2 = null;
-  HIST = [];
-  resetHistDates();
-  show("login");
+  // Another user may log in next: start over.
+  location.reload();
 }
 
 async function startApp() {
@@ -837,6 +1024,14 @@ function extPvText(e) {
   if (!e || !e.enabled) return "";
   if (!e.connected) return "not connected — " + (e.error || "waiting");
   return Math.round(e.ac_power_w) + " W · " + e.status + " · " + e.model + " · " + e.lifetime_kwh.toFixed(0) + " kWh total";
+}
+
+// Usual Modbus TCP port per inverter type. A port the user typed is kept.
+const EXTPV_PORTS = { sunspec: 1502, growatt: 502 };
+
+function suggestExtPvPort() {
+  const port = $("cfg_extpv_port");
+  if (!port.value || Object.values(EXTPV_PORTS).includes(+port.value)) port.value = EXTPV_PORTS[$("cfg_extpv_kind").value];
 }
 
 function renderPolicy(o, bridgeSnap) {
@@ -1794,6 +1989,7 @@ async function loadSchedule() {
     wrap.appendChild(cell);
   });
   msg("sched-msg", `${slots.length} slots · source ${j.source || "bridge"}${twoDays ? " (2 days)" : ""}`);
+  lockForViewer();
 }
 
 async function saveSchedule() {
@@ -1815,6 +2011,7 @@ function fillSettingsForm(tele) {
   const sp = st.selling_protection || {};
   $("sp-on").checked = !!sp.on;
   if (sp.threshold_kwh !== undefined) $("sp-kwh").value = sp.threshold_kwh;
+  lockForViewer();
 }
 
 async function loadSchema() {
@@ -1919,6 +2116,7 @@ async function loadSystem() {
   const b = (await call("/api/v1/backups")).j;
   $("backups").innerHTML = "<tr><th>name</th><th>bytes</th><th>when</th><th></th></tr>" +
     (Array.isArray(b) ? b.map((x) => `<tr><td class="mono small">${esc(x.name)}</td><td>${x.bytes}</td><td>${new Date((x.mtime || 0) * 1000).toLocaleString()}</td><td><button data-restore="${esc(x.name)}">restore</button></td></tr>`).join("") : "");
+  lockForViewer();
 }
 
 // ---------------------------------------------------------------- driver settings
@@ -1967,6 +2165,7 @@ function fillSettingsFields(CFG) {
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
   const ep = CFG.external_pv || {};
   $("cfg_extpv_on").checked = !!ep.enabled;
+  $("cfg_extpv_kind").value = ep.kind || "sunspec";
   $("cfg_extpv_host").value = ep.host || "";
   $("cfg_extpv_port").value = ep.port ?? 1502;
   $("cfg_extpv_unit").value = ep.unit_id ?? 1;
@@ -2019,6 +2218,7 @@ function fillSettingsFields(CFG) {
   if ($("p_charge")) $("p_charge").value = po.charge_limit_w ?? 0;
   if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
   updateKrHints();
+  lockForViewer();
 }
 
 function renderSolarStrings(list) {
@@ -2039,6 +2239,7 @@ function renderSolarStrings(list) {
     const rm = tr.querySelector(".rm");
     if (rm) rm.addEventListener("click", () => tr.remove());
   });
+  lockForViewer();
 }
 
 function readSolarStrings() {
@@ -2131,6 +2332,7 @@ async function saveSettings() {
   c.policy = pol;
   c.external_pv = {
     enabled: $("cfg_extpv_on").checked,
+    kind: $("cfg_extpv_kind").value,
     host: $("cfg_extpv_host").value.trim(),
     port: Math.round(n("cfg_extpv_port", 1502)),
     unit_id: Math.round(n("cfg_extpv_unit", 1)),
@@ -2204,6 +2406,7 @@ function wireDriverSettings() {
   });
   $("add-string").addEventListener("click", () => renderSolarStrings([...readSolarStrings(), { name: "", panels: 0, panel_wp: 0, tilt_deg: 30, azimuth_deg: 180, bifacial: false }]));
   $("save-settings").addEventListener("click", saveSettings);
+  $("cfg_extpv_kind").addEventListener("change", suggestExtPvPort);
   $("reload-config").addEventListener("click", loadConfig);
   $("hl_review").addEventListener("click", reviewHardLimits);
   $("hl_apply").addEventListener("click", confirmHardLimits);
@@ -2413,7 +2616,7 @@ async function loadLogs() {
 // ---------------------------------------------------------------- wiring
 
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
-  if (b.id === "adv-toggle") { setAdv(!advOn()); return; }
+  if (b.id === "adv-toggle") { setAdv(!advOn()); TREE_SECTIONS.forEach(showTreePage); return; }
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x === b); });
   show(b.dataset.tab);
   if (b.dataset.tab === "schedule") loadSchedule();
@@ -2421,6 +2624,10 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   if (b.dataset.tab === "system") { if (ROLE === "bridge") loadSystem(); }
   if (b.dataset.tab === "logs") loadLogs();
   if (b.dataset.tab === "plan") loadStatus();
+  if (b.dataset.tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
+  if (b.dataset.tab === "hardware") startHardware();
+  if (TREE_SECTIONS.includes(b.dataset.tab)) showTreePage(b.dataset.tab);
+  lockForViewer();
 }));
 
 $("do-setup").addEventListener("click", doSetup);
@@ -2478,5 +2685,7 @@ $("logq").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs()
 
 wireBridgeSettings();
 wireDriverSettings();
+wireUsers();
+wireTrees();
 try { setAdv(localStorage.getItem("emaldo_adv") === "1"); } catch (e) {}
 boot();

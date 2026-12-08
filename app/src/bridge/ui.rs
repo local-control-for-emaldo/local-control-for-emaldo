@@ -288,6 +288,13 @@ impl Handler for Ui {
                     .unwrap_or_else(|_| b"{\"samples\":[]}".to_vec()))
             }
             ("GET", "/api/v1/stream") => self.stream(),
+            // Machine facts only: the bridge role holds no battery telemetry here.
+            ("GET", "/api/v1/hardware") => Resp::json(
+                serde_json::to_vec(&crate::hardware::live_machine()).unwrap_or_default(),
+            ),
+            ("GET", "/api/v1/hardware/info") => Resp::json(
+                serde_json::to_vec(&crate::hardware::info()).unwrap_or_default(),
+            ),
             ("GET", "/api/v1/events") => Resp::json(
                 serde_json::to_vec(&json!(self.bridge.events(200))).unwrap(),
             ),

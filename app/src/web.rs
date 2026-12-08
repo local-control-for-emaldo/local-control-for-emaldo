@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Johannes Wilm
 //
 // Web UI + REST API. Hand-rolled HTTP/1.1 over TLS (rustls) or plain TCP.
-// Auth: bearer token or session cookie; everything except
-// /api/v1/setup (first boot only) and /api/v1/login requires auth once the
-// admin password is set. Phase 1 is read-only: /api/v1/cmd only accepts
-// diagnostic commands (slave walk); there are no control actions.
+// Auth: bearer token or session cookie, see web/auth.rs for what each access
+// level may call. /api/v1/setup (first boot only), /api/v1/login, /api/v1/role
+// and /api/v1/live work without a session.
 
+use crate::accounts::AccountStore;
 use crate::config::{self, Store as ConfigStore};
 use crate::telemetry::Store as TelemStore;
 use crate::util;
@@ -29,6 +29,8 @@ static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
 pub type CmdHandler =
     Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
 
+mod accounts_api;
+mod auth;
 mod live_api;
 mod price_api;
 mod safety_api;
@@ -37,7 +39,8 @@ pub struct WebServer {
     cfg: Arc<ConfigStore>,
     updater: crate::update::Updater,
     telem: Arc<TelemStore>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: auth::Sessions,
+    accounts: AccountStore,
     started: Instant,
     on_config_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_cmd: Mutex<Option<CmdHandler>>,
@@ -61,9 +64,10 @@ impl WebServer {
     ) -> Arc<WebServer> {
         Arc::new(WebServer {
             updater: crate::update::Updater::new(cfg.dir(), env!("CARGO_PKG_VERSION")),
+            accounts: AccountStore::load(&cfg.dir()),
             cfg,
             telem,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: auth::Sessions::default(),
             started: Instant::now(),
             on_config_change: Mutex::new(None),
             on_cmd: Mutex::new(None),
@@ -235,6 +239,13 @@ impl WebServer {
         };
 
         let stream = reader.get_mut();
+        // One gate for every route; each route still requires a session itself.
+        if let Some(user) = self.current_user(&headers) {
+            if !auth::permits(user.access, &method, &route) {
+                let _ = respond_json(stream, 403, &serde_json::json!({"error": "your account can only view"}));
+                return;
+            }
+        }
         match (method.as_str(), route.as_str()) {
             ("GET", "/") | ("GET", "/index.html") => {
                 let _ = respond(stream, 200, "text/html; charset=utf-8", INDEX_HTML);
@@ -256,10 +267,13 @@ impl WebServer {
             ("GET", "/api/v1/config") => self.api_config(stream, &headers, b"{}"),
             ("POST", "/api/v1/config") => self.api_config(stream, &headers, &body),
             ("GET", "/api/v1/role") => {
+                let user = self.current_user(&headers);
                 let body = serde_json::json!({
                     "role": "driver",
                     "setup_required": self.cfg.get().admin.password_hash.is_empty(),
-                    "authed": self.authed(&headers),
+                    "authed": user.is_some(),
+                    "user": user.as_ref().map(|u| &u.name),
+                    "access": user.as_ref().map(|u| u.access),
                 });
                 let _ = respond_json(stream, 200, &body);
             }
@@ -387,7 +401,7 @@ impl WebServer {
                 if !self.check_auth(stream, &headers) {
                     return;
                 }
-                self.handle_sse(stream);
+                self.handle_sse(stream, || self.current_user(&headers).is_some());
             }
             ("GET", "/api/v1/events") => {
                 if !self.check_auth(stream, &headers) {
@@ -832,14 +846,37 @@ impl WebServer {
                 if !self.check_auth(stream, &headers) {
                     return;
                 }
-                self.handle_password(stream, &body);
+                self.handle_password(stream, &headers, &body);
+            }
+            ("GET" | "POST", "/api/v1/users") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                if let Some(user) = self.current_user(&headers) {
+                    self.users_api(stream, &user, &method, &body);
+                }
+            }
+            ("GET", "/api/v1/hardware") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let report = crate::hardware::live(&self.telem.current(), self.started.elapsed());
+                let _ = respond_json(stream, 200, &report);
+            }
+            ("GET", "/api/v1/hardware/info") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let _ = respond_json(stream, 200, &crate::hardware::info());
             }
             ("POST", "/api/v1/logout") => self.handle_logout(stream, &headers, secure),
             (method, path) if path.starts_with("/api/v1/hardlimits") || path.starts_with("/api/v1/update") => {
                 if !self.check_auth(stream, &headers) {
                     return;
                 }
-                self.safety_api(stream, method, path, &body);
+                if let Some(user) = self.current_user(&headers) {
+                    self.safety_api(stream, &user.name, method, path, &body);
+                }
             }
             _ => {
                 let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#);
@@ -907,32 +944,6 @@ impl WebServer {
         let _ = respond_json(stream, 200, &masked);
     }
 
-    fn authed(&self, headers: &HashMap<String, String>) -> bool {
-        if self.cfg.get().admin.password_hash.is_empty() {
-            return false; // setup mode: API reports setup_required
-        }
-        let mut tok = String::new();
-        if let Some(a) = headers.get("authorization") {
-            tok = a.trim_start_matches("Bearer ").to_string();
-        }
-        if tok.is_empty() {
-            if let Some(c) = headers.get("cookie") {
-                for part in c.split(';') {
-                    let part = part.trim();
-                    if let Some(v) = part.strip_prefix("emaldo_sid=") {
-                        tok = v.to_string();
-                    }
-                }
-            }
-        }
-        if tok.is_empty() {
-            return false;
-        }
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, exp| *exp > Instant::now());
-        sessions.contains_key(&tok)
-    }
-
     /// Returns true when the request may proceed; otherwise writes the
     /// error response and returns false.
     fn check_auth(&self, stream: &mut impl Write, headers: &HashMap<String, String>) -> bool {
@@ -940,7 +951,7 @@ impl WebServer {
             let _ = respond(stream, 200, "application/json", br#"{"setup_required":true}"#);
             return false;
         }
-        if !self.authed(headers) {
+        if self.current_user(headers).is_none() {
             let _ = respond(stream, 401, "application/json", br#"{"error":"unauthorized"}"#);
             return false;
         }
@@ -992,102 +1003,6 @@ impl WebServer {
                 let _ = respond(stream, 500, "application/json", format!(r#"{{"error":"save failed: {e}"}}"#).as_bytes());
             }
         }
-    }
-
-    fn handle_login(&self, stream: &mut impl Write, body: &[u8], secure: bool) {
-        let req: serde_json::Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = respond(stream, 400, "application/json", br#"{"error":"bad json"}"#);
-                return;
-            }
-        };
-        let pw = req["password"].as_str().unwrap_or("");
-        let cfg = self.cfg.get();
-        if cfg.admin.password_hash.is_empty()
-            || util::hash_password(pw, &cfg.admin.password_salt) != cfg.admin.password_hash
-        {
-            let _ = respond(stream, 401, "application/json", br#"{"error":"invalid password"}"#);
-            return;
-        }
-        let tok = util::new_token();
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(tok.clone(), Instant::now() + Duration::from_secs(30 * 24 * 3600));
-        let body = format!(r#"{{"token":"{tok}"}}"#);
-        let sec = if secure { "; Secure" } else { "" };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: emaldo_sid={tok}; Path=/; HttpOnly; SameSite=Strict{sec}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes());
-    }
-
-    /// Change the admin password: current password required, minimum length
-    /// the same as first-run setup.
-    fn handle_password(&self, stream: &mut impl Write, body: &[u8]) {
-        let req: serde_json::Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = respond(stream, 400, "application/json", br#"{"error":"bad json"}"#);
-                return;
-            }
-        };
-        let cur = req["current"].as_str().unwrap_or("");
-        let fresh = req["new"].as_str().unwrap_or("");
-        if !self.check_password(cur) {
-            let _ = respond(stream, 401, "application/json", br#"{"error":"current password does not match"}"#);
-            return;
-        }
-        if fresh.len() < 8 {
-            let _ = respond(stream, 400, "application/json", br#"{"error":"new password must be at least 8 characters"}"#);
-            return;
-        }
-        let mut cfg = self.cfg.get();
-        let salt = util::new_salt();
-        cfg.admin.password_salt = salt.clone();
-        cfg.admin.password_hash = util::hash_password(fresh, &salt);
-        match self.cfg.save(&cfg) {
-            Ok(()) => {
-                self.telem.add_event("warn", "auth", "admin password changed");
-                let _ = respond(stream, 200, "application/json", br#"{"ok":true}"#);
-            }
-            Err(e) => {
-                let _ = respond(stream, 500, "application/json", format!(r#"{{"error":"save failed: {e}"}}"#).as_bytes());
-            }
-        }
-    }
-
-    /// Verify the admin password against the stored hash.
-    fn check_password(&self, pw: &str) -> bool {
-        let cfg = self.cfg.get();
-        !cfg.admin.password_hash.is_empty()
-            && util::hash_password(pw, &cfg.admin.password_salt) == cfg.admin.password_hash
-    }
-
-    /// Drop the caller's session (best effort; returns 200 regardless).
-    fn handle_logout(&self, stream: &mut impl Write, headers: &HashMap<String, String>, secure: bool) {
-        let mut tok = String::new();
-        if let Some(a) = headers.get("authorization") {
-            tok = a.trim_start_matches("Bearer ").to_string();
-        }
-        if tok.is_empty() {
-            if let Some(c) = headers.get("cookie") {
-                for part in c.split(';') {
-                    if let Some(v) = part.trim().strip_prefix("emaldo_sid=") {
-                        tok = v.to_string();
-                    }
-                }
-            }
-        }
-        if !tok.is_empty() {
-            self.sessions.lock().unwrap().remove(&tok);
-        }
-        let sec = if secure { "; Secure" } else { "" };
-        let resp = format!("HTTP/1.1 200 OK\r\nSet-Cookie: emaldo_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{sec}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}");
-        let _ = stream.write_all(resp.as_bytes());
     }
 
     /// Compact read-only daily summary (REST API / HA consumers): current
@@ -1224,14 +1139,15 @@ impl WebServer {
 
     /// Server-sent events of state updates; a comment ping every 15 s
     /// detects dead clients.
-    fn handle_sse(&self, stream: &mut impl Write) {
+    fn handle_sse(&self, stream: &mut impl Write, still_signed_in: impl Fn() -> bool) {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(head.as_bytes()).is_err() {
             return;
         }
         let rx = self.telem.subscribe();
         let mut last_ping = Instant::now();
-        loop {
+        // Ends when the user signs out, is removed or has the password reset.
+        while still_signed_in() {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(st) => {
                     // `kind` lets the page route the frame: a bare state is
