@@ -745,6 +745,7 @@ const PLAN_OPTIONS_BASIC = [
   ["auto", "Auto"],
   ["optimize:greedy", "Quick"],
   ["optimize:dp", "Optimal"],
+  ["optimize:simple", "Simple"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
   ["idle", "Idle"],
@@ -762,6 +763,7 @@ const MODES_ALL = ["auto", "optimize", "idle", "charge", "discharge"];
 // Plain-language help for the Cost Optimizer's planning method.
 const PLANNER_HELP = {
   "greedy": "Quick heuristic: charges in clearly cheap quarters and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings.",
+  "simple": "Charges whenever the price is low and uses the battery only when the price is high enough above that; otherwise it keeps the charge.",
   "dp": "Full cost-optimal plan: works out the cheapest possible schedule for the whole planning horizon at once, taking the buy and sell prices, solar and your usage into account. Uses a little more CPU but typically saves a bit more.",
 };
 
@@ -2578,7 +2580,7 @@ async function applyPolicy() {
   // policy loop uses it. Dotted key updates just this field.
   // The current choice, so the apply message is right even when the planner
   // was already saved (set_mode below carries it for the driver role).
-  const appLabel = planner === "dp" ? "full optimal plan" : "quick plan";
+  const appLabel = { dp: "full optimal plan", simple: "simple plan" }[planner] || "quick plan";
   // Driver role: save only the planner through the config (the set_mode
   // command below carries the mode+planner together). Bridge role: the
   // policy command saves both into the driver table.

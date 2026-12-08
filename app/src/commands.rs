@@ -26,13 +26,14 @@ fn mode_and_planner(mode: &str) -> Result<(&'static str, Option<&'static str>), 
     match mode {
         "quick" => Ok(("optimize", Some("greedy"))),
         "optimal" => Ok(("optimize", Some("dp"))),
+        "simple" => Ok(("optimize", Some("simple"))),
         "auto" => Ok(("auto", None)),
         "idle" => Ok(("idle", None)),
         "charge" => Ok(("charge", None)),
         "discharge" => Ok(("discharge", None)),
         "optimize" => Ok(("optimize", None)),
         other => Err(format!(
-            "invalid mode {other:?} (auto|quick|optimal|idle|charge|discharge|optimize)"
+            "invalid mode {other:?} (auto|quick|optimal|simple|idle|charge|discharge|optimize)"
         )),
     }
 }
@@ -109,7 +110,8 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
                     planner = match p {
                         "greedy" | "quick" => Some("greedy"),
                         "dp" | "optimal" => Some("dp"),
-                        other => return Err(format!("invalid planner {other:?} (greedy|dp)")),
+                        "simple" => Some("simple"),
+                        other => return Err(format!("invalid planner {other:?} (greedy|dp|simple)")),
                     };
                 }
             }
@@ -121,6 +123,7 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             })?;
             let label = match planner {
                 Some("dp") => "optimal",
+                Some("simple") => "simple",
                 Some(_) => "quick",
                 None => mode,
             };

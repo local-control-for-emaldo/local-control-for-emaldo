@@ -60,6 +60,7 @@ mod regs;
 mod rs485;
 mod serial;
 mod sim;
+mod simple;
 mod sleep;
 mod tariff;
 mod telemetry;

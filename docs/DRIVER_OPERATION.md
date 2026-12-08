@@ -645,3 +645,18 @@ guard, the configured limit is used. The Plan page shows the figure.
 
 A planned charge is written at this power even if the fuses would allow more at
 that moment. Manual and emergency charging are not affected.
+
+## The "Simple" planner
+
+For keeping the battery charged (backup power) more than for the last cent
+(`app/src/simple.rs`). Per day of prices:
+
+- **low** = the price of the dearest among the cheapest quarter-hours needed to
+  fill the battery at the planned charge power, never above the median. At or
+  below it the battery charges, whether or not a profitable use follows.
+- **use from** = (low + wear) / round-trip efficiency + wear + minimum spread.
+  At or above it the battery covers the house, down to the reserve.
+- In between the charge is kept.
+
+Raise the reserve to hold more at all times. Backup power needs the inverters
+on, so consider turning "Sleep when idle" off.
