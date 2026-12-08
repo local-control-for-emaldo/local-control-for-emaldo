@@ -260,6 +260,7 @@ function show(which) {
   const appPane = which !== "setup" && which !== "login";
   const f = $("sitefoot");
   if (f) f.hidden = !appPane;
+  placeHero(which);
   // The chart is sized from the element's box, which is zero while hidden:
   // redraw when the pane is actually shown (and after the layout settles).
   if (which === "history") {
@@ -268,6 +269,37 @@ function show(which) {
     renderHistory();
     setTimeout(renderHistory, 60);
   }
+}
+
+// The power flow is also shown on the sign-in view, below the form, fed by the
+// one endpoint that needs no session.
+const LIVE_POLL_MS = 5000;
+let liveTimer = null;
+
+function placeHero(view) {
+  const hero = $("hero");
+  if (!hero) return;
+  clearInterval(liveTimer);
+  liveTimer = null;
+  if (view === "login") {
+    $("login").appendChild(hero);
+    hero.hidden = true; // until there are figures to show
+    refreshLive();
+    liveTimer = setInterval(refreshLive, LIVE_POLL_MS);
+  } else {
+    $("overview").prepend(hero);
+    hero.hidden = false;
+  }
+}
+
+async function refreshLive() {
+  const r = await call("/api/v1/live").catch(() => null);
+  if (!liveTimer || !r) return; // signed in meanwhile, or unreachable
+  const live = r.ok && r.j;
+  $("hero").hidden = !live;
+  if (!live) return;
+  renderHero(live.pv_w, live.grid_w, live.battery_w, live.load_w, live.soc_percent,
+    "updated " + new Date(live.updated_at * 1000).toLocaleTimeString());
 }
 
 function applyRolePanes() {

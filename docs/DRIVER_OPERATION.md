@@ -501,6 +501,14 @@ for 15 min to 5 h, whatever the price.
   apply. It cannot be started while the policy engine is off.
 - The end time is kept in `boost.json`, so a restart resumes the charge.
 
+## Realtime power without signing in
+
+The sign-in page shows the power flow (solar, grid, battery, load, battery %)
+from `GET /api/v1/live`, which needs **no login**: anyone who can reach the web
+port can read it, and it shows when the home is using power. It answers only
+while `web.lan_only` is on (peers outside `web.lan_cidrs` are refused anyway) and
+a password has been set. Everything else still needs a login.
+
 ## Main fuse guard
 
 `policy.fuse_guard` (`enabled`, `main_fuse_a`, `limit_percent`; defaults on,

@@ -29,6 +29,7 @@ static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
 pub type CmdHandler =
     Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
 
+mod live_api;
 mod price_api;
 mod safety_api;
 
@@ -261,6 +262,13 @@ impl WebServer {
                     "authed": self.authed(&headers),
                 });
                 let _ = respond_json(stream, 200, &body);
+            }
+            ("GET", "/api/v1/live") => {
+                // No session needed, see live_api.
+                match live_api::live_json(&self.cfg.get(), &self.telem.current()) {
+                    Some(reply) => { let _ = respond_json(stream, 200, &reply); }
+                    None => { let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#); }
+                }
             }
             ("POST", "/api/v1/login") => self.handle_login(stream, &body, secure),
             ("POST", "/api/v1/setup") => self.handle_setup(stream, &body),
