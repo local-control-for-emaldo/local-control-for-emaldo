@@ -1036,13 +1036,16 @@ function planTimeAxis(x, from, to, top, bottom) {
   const line = (at, colour) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="' + colour + '" stroke-width="1"/>';
   let g = "";
   let day = 0;
-  for (const d = new Date(from * 1000); d.getTime() / 1000 < to; d.setHours(d.getHours() + 1)) {
+  const first = new Date(from * 1000);
+  first.setMinutes(0, 0, 0);
+  if (first.getTime() / 1000 < from) first.setHours(first.getHours() + 1);
+  for (const d = first; d.getTime() / 1000 < to; d.setHours(d.getHours() + 1)) {
     const h = d.getHours();
     if (!hours.includes(h)) continue;
     const at = x(d.getTime() / 1000).toFixed(1);
     g += line(at, h === 0 ? "#ffffff40" : "#ffffff18");
     // The first label starts at the line, clear of the price unit beside it.
-    const anchor = d.getTime() / 1000 === from ? "start" : "middle";
+    const anchor = +at - x(from) < 15 ? "start" : "middle";
     if (days <= 4) g += '<text x="' + at + '" y="' + (bottom + 16) + '" fill="var(--mut)" font-size="10" text-anchor="' + anchor + '">' + String(h).padStart(2, "0") + ":00</text>";
     if (h === 0 && day++ % labelEvery === 0) {
       const label = days <= 4 ? { weekday: "short", day: "numeric", month: "short" } : { day: "numeric", month: "short" };
@@ -1053,18 +1056,37 @@ function planTimeAxis(x, from, to, top, bottom) {
   return g;
 }
 
-// Recorded data for the span on screen. Reloaded when the span changes, when
-// tomorrow's prices arrive, and every quarter-hour for new samples.
-const PLANHIST = { days: 2, key: "", published: [], samples: [], error: "" };
+// What the graph shows. `pan` is how far (s) it is dragged back in time from
+// the default window, `selected` the clicked time. Recorded data is loaded for
+// a wider range than the window, so a drag has something to uncover.
+const PLANHIST = {
+  days: 2, pan: 0, selected: null, drag: null, view: null, plan: null,
+  loaded: [0, 0], stamp: "", request: 0, published: [], samples: [], error: "",
+};
+const PLAN_HISTORY_SECS = 31 * 86400; // as far back as the driver serves prices
 
-async function loadPlanHistory(key, from, to) {
-  PLANHIST.key = key;
+// Never past the default window's end, nor further back than there is data.
+function clampPan(pan, from, to) {
+  const most = Math.max(0, from - (to - PLAN_HISTORY_SECS));
+  return Math.min(most, Math.max(0, Math.round(pan / 900) * 900));
+}
+
+// The time under a horizontal chart position, or null outside the plot.
+function timeAtPosition(view, px) {
+  const share = (px - view.pad) / (view.width - 2 * view.pad);
+  return share < 0 || share >= 1 ? null : view.from + share * (view.to - view.from);
+}
+
+async function loadPlanHistory(stamp, from, to) {
+  PLANHIST.stamp = stamp;
+  PLANHIST.loaded = [from, to];
+  const request = ++PLANHIST.request;
   const span = "?from=" + from + "&to=" + to;
   const [prices, history] = await Promise.all([
     call("/api/v1/prices/range" + span),
     call("/api/v1/history/range" + span),
   ]);
-  if (PLANHIST.key !== key) return; // another span was chosen meanwhile
+  if (PLANHIST.request !== request) return; // another range was asked meanwhile
   PLANHIST.published = (prices.ok && prices.j && prices.j.slots) || [];
   PLANHIST.samples = (history.ok && history.j && history.j.samples) || [];
   const missing = ((prices.j && prices.j.missing) || []).length;
@@ -1075,11 +1097,96 @@ async function loadPlanHistory(key, from, to) {
 
 function setPlanDays(days) {
   PLANHIST.days = days;
-  PLANHIST.key = "";
-  PLANHIST.published = [];
-  PLANHIST.samples = [];
-  document.querySelectorAll("#plan_span button").forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
+  PLANHIST.pan = 0;
+  PLANHIST.stamp = "";
+  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
   refreshPlanView();
+}
+
+function selectionMarker(x, from, to, top, bottom) {
+  const t = PLANHIST.selected;
+  if (t === null || t < from || t >= to) return "";
+  const at = x(t).toFixed(1);
+  const d = new Date(t * 1000);
+  const time = [d.getHours(), d.getMinutes()].map((v) => String(v).padStart(2, "0")).join(":");
+  return '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="#ffd84d" stroke-width="1.5"/>'
+    + '<text x="' + (+at + 3) + '" y="' + (top + 36) + '" fill="#ffd84d" font-size="11" font-weight="700">' + time + "</text>";
+}
+
+// The line under the graph: the clicked time and what applies then.
+function selectionText(t, data) {
+  const when = new Date(t * 1000).toLocaleString(undefined,
+    { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+  const covering = (items, key, secs) => items.find((i) => t >= i[key] && t < i[key] + secs);
+  const parts = [when];
+  const price = covering(data.line, "t", 900);
+  if (price) parts.push("buying price " + toShownPrice(price.price, price.rate).toFixed(2) + " " + priceUnit() + "/kWh" + (price.estimated ? " (estimated)" : ""));
+  const slot = covering(data.planned, "start", 900);
+  const record = slot ? null : covering(data.past, "t", data.step);
+  const power = slot ? slot.power_w || 0 : record ? record.bat : null;
+  if (power !== null) {
+    parts.push((slot ? "planned " : "recorded ")
+      + (Math.abs(power) < 1 ? "idle" : (power > 0 ? "charge " : "discharge ") + (Math.abs(power) / 1000).toFixed(2) + " kW"));
+  }
+  const level = record ? record.soc : slot ? (data.projected.find((p) => p.t >= t) || {}).v : undefined;
+  if (level !== undefined) parts.push("battery " + Math.round(level) + " %");
+  return parts.join(" · ");
+}
+
+function showSelection(data) {
+  const out = $("plan_selected");
+  if (!out) return;
+  out.textContent = PLANHIST.selected === null ? "Click the graph to read a time; drag it to move along the time line."
+    : selectionText(PLANHIST.selected, data);
+}
+
+function redrawPlan() {
+  if (PLANHIST.plan) renderPlanner(PLANHIST.plan);
+}
+
+// Mouse and touch: a press that stays put selects a time, one that moves drags.
+function wirePlanChart() {
+  const svg = $("planner");
+  if (!svg) return;
+  const CLICK_SLACK_PX = 5;
+  const chartX = (e) => {
+    const box = svg.getBoundingClientRect();
+    return (e.clientX - box.left) * (PLANHIST.view.width / box.width);
+  };
+  svg.addEventListener("pointerdown", (e) => {
+    if (!PLANHIST.view || e.button !== 0) return;
+    PLANHIST.drag = { x: chartX(e), pan: PLANHIST.pan, moved: false };
+    svg.setPointerCapture(e.pointerId);
+  });
+  svg.addEventListener("pointermove", (e) => {
+    const drag = PLANHIST.drag;
+    if (!drag) return;
+    const dx = chartX(e) - drag.x;
+    if (!drag.moved && Math.abs(dx) < CLICK_SLACK_PX) return;
+    drag.moved = true;
+    const v = PLANHIST.view;
+    // Pulling to the right uncovers earlier times.
+    PLANHIST.pan = drag.pan + (dx / (v.width - 2 * v.pad)) * (v.to - v.from);
+    redrawPlan();
+  });
+  svg.addEventListener("pointerup", (e) => {
+    const drag = PLANHIST.drag;
+    if (!drag) return;
+    PLANHIST.drag = null;
+    if (!drag.moved) {
+      const t = timeAtPosition(PLANHIST.view, chartX(e));
+      const slot = t === null ? null : Math.floor(t / 900) * 900;
+      PLANHIST.selected = slot === PLANHIST.selected ? null : slot; // again = clear
+    }
+    redrawPlan();
+  });
+  svg.addEventListener("pointercancel", () => { PLANHIST.drag = null; redrawPlan(); });
+  const back = $("plan_now");
+  if (back) back.addEventListener("click", () => {
+    PLANHIST.pan = 0;
+    PLANHIST.selected = null;
+    redrawPlan();
+  });
 }
 
 function renderPlanner(st) {
@@ -1092,14 +1199,24 @@ function renderPlanner(st) {
   const now = Date.now() / 1000;
   const prices = lst && lst.prices;
   const days = PLANHIST.days;
-  const [from, to] = planWindow(days, now, hasTomorrowPrices(prices, now));
-  const key = [from, to, Math.floor(now / 900), FX.currency].join(":");
-  if (PLANHIST.key !== key) loadPlanHistory(key, from, to);
+  PLANHIST.plan = st;
+  const [start, end] = planWindow(days, now, hasTomorrowPrices(prices, now));
+  PLANHIST.pan = clampPan(PLANHIST.pan, start, end);
+  const from = start - PLANHIST.pan, to = end - PLANHIST.pan;
+  // New samples every quarter-hour; no requests while the mouse is dragging.
+  const stamp = [end, Math.floor(now / 900), FX.currency].join(":");
+  const [loadedFrom, loadedTo] = PLANHIST.loaded;
+  if (!PLANHIST.drag && (PLANHIST.stamp !== stamp || from < loadedFrom || to > loadedTo)) {
+    const margin = to - from;
+    loadPlanHistory(stamp, Math.max(end - PLAN_HISTORY_SECS, from - margin), Math.min(end, to + margin));
+  }
+  const back = $("plan_now");
+  if (back) back.hidden = !PLANHIST.pan && PLANHIST.selected === null;
 
   const step = days > 4 ? 3600 : 900;
-  const planned = plan.filter((s) => s.start + 900 > now && s.start < to);
+  const planned = plan.filter((s) => s.start + 900 > Math.max(now, from) && s.start < to);
   const planStart = planned.length ? planned[0].start : now;
-  const past = bucketSamples(PLANHIST.samples, step, from, planStart);
+  const past = bucketSamples(PLANHIST.samples, step, from, Math.min(planStart, to));
   const line = planPrices(PLANHIST.published, plan, from, to);
 
   const H = chartHeight(svg, 220), padL = 34, padB = 22, padT = 12;
@@ -1163,10 +1280,11 @@ function renderPlanner(st) {
   // through the plan's slot powers (dashed).
   const socStyle = 'stroke="#eaf6f1" stroke-width="1.6" opacity="0.85"';
   g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
-  if (lst && lst.battery && lst.battery.capacity_wh > 0) {
+  let projected = [];
+  if (to > now && lst && lst.battery && lst.battery.capacity_wh > 0) {
     const cap = lst.battery.capacity_wh;
     let wh = cap * (lst.battery.soc_percent || 0) / 100;
-    const projected = [{ t: Math.max(from, now), v: lst.battery.soc_percent || 0 }];
+    projected = [{ t: Math.max(from, now), v: lst.battery.soc_percent || 0 }];
     planned.forEach((s) => {
       const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
       wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * hours));
@@ -1177,6 +1295,9 @@ function renderPlanner(st) {
       g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
     });
   }
+  PLANHIST.view = { from, to, width: W, pad: padL };
+  g += selectionMarker(x, from, to, padT, bottom);
+  showSelection({ now, step, line, past, planned, projected });
   // Last, so it stays on top. Redrawn with the chart on every status update.
   g += planNowMarker(x, from, to, padT, bottom, now);
   svg.innerHTML = g;
@@ -2028,7 +2149,8 @@ function wireDriverSettings() {
   $("up_install").addEventListener("click", installUpdate);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
-  document.querySelectorAll("#plan_span button").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
+  document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
+  wirePlanChart();
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }

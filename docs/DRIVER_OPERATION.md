@@ -476,6 +476,8 @@ it is at or below `policy.absolute_min_percent`, whatever the price:
   published prices: yesterday and today until tomorrow's arrive (about 13:00),
   then today and tomorrow. Left of "now" is recorded history, right is the plan.
   Estimated prices for an unpublished day are therefore not shown.
+- A click marks a time and prints price, power and battery level below the graph.
+  Dragging moves back in time (up to 31 days); "Back to now" resets.
 - `GET /api/v1/prices/range?from=&to=` (signed in) returns spot and buying price
   per slot, at most 31 days. Missing days are fetched from Nord Pool once and
   kept, so price day files are retained at least 31 days even if
