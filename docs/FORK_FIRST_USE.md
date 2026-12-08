@@ -34,11 +34,22 @@ See [Driver operation](DRIVER_OPERATION.md) for the details.
 
 ## 1. Get the code
 
-Accept the repository invitation on GitHub. The changes are on the `gui`
-branch, not on `main`:
+Access is read-only, through an SSH key made for this repository. On your
+computer:
 
-    git clone -b gui git@github.com:klaparp/local-control-for-emaldo.git
+    ssh-keygen -t ed25519 -f ~/.ssh/lce_readonly -C lce-readonly
+
+Send the repository owner the **public** file, `~/.ssh/lce_readonly.pub`. Keep
+the other file to yourself. A key already added to a GitHub account cannot be
+used, so make a new one.
+
+When the owner has added it, clone the `gui` branch (the changes are not on
+`main`):
+
+    git clone -b gui -c core.sshCommand="ssh -i ~/.ssh/lce_readonly -o IdentitiesOnly=yes" git@github.com:klaparp/local-control-for-emaldo.git
     cd local-control-for-emaldo/app
+
+Later, `git pull` in that folder fetches new changes.
 
 Build tools (Debian or Ubuntu, with [Rust](https://rustup.rs) installed):
 
@@ -150,9 +161,5 @@ ignores `hardlimits.json`.
 - **External SolarEdge inverter:** Settings → External solar inverter. Enable
   Modbus TCP on the inverter first. The reading is shown on Settings only and
   is not yet part of the house load or the plan.
-- **Update button:** installs releases of this repository. No release has been
-  published yet. It needs a GitHub token saved on the Settings page. GitHub's
-  fine-grained tokens work only for the repository owner; a collaborator would
-  need a classic token with the `repo` scope, which can read and write **all**
-  their private repositories. Do not put such a token on the battery; update
-  with `git pull` and step 5 instead.
+- **Update button:** for the repository owner only. A read-only SSH key gives no
+  access to releases, so update with `git pull` and step 5 instead.
