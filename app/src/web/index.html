@@ -143,6 +143,9 @@ button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
 header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; max-width:860px; margin:0 auto; padding:16px 16px 0; }
 footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:center; line-height:1.5; }
+/* The script hides things with the `hidden` attribute, which any `display`
+   rule here would otherwise override (tabs and the user field when signed out). */
+[hidden] { display:none !important; }
 header nav { display:flex; gap:6px; flex-wrap:wrap; }
 header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
 header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
