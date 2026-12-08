@@ -310,6 +310,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <div data-adv><div class="muted small">Commands sent</div><div class="big" id="c_wcount">–</div></div>
     </div>
     <p class="small" id="c_reason"></p>
+    <p class="muted small" id="c_fuse"></p>
     <p class="muted small" id="c_last"></p>
     <p class="muted small" id="c_modehelp"></p>
     <details data-adv><summary class="muted small">Technical details</summary>
@@ -340,8 +341,8 @@ body:not(.adv) [data-adv] { display:none !important; }
           <option value="optimize:dp">Optimal</option>
         </select>
       </div>
-      <div><label>Max charge (W)</label><input id="p_charge" type="number" min="0" step="100" value="0" placeholder="no limit"></div>
-      <div><label>Max discharge (W)</label><input id="p_discharge" type="number" min="0" step="100" value="0" placeholder="no limit"></div>
+      <div><label>Max charge (W)</label><input id="p_charge" type="number" min="0" max="10000" step="100" value="0" placeholder="no limit"></div>
+      <div><label>Max discharge (W)</label><input id="p_discharge" type="number" min="0" max="10000" step="100" value="0" placeholder="no limit"></div>
       <div><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
       <div><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
     </div>
@@ -349,7 +350,7 @@ body:not(.adv) [data-adv] { display:none !important; }
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits, reserve and schedule still apply.</p>
       <p><b>Quick</b> — the Cost optimizer charges in clearly cheap quarter-hours and discharges in clearly expensive ones. Fast and easy to follow; captures most of the savings.</p>
       <p><b>Optimal</b> — the Cost optimizer plans the whole 48 hours at once for the lowest total bill, taking the buy/sell prices, solar and your usage into account. A little more work for the battery, usually saves a bit more.</p>
-      <p><b>Max charge</b> and <b>Max discharge</b> cap the battery's power (for a weak grid connection or a quieter battery). <b>0 means no limit</b> — leave them at 0 unless you need a cap.</p>
+      <p><b>Max charge</b> and <b>Max discharge</b> cap the battery's power (for a weak grid connection or a quieter battery). The highest allowed value is 10000 W. <b>0 means no limit</b> — leave them at 0 unless you need a cap.</p>
       <p><b>Reserve</b> is the SOC the battery never discharges below; <b>absolute min</b> is a hard floor: at or below it the battery is held and the house is bought from the grid, so the reserve above it can be planned with. The planner's own floor is the reserve, or the absolute min minus the margin set in Settings (advanced).</p>
     </div>
     <label class="cb"><input id="p_sell_from_battery" type="checkbox"> Allow selling battery energy to the grid</label>
@@ -525,6 +526,26 @@ body:not(.adv) [data-adv] { display:none !important; }
     </div>
     <button id="backtest-run" class="ghost">Run backtest (no battery vs greedy vs DP)</button>
     <p class="muted small" id="backtest_msg"></p>
+    <h3>External solar inverter (Modbus TCP)</h3>
+    <div class="row">
+      <div><label><input id="cfg_extpv_on" type="checkbox"> Read an external SolarEdge / SunSpec inverter</label></div>
+      <div><label>IP address or host name</label><input id="cfg_extpv_host" autocomplete="off" placeholder="192.168.1.50"></div>
+      <div><label>Port</label><input id="cfg_extpv_port" type="number" min="1" max="65535" step="1" value="1502"></div>
+      <div><label>Unit (device) ID</label><input id="cfg_extpv_unit" type="number" min="1" max="247" step="1" value="1"></div>
+    </div>
+    <p class="muted small" id="extpv_status"></p>
+    <p class="muted small">Read-only: nothing is written to the inverter. Modbus TCP has no username or password;
+      enable it on the inverter first. SolarEdge usually uses port 1502 (some older models 502) and allows only a
+      limited number of connections.</p>
+    <h3>Main fuse protection</h3>
+    <div class="row">
+      <div><label><input id="cfg_fuse_on" type="checkbox" checked> Limit charging to protect the main fuses</label></div>
+      <div><label>Main fuse size (A per phase)</label><input id="cfg_fuse_a" type="number" min="6" max="125" step="1" value="16"></div>
+      <div><label>Limit at (% of fuse size)</label><input id="cfg_fuse_pct" type="number" min="50" max="100" step="1" value="80"></div>
+    </div>
+    <p class="muted small">The grid meter is watched on each phase. When a phase would pass the limit, charging is
+      reduced; without fresh meter data the battery is not charged. This is an extra safeguard, not a replacement
+      for the fuses.</p>
     <h3>Battery / hardware</h3>
     <div class="row">
       <div data-adv><label>Hardware profile</label><select id="cfg_profile"><option value="powercore2">Power Core 2.0</option></select></div>

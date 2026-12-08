@@ -455,3 +455,33 @@ incremental image over whatever the chip already holds.
   `systemctl reset-failed monitor` before starting it again.
 - **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the
   direct SSH path is unaffected.
+
+## Main fuse guard
+
+`policy.fuse_guard` (`enabled`, `main_fuse_a`, `limit_percent`; defaults on,
+16 A, 80 %) lowers the charge setpoint so no grid phase exceeds the limit
+(`app/src/fuse.rs`). It is the last step of the policy loop.
+
+- Uses the meter's per-phase current; the fullest phase limits all three.
+- The meter is read every 5 s. Reductions are immediate and skip the write rate
+  limits; charging ramps up by at most 1000 W per sample.
+- No meter sample for 20 s, or a phase below 150 V: no charging.
+- In `auto` without a schedule the driver writes nothing, except 0 W on an
+  overload while the battery charges.
+
+Limits: it only reduces charging (it does not discharge to relieve a house
+load, nor limit export); it assumes three inverters, one per phase; it does not
+run when `policy.enabled` is false, and it does not cover raw
+`write_register`. The bridge role has no meter feed, so enable it only with
+the driver. It is not a replacement for the fuses.
+
+## External solar inverter (Modbus TCP)
+
+`external_pv` (`enabled`, `host`, `port` 1502, `unit_id` 1) reads a SolarEdge /
+SunSpec inverter (`app/src/extpv.rs`): model, AC and DC power, lifetime energy
+and status, every 10 s over one reused connection. Only FC03 is sent. Settings
+apply without a restart. Modbus TCP has no login.
+
+Display only: the figures are not part of `telemetry.pv`, the derived house
+load, the PV forecast or the planner. The derived load (`pv + grid - battery`)
+therefore reads low while an AC-coupled inverter produces.

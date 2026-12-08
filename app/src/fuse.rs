@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Main fuse guard: lowers the charge setpoint so that no phase of the grid
+// connection exceeds a chosen share of the main fuse rating.
+//
+// A fuse trips per phase, so the decision uses the grid meter's per-phase
+// current (which includes reactive current), not the total power. The three
+// phase inverters share a setpoint equally, so the most loaded phase decides
+// for all of them. The guard only ever lowers charging.
+//
+// It is a software aid that reacts within seconds; it does not replace the
+// fuses or a certified load balancer.
+
+use crate::config::FuseGuardConfig;
+use crate::telemetry::{FuseStatus, State};
+
+/// A meter sample older than this cannot be trusted to protect the fuses.
+const METER_MAX_AGE_SECS: u64 = 20;
+/// A phase voltage below this means the sample (or the phase) is not usable.
+const MIN_PHASE_VOLTAGE: f64 = 150.0;
+/// Largest increase per meter sample. Reductions are immediate. Bounds the
+/// overshoot while the meter and the inverters lag behind each other.
+const RAMP_UP_W: i32 = 1000;
+/// The inverters are one per phase.
+const PHASES: usize = 3;
+
+#[derive(Debug, Default)]
+pub struct FuseGuard {
+    /// Highest charge power currently allowed.
+    cap_w: i32,
+    /// What the last call let through; bounds how much of the measured grid
+    /// current can be attributed to the battery.
+    granted_w: i32,
+    sample_at: u64,
+}
+
+impl FuseGuard {
+    /// Return the setpoint to use instead of `wanted_w` (+ = charge) and what
+    /// to show the user. Non-charging setpoints pass through unchanged.
+    pub fn limit(
+        &mut self,
+        cfg: &FuseGuardConfig,
+        st: &State,
+        wanted_w: i32,
+        now: u64,
+    ) -> (i32, FuseStatus) {
+        let mut status = FuseStatus {
+            enabled: cfg.enabled,
+            limit_a: cfg.limit_a(),
+            meter_ok: meter_usable(st, now),
+            phase_a: st.meter.current_a,
+            limiting: false,
+        };
+        if !cfg.enabled {
+            *self = FuseGuard::default();
+            return (wanted_w, status);
+        }
+        if !status.meter_ok {
+            // Fail safe: without a measurement, do not charge.
+            *self = FuseGuard::default();
+            status.limiting = wanted_w > 0;
+            return (wanted_w.min(0), status);
+        }
+        if wanted_w <= 0 {
+            // The next charge starts from zero and ramps up again.
+            *self = FuseGuard::default();
+            return (wanted_w, status);
+        }
+        if st.meter.updated_at != self.sample_at {
+            self.sample_at = st.meter.updated_at;
+            let allowed = allowed_charge_w(cfg, st, self.granted_w);
+            self.cap_w = allowed.min(self.cap_w.saturating_add(RAMP_UP_W));
+        }
+        let granted = wanted_w.min(self.cap_w);
+        status.limiting = granted < wanted_w;
+        self.granted_w = granted;
+        (granted, status)
+    }
+}
+
+/// True when any phase is above the limit right now.
+pub fn overloaded(cfg: &FuseGuardConfig, st: &State, now: u64) -> bool {
+    cfg.enabled
+        && meter_usable(st, now)
+        && st.meter.current_a.iter().zip(st.meter.power_w).any(|(amps, watts)| {
+            watts > 0 && *amps > cfg.limit_a()
+        })
+}
+
+fn meter_usable(st: &State, now: u64) -> bool {
+    st.meter.available
+        && now.saturating_sub(st.meter.updated_at) <= METER_MAX_AGE_SECS
+        && st.meter.voltage_v.iter().all(|v| *v >= MIN_PHASE_VOLTAGE)
+}
+
+/// Total charge power that keeps every phase within the limit: what the
+/// battery already draws from the grid plus the headroom of the fullest phase.
+fn allowed_charge_w(cfg: &FuseGuardConfig, st: &State, granted_w: i32) -> i32 {
+    // PV charges the battery on the DC side and does not load the fuses.
+    // Taking the smallest estimate of the battery's grid draw errs on the
+    // side of less charging.
+    let from_grid = (st.battery.power_w - st.pv.power_w).clamp(0.0, f64::from(granted_w));
+    let headroom_per_phase = (0..PHASES)
+        .map(|i| {
+            let volts = st.meter.voltage_v[i];
+            let direction = if st.meter.power_w[i] < 0 { -1.0 } else { 1.0 };
+            volts * (cfg.limit_a() - direction * st.meter.current_a[i])
+        })
+        .fold(f64::INFINITY, f64::min);
+    (from_grid + headroom_per_phase * PHASES as f64).max(0.0) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
+
+    fn cfg() -> FuseGuardConfig {
+        FuseGuardConfig { enabled: true, main_fuse_a: 20, limit_percent: 80 }
+    }
+
+    /// 230 V on all phases with the given currents, all importing.
+    fn state(amps: [f64; 3], at: u64) -> State {
+        let mut st = State::default();
+        st.meter.available = true;
+        st.meter.updated_at = at;
+        st.meter.voltage_v = [230.0; 3];
+        st.meter.current_a = amps;
+        st.meter.power_w = amps.map(|a| (a * 230.0) as i32);
+        st
+    }
+
+    /// Run `samples` meter updates with a constant house load plus a battery
+    /// that follows the previous setpoint.
+    fn settle(house_a: [f64; 3], wanted: i32, samples: u64) -> (i32, [f64; 3]) {
+        let mut guard = FuseGuard::default();
+        let (mut out, mut amps) = (0, house_a);
+        for n in 0..samples {
+            amps = house_a.map(|a| a + f64::from(out) / 3.0 / 230.0);
+            let mut st = state(amps, NOW + n * 5);
+            st.battery.power_w = f64::from(out);
+            out = guard.limit(&cfg(), &st, wanted, NOW + n * 5).0;
+        }
+        (out, amps)
+    }
+
+    #[test]
+    fn ramps_to_the_wanted_power_when_there_is_room() {
+        assert_eq!(settle([1.0, 1.0, 1.0], 5000, 1).0, 1000);
+        assert_eq!(settle([1.0, 1.0, 1.0], 5000, 10).0, 5000);
+    }
+
+    #[test]
+    fn the_fullest_phase_sets_the_limit() {
+        // Limit 16 A; phase 2 has 10 A of house load, so 6 A x 3 x 230 V.
+        let (out, amps) = settle([2.0, 10.0, 3.0], 10_000, 20);
+        assert!((4100..=4140).contains(&out), "{out}");
+        assert!(amps.iter().all(|a| *a <= 16.01), "{amps:?}");
+    }
+
+    #[test]
+    fn a_new_load_reduces_charging_at_once() {
+        let mut guard = FuseGuard::default();
+        let mut out = 0;
+        for n in 0..10 {
+            let mut st = state([f64::from(out) / 690.0; 3], NOW + n);
+            st.battery.power_w = f64::from(out);
+            out = guard.limit(&cfg(), &st, 8000, NOW + n).0;
+        }
+        assert_eq!(out, 8000);
+        let mut st = state([f64::from(out) / 690.0 + 8.0; 3], NOW + 10);
+        st.battery.power_w = f64::from(out);
+        let (reduced, status) = guard.limit(&cfg(), &st, 8000, NOW + 10);
+        assert!((5510..=5530).contains(&reduced), "{reduced}");
+        assert!(status.limiting);
+    }
+
+    #[test]
+    fn house_load_above_the_limit_stops_charging() {
+        assert_eq!(settle([18.0, 1.0, 1.0], 5000, 10).0, 0);
+        assert!(overloaded(&cfg(), &state([18.0, 1.0, 1.0], NOW), NOW));
+    }
+
+    #[test]
+    fn stale_or_missing_meter_data_stops_charging_only() {
+        let st = state([1.0; 3], NOW - METER_MAX_AGE_SECS - 1);
+        let mut guard = FuseGuard::default();
+        assert_eq!(guard.limit(&cfg(), &st, 5000, NOW).0, 0);
+        assert_eq!(guard.limit(&cfg(), &st, -3000, NOW).0, -3000);
+        assert_eq!(guard.limit(&cfg(), &State::default(), 5000, NOW).0, 0);
+    }
+
+    #[test]
+    fn an_unchanged_sample_does_not_ramp_further() {
+        let mut guard = FuseGuard::default();
+        let st = state([1.0; 3], NOW);
+        assert_eq!(guard.limit(&cfg(), &st, 5000, NOW).0, 1000);
+        assert_eq!(guard.limit(&cfg(), &st, 5000, NOW + 5).0, 1000);
+    }
+
+    #[test]
+    fn disabled_guard_changes_nothing() {
+        let off = FuseGuardConfig { enabled: false, ..cfg() };
+        let mut guard = FuseGuard::default();
+        assert_eq!(guard.limit(&off, &State::default(), 9000, NOW).0, 9000);
+    }
+}

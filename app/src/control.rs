@@ -270,7 +270,7 @@ impl Controller {
             return rec;
         }
         // Gate 3: rate limits.
-        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback") {
+        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback" || req.source == SAFETY_SOURCE) {
             rec.result = format!("rejected: {why}");
             self.telem.add_event("warn", "control", format!(
                 "rate-limited write {}={} ({}): {why}", spec.name, req.value, req.source));
@@ -666,6 +666,12 @@ pub trait Actuator: Send + Sync {
     /// the pre-write snapshot; the E2E path honours the same flag.
     fn apply(&self, watts: i32, reason: &str);
 
+    /// A reduction demanded by a safety limit: it must not be dropped by the
+    /// write rate limits.
+    fn apply_safety(&self, watts: i32, reason: &str) {
+        self.apply(watts, reason);
+    }
+
     /// What has actually been applied, for the engine's retry logic and for the
     /// web UI.
     fn status(&self) -> Applied;
@@ -696,8 +702,11 @@ impl RegisterActuator {
     }
 }
 
-impl Actuator for RegisterActuator {
-    fn apply(&self, watts: i32, reason: &str) {
+/// Write source that bypasses the rate limits (never the other gates).
+const SAFETY_SOURCE: &str = "fuse-guard";
+
+impl RegisterActuator {
+    fn send(&self, watts: i32, source: &str, reason: &str) {
         let scale = self.cfg.get().control.power_scale.max(1);
         // Watts here are SYSTEM-wide; the controller divides per phase and
         // applies the exact per-phase-count range check. Clamp only against
@@ -710,7 +719,17 @@ impl Actuator for RegisterActuator {
         // + = charge) is the register that actually steers battery flow;
         // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
         self.ctrl
-            .request_system(crate::regs::hs_control::MAX_POWER, reg, "policy", reason);
+            .request_system(crate::regs::hs_control::MAX_POWER, reg, source, reason);
+    }
+}
+
+impl Actuator for RegisterActuator {
+    fn apply(&self, watts: i32, reason: &str) {
+        self.send(watts, "policy", reason);
+    }
+
+    fn apply_safety(&self, watts: i32, reason: &str) {
+        self.send(watts, SAFETY_SOURCE, reason);
     }
 
     fn status(&self) -> Applied {

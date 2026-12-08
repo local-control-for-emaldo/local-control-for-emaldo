@@ -1095,6 +1095,31 @@ impl WebServer {
             }
         };
         self.cfg.merge_secrets(&mut in_cfg);
+        // Refuse rather than silently cap, so the user sees what happened.
+        if !in_cfg.policy.power_limits_valid() {
+            let error = format!(
+                r#"{{"error":"max charge and discharge must be 0..{} W"}}"#,
+                config::MAX_BATTERY_POWER_W
+            );
+            let _ = respond(stream, 400, "application/json", error.as_bytes());
+            return;
+        }
+        if !in_cfg.policy.fuse_guard.valid() {
+            let error = format!(
+                r#"{{"error":"main fuse must be {}..{} A and the limit {}..{} %"}}"#,
+                config::MAIN_FUSE_A_RANGE.start(),
+                config::MAIN_FUSE_A_RANGE.end(),
+                config::FUSE_LIMIT_PERCENT_RANGE.start(),
+                config::FUSE_LIMIT_PERCENT_RANGE.end()
+            );
+            let _ = respond(stream, 400, "application/json", error.as_bytes());
+            return;
+        }
+        if !in_cfg.external_pv.valid() {
+            let error = br#"{"error":"external PV: check the address, port (1-65535) and unit ID (1-247)"}"#;
+            let _ = respond(stream, 400, "application/json", error);
+            return;
+        }
         // A DK grid-tariff overlay only makes sense for a DK price area; clear
         // it when the area changes away from DK so it is never misapplied.
         let new_dk = area_is_dk(&in_cfg.prices.area);

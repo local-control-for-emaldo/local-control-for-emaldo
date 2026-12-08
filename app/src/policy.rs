@@ -146,6 +146,7 @@ impl Engine {
         // Measured housekeeping bleed (W the battery loses at setpoint 0),
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
         let mut bleed_ema: f64 = 0.0;
+        let mut fuse_guard = crate::fuse::FuseGuard::default();
         // Replan cache: the plan is recomputed only when its inputs move
         // (slot boundary, new prices/forecast, SOC drift, config change),
         // not on every 5 s tick — the per-tick recompute used to rewrite a
@@ -399,6 +400,17 @@ impl Engine {
             if let Some(sc) = &self.sleep {
                 sc.set_desired(want_sleep, &reason);
             }
+            let hands_off = cfg.mode == "auto"
+                && cfg.override_slots.is_empty()
+                && cfg.override_default == 0x80;
+            // Last word on the setpoint: the main fuses.
+            let wanted_w = setpoint_w;
+            let (setpoint_w, fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+            let reason = if setpoint_w < wanted_w {
+                format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
+            } else {
+                reason
+            };
             let cs = self.act.status();
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
             self.telem.update(|s| {
@@ -408,16 +420,21 @@ impl Engine {
                 s.policy.reason = reason.clone();
                 s.policy.summary = summary;
                 s.policy.self_consumption_w = bleed_ema;
+                s.policy.fuse = fuse;
                 s.control.writes_enabled = cs.writes_enabled;
                 s.control.write_count = cs.write_count;
                 s.control.last_result = cs.last_result.clone();
                 s.control.last_plain = cs.last_plain.clone();
                 s.control.snapshot_taken = cs.snapshot_taken;
             });
-            if cfg.mode == "auto"
-                && cfg.override_slots.is_empty()
-                && cfg.override_default == 0x80
-            {
+            if hands_off {
+                // A setpoint stays latched in the inverters, so even here an
+                // overload while charging has to be answered.
+                if st.battery.power_w > 100.0
+                    && crate::fuse::overloaded(&cfg.fuse_guard, &st, now)
+                {
+                    self.act.apply_safety(0, "fuse guard: main fuse limit exceeded");
+                }
                 last_sent = None; // hands off; next non-auto tick writes fresh
                 continue;
             }
@@ -438,7 +455,12 @@ impl Engine {
             if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
                 last_sent = Some(reg);
                 ticks_since_send = 0;
-                self.act.apply(reg, &reason);
+                // Only a reduction is urgent; the ramp back up is not.
+                if reg < wanted_w && cs.confirmed_w.is_none_or(|current| reg < current) {
+                    self.act.apply_safety(reg, &reason);
+                } else {
+                    self.act.apply(reg, &reason);
+                }
             }
         }
     }
@@ -649,6 +671,13 @@ fn plain_summary(
         }
     };
 
+    if reason.starts_with("fuse guard") {
+        return if setpoint_w > 0 {
+            format!("Protecting the main fuses: charging is limited to {}.", power(setpoint_w))
+        } else {
+            "Protecting the main fuses: the battery is not charged right now (a phase has no room, or there is no fresh grid meter data).".into()
+        };
+    }
     if reason.starts_with("watchdog") {
         return "Safety stop: no fresh data from the battery, so its power is held at 0.".into();
     }

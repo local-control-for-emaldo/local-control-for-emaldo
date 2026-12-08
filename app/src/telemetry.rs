@@ -77,7 +77,21 @@ pub struct McuState {
 
 /// Phase-2 policy engine state (updated each policy tick).
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct FuseStatus {
+    pub enabled: bool,
+    /// False when there is no fresh, plausible meter sample.
+    pub meter_ok: bool,
+    /// Charging is currently held below what the policy asked for.
+    pub limiting: bool,
+    pub limit_a: f64,
+    pub phase_a: [f64; 3],
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct PolicyInfo {
+    /// What the main fuse guard sees and does.
+    #[serde(default)]
+    pub fuse: FuseStatus,
     pub mode: String,
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,
@@ -216,6 +230,8 @@ pub struct MeterState {
     pub updated_at: u64,
     pub voltage_v: [f64; 3],
     pub current_a: [f64; 3],
+    /// Active power per phase, W (+ = import).
+    pub power_w: [i32; 3],
     /// Grid import/export at the meter, W.
     pub import_w: f64,
     pub export_w: f64,
@@ -235,6 +251,8 @@ pub struct State {
     pub battery: BatteryState,
     pub inverters: Vec<InverterState>,
     pub pv: PvState,
+    /// External solar inverter (Modbus TCP), separate from the unit's own PV.
+    pub external_pv: ExternalPvState,
     pub load: PowerReading,
     /// Total inverter -> AC line output ("keep-on"/backup circuits), summed
     /// over all inverters. Vendor channel `KeepOn` = hermes
@@ -262,6 +280,20 @@ pub struct State {
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ExternalPvState {
+    pub enabled: bool,
+    pub connected: bool,
+    /// Time of the last successful read.
+    pub updated_at: u64,
+    pub model: String,
+    pub status: String,
+    pub ac_power_w: f64,
+    pub dc_power_w: f64,
+    pub lifetime_kwh: f64,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

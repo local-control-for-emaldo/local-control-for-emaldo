@@ -253,6 +253,50 @@ pub struct AdminConfig {
     pub password_salt: String,
 }
 
+/// Highest battery charge or discharge power the system can handle (whole
+/// bank, all phases together).
+pub const MAX_BATTERY_POWER_W: i32 = 10_000;
+
+pub const MAIN_FUSE_A_RANGE: std::ops::RangeInclusive<u32> = 6..=125;
+pub const FUSE_LIMIT_PERCENT_RANGE: std::ops::RangeInclusive<u32> = 50..=100;
+
+/// Main fuse guard (see fuse.rs). On by default with a small fuse, so an
+/// installation that never set its size errs on the safe side.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuseGuardConfig {
+    pub enabled: bool,
+    /// Rating of each phase's main fuse, A.
+    pub main_fuse_a: u32,
+    /// Share of the rating at which charging is limited, %.
+    pub limit_percent: u32,
+}
+
+impl Default for FuseGuardConfig {
+    fn default() -> Self {
+        FuseGuardConfig { enabled: true, main_fuse_a: 16, limit_percent: 80 }
+    }
+}
+
+impl FuseGuardConfig {
+    /// Highest current per phase the guard allows, A.
+    pub fn limit_a(&self) -> f64 {
+        f64::from(self.main_fuse_a) * f64::from(self.limit_percent) / 100.0
+    }
+
+    pub fn valid(&self) -> bool {
+        MAIN_FUSE_A_RANGE.contains(&self.main_fuse_a)
+            && FUSE_LIMIT_PERCENT_RANGE.contains(&self.limit_percent)
+    }
+
+    fn clamp(&mut self) {
+        self.main_fuse_a = self.main_fuse_a.clamp(*MAIN_FUSE_A_RANGE.start(), *MAIN_FUSE_A_RANGE.end());
+        self.limit_percent = self
+            .limit_percent
+            .clamp(*FUSE_LIMIT_PERCENT_RANGE.start(), *FUSE_LIMIT_PERCENT_RANGE.end());
+    }
+}
+
 /// Phase-2 policy engine. Owns the app-level state the vendor kept in
 /// leveldb (mode, reserve, limits, override slots) and translates it to
 /// hardware setpoints. Everything here is computed and journaled even
@@ -324,6 +368,9 @@ pub struct PolicyConfig {
     /// the entire housekeeping bleed (live-verified: packs read 0.00 A).
     #[serde(default)]
     pub sleep: SleepConfig,
+    /// Protects the facility's main fuses by lowering the charge power.
+    #[serde(default)]
+    pub fuse_guard: FuseGuardConfig,
 }
 
 /// Sleep-mode settings. The switches auto-revert ~15-20 s after a single
@@ -602,6 +649,7 @@ impl Default for PolicyConfig {
             override_default: default_override_default(),
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
+            fuse_guard: FuseGuardConfig::default(),
         }
     }
 }
@@ -768,6 +816,38 @@ impl Default for HistoryConfig {
     }
 }
 
+/// External solar inverter read over Modbus TCP (see extpv.rs). Modbus has no
+/// login: the address, port and unit id are all it takes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalPvConfig {
+    pub enabled: bool,
+    /// IP address or host name of the inverter.
+    pub host: String,
+    pub port: u16,
+    pub unit_id: u8,
+}
+
+impl Default for ExternalPvConfig {
+    fn default() -> Self {
+        // 1502 and unit 1 are SolarEdge's usual values.
+        ExternalPvConfig { enabled: false, host: String::new(), port: 1502, unit_id: 1 }
+    }
+}
+
+impl ExternalPvConfig {
+    pub fn active(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty()
+    }
+
+    pub fn valid(&self) -> bool {
+        let host = self.host.trim();
+        let host_ok = host.len() <= 253
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+        host_ok && self.port > 0 && (1..=247).contains(&self.unit_id)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -793,6 +873,8 @@ pub struct Config {
     pub paths: PathsConfig,
     #[serde(default)]
     pub history: HistoryConfig,
+    #[serde(default)]
+    pub external_pv: ExternalPvConfig,
 }
 
 fn default_true() -> bool {
@@ -1065,6 +1147,21 @@ pub struct Store {
     /// (e.g. Apply policy sets dp, then an earlier in-flight charge-limit save
     /// lands with the old "greedy").
     save_lock: std::sync::Mutex<()>,
+}
+
+impl PolicyConfig {
+    /// Keep both power limits within what the hardware can handle (0 stays
+    /// "no limit"). Applied on load and save, so no source can exceed it.
+    pub fn clamp_power_limits(&mut self) {
+        self.charge_limit_w = self.charge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
+        self.discharge_limit_w = self.discharge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
+        self.fuse_guard.clamp();
+    }
+
+    pub fn power_limits_valid(&self) -> bool {
+        let range = 0..=MAX_BATTERY_POWER_W;
+        range.contains(&self.charge_limit_w) && range.contains(&self.discharge_limit_w)
+    }
 }
 
 /// The shared document: one JSON object, `driver` holding this struct. The
@@ -1541,6 +1638,7 @@ impl Store {
             None => return Err(format!("parse {}: not a JSON object", path.display())),
         };
         cfg.hardware.resolve();
+        cfg.policy.clamp_power_limits();
         Ok(Arc::new(Store {
             inner: RwLock::new(cfg),
             path: path.to_path_buf(),
@@ -1571,8 +1669,10 @@ impl Store {
         if let Some(dir) = self.path.parent() {
             let _ = fs::create_dir_all(dir);
         }
+        let mut cfg = cfg.clone();
+        cfg.policy.clamp_power_limits();
         let old = fs::read_to_string(&self.path).unwrap_or_default();
-        let text = shared::merge_driver_doc(&old, cfg)?;
+        let text = shared::merge_driver_doc(&old, &cfg)?;
         let tmp = self.path.with_extension("tmp");
         {
             let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -1585,7 +1685,7 @@ impl Store {
             let _ = fs::set_permissions(&bak, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         }
         fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
-        *self.inner.write().unwrap() = cfg.clone();
+        *self.inner.write().unwrap() = cfg;
         Ok(())
     }
 
@@ -1799,5 +1899,28 @@ mod driver_config_shape {
         }"#;
         let t = shared::driver_table(text).expect("object");
         assert_eq!(t["hardware"]["mcu_port"], serde_json::json!("/dev/inner"));
+    }
+}
+
+#[cfg(test)]
+mod power_limit_tests {
+    use super::*;
+
+    #[test]
+    fn limits_above_the_hardware_maximum_are_capped_on_load_and_save() {
+        let path = std::env::temp_dir().join(format!("lce-limits-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"driver": {"policy": {"charge_limit_w": 50000, "discharge_limit_w": 4000}}}"#).unwrap();
+        let store = Store::load(&path).unwrap();
+        let mut cfg = store.get();
+        assert_eq!(cfg.policy.charge_limit_w, MAX_BATTERY_POWER_W);
+        assert_eq!(cfg.policy.discharge_limit_w, 4000);
+
+        cfg.policy.discharge_limit_w = 100_000;
+        assert!(!cfg.policy.power_limits_valid());
+        store.save(&cfg).unwrap();
+        assert_eq!(store.get().policy.discharge_limit_w, MAX_BATTERY_POWER_W);
+        assert_eq!(Store::load(&path).unwrap().get().policy.discharge_limit_w, MAX_BATTERY_POWER_W);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bak"));
     }
 }

@@ -28,7 +28,9 @@ mod display;
 mod dns;
 mod dp;
 mod eds;
+mod extpv;
 mod font;
+mod fuse;
 mod geo;
 mod mcu;
 mod meter;
@@ -1271,6 +1273,8 @@ fn main() {
             telem.clone(),
         );
     }
+    // Idle until enabled in the settings.
+    extpv::start(store.clone(), telem.clone());
     if cfg0.solar.enabled {
         eprintln!(
             "solar forecast: {} strings, {:.2} kWp @ {:.4},{:.4}",

@@ -128,16 +128,18 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         }
         "set_charge_limit" => {
             let w = args["watts"].as_i64().ok_or("missing watts")?;
-            if !(0..=36000).contains(&w) {
-                return Err("watts out of range 0..36000".into());
+            let max = i64::from(crate::config::MAX_BATTERY_POWER_W);
+            if !(0..=max).contains(&w) {
+                return Err(format!("watts out of range 0..{max}"));
             }
             update_config(ctx, |c| c.policy.charge_limit_w = w as i32)?;
             Ok(format!("charge limit set to {w} W"))
         }
         "set_discharge_limit" => {
             let w = args["watts"].as_i64().ok_or("missing watts")?;
-            if !(0..=36000).contains(&w) {
-                return Err("watts out of range 0..36000".into());
+            let max = i64::from(crate::config::MAX_BATTERY_POWER_W);
+            if !(0..=max).contains(&w) {
+                return Err(format!("watts out of range 0..{max}"));
             }
             update_config(ctx, |c| c.policy.discharge_limit_w = w as i32)?;
             Ok(format!("discharge limit set to {w} W"))

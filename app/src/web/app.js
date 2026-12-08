@@ -555,6 +555,9 @@ function renderDriverState(st) {
   if (st.prices && st.prices.area) src += treeRow("Prices", st.prices.area + " · now " +
     (st.prices.next_slots && st.prices.next_slots[0] ? st.prices.next_slots[0].eur_kwh.toFixed(3) + " " + (st.prices.currency || "") : "–"));
   if (st.solar && st.solar.kwp) src += treeRow("PV forecast", st.solar.kwp.toFixed(2) + " kWp · " + (st.solar.today_kwh || 0).toFixed(1) + " kWh today");
+  const ext = extPvText(st.external_pv);
+  if (ext) src += treeRow("External PV", esc(ext));
+  if ($("extpv_status")) $("extpv_status").textContent = ext ? "Status: " + ext : "Status: not in use.";
   tree += treeGroup("Sources", src);
   const stEl = $("s_tree");
   if (stEl) stEl.innerHTML = tree;
@@ -575,6 +578,23 @@ function renderDriverState(st) {
 
 // ---------------------------------------------------------------- plan
 
+// One line about the main fuse guard for the Plan page.
+function fuseText(f) {
+  if (!f || f.limit_a === undefined) return "";
+  if (!f.enabled) return "Main fuse protection is off.";
+  if (!f.meter_ok) return "Main fuse protection: no grid meter data — charging is blocked.";
+  const phases = f.phase_a.map((a, i) => "L" + (i + 1) + " " + a.toFixed(1)).join(" · ");
+  return "Main fuse protection: " + phases + " A (limit " + f.limit_a.toFixed(1) + " A)"
+    + (f.limiting ? " — limiting charging now" : "");
+}
+
+// One line about the external solar inverter; empty when it is not in use.
+function extPvText(e) {
+  if (!e || !e.enabled) return "";
+  if (!e.connected) return "not connected — " + (e.error || "waiting");
+  return Math.round(e.ac_power_w) + " W · " + e.status + " · " + e.model + " · " + e.lifetime_kwh.toFixed(0) + " kWh total";
+}
+
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
   $("c_mode").textContent = MODE_NAME[appliedMode()] || appliedMode() || "Auto";
@@ -582,6 +602,7 @@ function renderPolicy(o, bridgeSnap) {
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.
   $("c_reason").textContent = pol.summary || pol.reason || "";
+  $("c_fuse").textContent = fuseText(pol.fuse);
   $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
   const rr = $("c_reason_raw");
   if (rr) rr.textContent = pol.reason ? "reason: " + pol.reason : "";
@@ -738,6 +759,20 @@ function showPlanMessage(text) {
   if (note) note.textContent = text;
 }
 
+// Vertical "now" line on the plan chart, with the local time. `x` maps a slot
+// index to a position and may be fractional, so the line sits within its
+// 15-minute slot. Empty when the plan does not cover the current time.
+function planNowMarker(plan, x, top, bottom, now) {
+  const slotSecs = 900;
+  const i = plan.findIndex((s) => now >= s.start && now < s.start + slotSecs);
+  if (i < 0) return "";
+  const at = x(i + (now - plan[i].start) / slotSecs).toFixed(1);
+  const d = new Date(now * 1000);
+  const time = [d.getHours(), d.getMinutes()].map((v) => String(v).padStart(2, "0")).join(":"); // 24 h, like the axis
+  return '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="#ff5c5c" stroke-width="1.5"/>'
+    + '<text x="' + (+at + 3) + '" y="' + (top + 22) + '" fill="#ff5c5c" font-size="10">now ' + time + "</text>";
+}
+
 function renderPlanner(st) {
   const svg = document.getElementById("planner");
   if (!svg) return;
@@ -829,6 +864,8 @@ function renderPlanner(st) {
       g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
     });
   }
+  // Last, so it stays on top. Redrawn with the chart on every status update.
+  g += planNowMarker(plan, x, padT, H - padB, Date.now() / 1000);
   svg.innerHTML = g;
   if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %"
     + (estIdx >= 0 ? " · prices after midnight are ESTIMATED (today's curve repeated; day-ahead publishes around midday)" : "");
@@ -1421,6 +1458,15 @@ function fillSettingsFields(CFG) {
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
+  const ep = CFG.external_pv || {};
+  $("cfg_extpv_on").checked = !!ep.enabled;
+  $("cfg_extpv_host").value = ep.host || "";
+  $("cfg_extpv_port").value = ep.port ?? 1502;
+  $("cfg_extpv_unit").value = ep.unit_id ?? 1;
+  const fg = po.fuse_guard || {};
+  $("cfg_fuse_on").checked = fg.enabled !== false;
+  $("cfg_fuse_a").value = fg.main_fuse_a ?? 16;
+  $("cfg_fuse_pct").value = fg.limit_percent ?? 80;
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
   $("cfg_opt_max").value = op.max_soc_percent ?? 100;
@@ -1549,6 +1595,11 @@ async function saveSettings() {
   pol.reserve_percent = n("cfg_reserve", 15);
   pol.absolute_min_percent = n("cfg_absmin", 10);
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
+  pol.fuse_guard = {
+    enabled: $("cfg_fuse_on").checked,
+    main_fuse_a: Math.round(n("cfg_fuse_a", 16)),
+    limit_percent: Math.round(n("cfg_fuse_pct", 80)),
+  };
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
@@ -1570,6 +1621,12 @@ async function saveSettings() {
     }),
   });
   c.policy = pol;
+  c.external_pv = {
+    enabled: $("cfg_extpv_on").checked,
+    host: $("cfg_extpv_host").value.trim(),
+    port: Math.round(n("cfg_extpv_port", 1502)),
+    unit_id: Math.round(n("cfg_extpv_unit", 1)),
+  };
   c.hardware = Object.assign(c.hardware || {}, {
     profile: $("cfg_profile").value,
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
@@ -1701,12 +1758,19 @@ function wireDriverSettings() {
   });
 }
 
+// Must match MAX_BATTERY_POWER_W in config.rs.
+const MAX_BATTERY_POWER_W = 10000;
+
 async function applyPolicy() {
   const opt = $("p_mode").value;
   const mode = planOptMode(opt);
   const planner = planOptPlanner(opt);
   const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0,
     absmin: $("p_absmin") ? (+$("p_absmin").value || 0) : null };
+  if ([p.charge, p.discharge].some((w) => w < 0 || w > MAX_BATTERY_POWER_W)) {
+    msg("p-msg", "Max charge and discharge must be 0–" + MAX_BATTERY_POWER_W + " W — not applied", "warn");
+    return;
+  }
   // Persist the planner choice (only meaningful for the Cost Optimizer) so the
   // policy loop uses it. Dotted key updates just this field.
   // The current choice, so the apply message is right even when the planner

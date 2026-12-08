@@ -156,8 +156,12 @@ impl Counters {
     }
 }
 
-/// Background sampler: reads the meter every `interval_secs` (windowed),
-/// integrates energy, and publishes grid/load + counters into telemetry.
+/// Pace of the meter reads.
+const SAMPLE_SECS: u64 = 5;
+
+/// Background sampler: reads the meter every `SAMPLE_SECS` (windowed),
+/// integrates energy, publishes grid/load + counters into telemetry, and
+/// saves the counters every `interval_secs`.
 pub fn start(
     dir: std::path::PathBuf,
     port: String,
@@ -172,6 +176,7 @@ pub fn start(
         .spawn(move || {
             let mut counters = Counters::load(&dir);
             let mut misses = 0u32;
+            let mut stored_at = 0u64;
             loop {
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
@@ -180,7 +185,12 @@ pub fn start(
                         }
                         misses = 0;
                         counters.integrate(&r, tz_offset);
-                        counters.store(&dir);
+                        // The fuse guard needs frequent samples; the file
+                        // keeps the configured pace to spare the flash.
+                        if r.at.saturating_sub(stored_at) >= interval_secs {
+                            counters.store(&dir);
+                            stored_at = r.at;
+                        }
                         publish(&telem, &counters, &r);
                     }
                     None => {
@@ -194,7 +204,7 @@ pub fn start(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval_secs.max(5)));
+                std::thread::sleep(Duration::from_secs(SAMPLE_SECS));
             }
         })
         .expect("spawn meter sampler");
@@ -207,6 +217,7 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             updated_at: r.at,
             voltage_v: r.voltage_v,
             current_a: r.current_a,
+            power_w: r.power_w,
             import_w: r.import_w as f64,
             export_w: r.export_w as f64,
             net_w: if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 },
