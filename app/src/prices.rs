@@ -213,6 +213,55 @@ pub fn prune_cache(dir: &Path, area: &str, today: &str, keep_days: u64) {
     }
 }
 
+/// How far back the web UI can show prices. Day files are kept at least this
+/// long, so looking back does not fetch the same days again after each refresh.
+pub const HISTORY_DAYS: u64 = 31;
+
+/// A published day never changes, so the cache is preferred over the API.
+fn published_day(
+    dir: &Path,
+    area: &str,
+    currency: &str,
+    date: &str,
+    fetcher: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<Slot>, String> {
+    match load_cached(&cache_path(dir, area, date)) {
+        Some(c) if c.currency == currency && !c.slots.is_empty() => Ok(c.slots),
+        _ => day(dir, area, currency, date, fetcher).map(|(_, slots)| slots),
+    }
+}
+
+/// Slots starting in `[from, to)`, and the delivery dates that could not be
+/// had. The span is cut to the newest `HISTORY_DAYS` before `to`.
+pub fn range(
+    dir: &Path,
+    area: &str,
+    currency: &str,
+    offset_secs: i64,
+    (from, to): (i64, i64),
+    mut fetcher: impl FnMut(&str) -> Result<String, String>,
+) -> (Vec<Slot>, Vec<String>) {
+    let from = from.max(to.saturating_sub(HISTORY_DAYS as i64 * 86_400));
+    let mut slots = Vec::new();
+    let mut missing = Vec::new();
+    if from >= to {
+        return (slots, missing);
+    }
+    let first = (from + offset_secs).div_euclid(86_400);
+    let last = (to - 1 + offset_secs).div_euclid(86_400);
+    for day_number in first..=last {
+        let date = timectl::date_string(day_number * 86_400, 0);
+        match published_day(dir, area, currency, &date, &mut fetcher) {
+            Ok(found) => slots.extend(found),
+            Err(_) => missing.push(date),
+        }
+    }
+    slots.retain(|s| s.start >= from && s.start < to);
+    slots.sort_by_key(|s| s.start);
+    slots.dedup_by_key(|s| s.start);
+    (slots, missing)
+}
+
 /// Like `refresh` but with an explicit price-cache retention in days.
 pub fn refresh_keep(
     dir: &Path,
@@ -251,7 +300,7 @@ pub fn refresh_keep(
     // Persist the combined view for fast reload.
     store_cached(&dir.join(format!("prices-{area}-latest.json")), &out);
     // Housekeeping: drop per-day cache files older than a few days.
-    prune_cache(dir, area, &today, keep_days);
+    prune_cache(dir, area, &today, keep_days.max(HISTORY_DAYS));
     Ok(out)
 }
 
@@ -343,15 +392,18 @@ pub fn refresh_live_keep(
     offset_secs: i64,
     keep_days: u64,
 ) -> Result<Prices, String> {
-    refresh_keep(dir, area, currency, offset_secs, keep_days, |url| {
-        let rest = url
-            .split_once("://")
-            .map(|(_, r)| r)
-            .ok_or_else(|| "bad url".to_string())?;
-        let (hostport, pathq) = rest.split_once('/').ok_or_else(|| "bad url".to_string())?;
-        let host = hostport.split(':').next().unwrap_or(hostport);
-        https_get(host, API_PORT, &format!("/{pathq}"))
-    })
+    refresh_keep(dir, area, currency, offset_secs, keep_days, fetch_url)
+}
+
+/// Live fetcher for the URLs from `build_url`.
+pub fn fetch_url(url: &str) -> Result<String, String> {
+    let rest = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .ok_or_else(|| "bad url".to_string())?;
+    let (hostport, pathq) = rest.split_once('/').ok_or_else(|| "bad url".to_string())?;
+    let host = hostport.split(':').next().unwrap_or(hostport);
+    https_get(host, API_PORT, &format!("/{pathq}"))
 }
 
 /// Background refresher: fetch today+tomorrow and publish a compact view into
@@ -460,6 +512,51 @@ fn publish(telem: &crate::telemetry::Store, p: &Prices, offset: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn day_body(start: &str) -> String {
+        format!(r#"{{"multiAreaEntries":[{{"deliveryStart":"{start}","entryPerArea":{{"SE4":100.0}}}}]}}"#)
+    }
+
+    #[test]
+    fn range_uses_the_cache_filters_and_reports_missing_days() {
+        let dir = std::env::temp_dir().join(format!("lce-price-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2026-12-06 and 07, as UTC delivery days.
+        let from = timectl::ymd_to_unix_days(2026, 12, 6) * 86_400;
+        let span = (from, from + 2 * 86_400);
+        let mut calls = 0;
+        let (slots, missing) = range(&dir, "SE4", "EUR", 0, span, |url| {
+            calls += 1;
+            if url.contains("2026-12-06") {
+                Ok(day_body("2026-12-06T10:00:00Z"))
+            } else {
+                Err("offline".into())
+            }
+        });
+        assert_eq!((slots.len(), calls), (1, 2));
+        assert_eq!(missing, vec!["2026-12-07".to_string()]);
+        // The fetched day now comes from the cache.
+        let (again, _) = range(&dir, "SE4", "EUR", 0, span, |url| {
+            assert!(url.contains("2026-12-07"), "{url}");
+            Err("offline".into())
+        });
+        assert_eq!(again.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_is_bounded() {
+        let mut calls = 0;
+        let to = timectl::ymd_to_unix_days(2026, 12, 8) * 86_400;
+        let dir = std::path::Path::new("/nonexistent");
+        range(dir, "SE4", "EUR", 0, (0, to), |_| {
+            calls += 1;
+            Err("offline".into())
+        });
+        assert_eq!(calls, HISTORY_DAYS);
+        assert!(range(dir, "SE4", "EUR", 0, (to, to), |_| unreachable!()).0.is_empty());
+    }
 
     const SAMPLE: &str = r#"{"deliveryDateCET":"2026-11-25","version":3,"deliveryAreas":["SE4"],
       "multiAreaEntries":[

@@ -1431,7 +1431,7 @@ fn local_hour_min() -> (u32, u32) {
 }
 
 /// Local hour (0..23) of a UNIX timestamp, for hourly grid tariffs.
-fn local_hour(ts: i64) -> usize {
+pub(crate) fn local_hour(ts: i64) -> usize {
     unsafe {
         let t = ts as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();

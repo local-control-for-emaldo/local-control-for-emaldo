@@ -284,6 +284,103 @@ function applyRolePanes() {
   });
 }
 
+// ---------------------------------------------------------------- currency
+// The driver and the planner work in the market's currency (EUR). The page
+// shows kronor, converted here with the European Central Bank's rate as served
+// by frankfurter.dev. Only the browser asks, and sends nothing about the site.
+
+const FX_URL = "https://api.frankfurter.dev/v2/rate/EUR/SEK";
+const FX_KEY = "lce.eur_sek";
+const FX_MAX_AGE_MS = 6 * 3600 * 1000;
+const FX_RETRY_MS = 5 * 60 * 1000;
+let FX = readStoredRate();
+let fxTriedAt = 0;
+
+function validRate(v) {
+  return !!v && typeof v.rate === "number" && v.rate > 0 && isFinite(v.rate);
+}
+
+function readStoredRate() {
+  try {
+    const v = JSON.parse(localStorage.getItem(FX_KEY));
+    return validRate(v) ? v : null;
+  } catch (e) {
+    return null; // storage blocked or damaged: fetch again
+  }
+}
+
+// A rate that cannot be refreshed stays in use; its date is shown.
+async function refreshRate() {
+  const now = Date.now();
+  if ((FX && now - FX.at < FX_MAX_AGE_MS) || now - fxTriedAt < FX_RETRY_MS) return;
+  fxTriedAt = now;
+  try {
+    const reply = await fetch(FX_URL, { credentials: "omit", referrerPolicy: "no-referrer" });
+    const body = await reply.json();
+    if (!reply.ok || !validRate(body)) throw new Error("no rate in the reply");
+    FX = { rate: body.rate, date: String(body.date || ""), at: now };
+    localStorage.setItem(FX_KEY, JSON.stringify(FX));
+    refreshPriceTexts();
+  } catch (e) {
+    console.warn("exchange rate:", e);
+  }
+}
+
+function marketCurrency() {
+  const p = window.LASTSTATE && window.LASTSTATE.prices;
+  return (p && p.currency) || "EUR";
+}
+
+// Kronor per unit of the market currency, or null when unknown.
+function sekPerUnit() {
+  const currency = marketCurrency();
+  if (currency === "SEK") return 1;
+  return currency === "EUR" && FX ? FX.rate : null;
+}
+
+function priceUnit() { return sekPerUnit() === null ? marketCurrency() : "kr"; }
+function toShownPrice(value) { const r = sekPerUnit(); return r === null ? value : value * r; }
+function fmtPrice(value) { return toShownPrice(value).toFixed(2) + " " + priceUnit() + "/kWh"; }
+function fmtMoney(value) { return value == null ? "?" : toShownPrice(value).toFixed(2) + " " + priceUnit(); }
+
+// Rewrites the "<number> EUR" amounts in texts composed by the driver.
+function convertEurText(text, rate) {
+  if (!rate) return text;
+  return String(text).replace(/(-?\d+(?:\.\d+)?) EUR\b(?!\/MWh)/g, (all, n) => (n * rate).toFixed(2) + " kr");
+}
+function localPriceText(text) { return convertEurText(text, marketCurrency() === "EUR" && FX ? FX.rate : null); }
+
+function exchangeNote() {
+  if (marketCurrency() === "SEK") return "market prices in kr";
+  return FX ? "1 EUR = " + FX.rate.toFixed(2) + " kr (" + FX.date + ")" : "exchange rate unavailable, showing " + marketCurrency();
+}
+
+// The settings are stored in EUR; show what each one is in kronor.
+const EUR_SETTINGS = ["cfg_tariff_markup", "cfg_tariff_hourly_extra", "cfg_tariff_export_fee",
+  "cfg_tariff_export_floor", "cfg_wear", "cfg_opt_spread"];
+
+function updateKrHints() {
+  for (const id of EUR_SETTINGS) {
+    const input = $(id);
+    if (!input) continue;
+    let hint = $(id + "_kr");
+    if (!hint) {
+      hint = document.createElement("div");
+      hint.id = id + "_kr";
+      hint.className = "muted small";
+      input.insertAdjacentElement("afterend", hint);
+      input.addEventListener("input", updateKrHints);
+    }
+    const value = parseFloat(input.value);
+    hint.textContent = FX && isFinite(value) ? "≈ " + (value * FX.rate).toFixed(3) + " kr/kWh" : "";
+  }
+}
+
+function refreshPriceTexts() {
+  updateKrHints();
+  if (window.LASTSTATE && ROLE === "driver") renderDriverState(window.LASTSTATE);
+}
+
 // ---------------------------------------------------------------- auth
 
 // The driver role stores one admin password; the bridge keeps a user map.
@@ -613,10 +710,11 @@ function renderDriverState(st) {
     ["updated", new Date((st.updated_at || 0) * 1000).toLocaleTimeString()],
   ]);
   const pol = st.policy || {};
+  refreshRate();
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
-      ? st.prices.next_slots[0].eur_kwh.toFixed(3) + " " + (st.prices.currency || "") + "/kWh" : "–"],
+      ? fmtPrice(st.prices.next_slots[0].eur_kwh) : "–"],
     ["PV forecast today", st.solar && st.solar.kwp ? (st.solar.today_kwh || 0).toFixed(1) + " kWh" : "–"],
   ]);
   $("conn").innerHTML = kv([
@@ -657,7 +755,7 @@ function renderDriverState(st) {
   let src = treeRow("Grid meter", st.meter && st.meter.available
     ? (st.meter.import_kwh || 0).toFixed(2) + " kWh in · " + (st.meter.export_kwh || 0).toFixed(2) + " kWh out" : "absent");
   if (st.prices && st.prices.area) src += treeRow("Prices", st.prices.area + " · now " +
-    (st.prices.next_slots && st.prices.next_slots[0] ? st.prices.next_slots[0].eur_kwh.toFixed(3) + " " + (st.prices.currency || "") : "–"));
+    (st.prices.next_slots && st.prices.next_slots[0] ? fmtPrice(st.prices.next_slots[0].eur_kwh) : "–"));
   if (st.solar && st.solar.kwp) src += treeRow("PV forecast", st.solar.kwp.toFixed(2) + " kWp · " + (st.solar.today_kwh || 0).toFixed(1) + " kWh today");
   const ext = extPvText(st.external_pv);
   if (ext) src += treeRow("External PV", esc(ext));
@@ -714,11 +812,11 @@ function renderPolicy(o, bridgeSnap) {
   $("c_setpoint").textContent = fmtW(pol.setpoint_w);
   // Plain language first; the technical strings live in the advanced
   // "Technical details" fold.
-  $("c_reason").textContent = pol.summary || pol.reason || "";
+  $("c_reason").textContent = localPriceText(pol.summary || pol.reason || "");
   $("c_fuse").textContent = fuseText(pol.fuse);
   $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
   const rr = $("c_reason_raw");
-  if (rr) rr.textContent = pol.reason ? "reason: " + pol.reason : "";
+  if (rr) rr.textContent = localPriceText(pol.reason ? "reason: " + pol.reason : "");
   const lr = $("c_last_raw");
   if (lr) lr.textContent = ctl.last_result ? "last write: " + ctl.last_result : "";
   // Writing is the normal state; only read-only mode is worth a banner.
@@ -868,22 +966,120 @@ function setPlanNote(text) {
 function showPlanMessage(text) {
   const svg = $("planner");
   if (svg) { svg.innerHTML = ""; }
-  const note = $("#planner_note");
+  const note = $("planner_note");
   if (note) note.textContent = text;
 }
 
-// Vertical "now" line on the plan chart, with the local time. `x` maps a slot
-// index to a position and may be fractional, so the line sits within its
-// 15-minute slot. Empty when the plan does not cover the current time.
-function planNowMarker(plan, x, top, bottom, now) {
-  const slotSecs = 900;
-  const i = plan.findIndex((s) => now >= s.start && now < s.start + slotSecs);
-  if (i < 0) return "";
-  const at = x(i + (now - plan[i].start) / slotSecs).toFixed(1);
+// Time span shown by the Plan graph, in local calendar days. It ends with the
+// last day that has published prices, so it moves on when tomorrow's arrive.
+function planWindow(days, now, publishedTomorrow) {
+  const d = new Date(now * 1000);
+  const midnight = (offset) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset);
+  const last = publishedTomorrow ? 2 : 1;
+  return [midnight(last - days).getTime() / 1000, midnight(last).getTime() / 1000];
+}
+
+// `prices.tomorrow` is compared with the date here: just after midnight the
+// driver may still call the new day "tomorrow" until its next refresh.
+function hasTomorrowPrices(prices, now) {
+  const d = new Date(now * 1000);
+  const today = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  return !!(prices && prices.tomorrow && prices.tomorrow > today);
+}
+
+// Mean of the recorded samples in each `step` seconds, as {t, bat, pv, soc}.
+function bucketSamples(samples, step, from, until) {
+  const buckets = new Map();
+  for (const s of samples) {
+    if (s.t < from || s.t >= until) continue;
+    const t = s.t - (s.t % step);
+    const b = buckets.get(t) || { t, n: 0, bat: 0, pv: 0, soc: 0 };
+    b.n += 1; b.bat += s.bat; b.pv += s.pv; b.soc += s.soc;
+    buckets.set(t, b);
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.t - b.t)
+    .map((b) => ({ t: b.t, bat: b.bat / b.n, pv: b.pv / b.n, soc: b.soc / b.n }));
+}
+
+// Published prices where there are any; the plan fills in the rest.
+function planPrices(published, plan, from, to) {
+  const byStart = new Map(plan.map((s) => [s.start, { t: s.start, price: s.price, estimated: !!s.estimated }]));
+  for (const p of published) byStart.set(p.start, { t: p.start, price: p.import, estimated: false });
+  return Array.from(byStart.values()).filter((p) => p.t >= from && p.t < to).sort((a, b) => a.t - b.t);
+}
+
+// SVG polylines through `points`, broken where data is missing.
+function gappedLines(points, maxGap, x, y, attrs) {
+  const runs = [];
+  points.forEach((p, i) => {
+    if (!i || p.t - points[i - 1].t > maxGap) runs.push([]);
+    runs[runs.length - 1].push(x(p.t).toFixed(1) + "," + y(p.v).toFixed(1));
+  });
+  return runs.map((r) => '<polyline points="' + r.join(" ") + '" fill="none" ' + attrs + "/>").join("");
+}
+
+// Vertical "now" line, with the local time.
+function planNowMarker(x, from, to, top, bottom, now) {
+  if (now < from || now >= to) return "";
+  const at = x(now).toFixed(1);
   const d = new Date(now * 1000);
   const time = [d.getHours(), d.getMinutes()].map((v) => String(v).padStart(2, "0")).join(":"); // 24 h, like the axis
   return '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="#ff5c5c" stroke-width="1.5"/>'
     + '<text x="' + (+at + 3) + '" y="' + (top + 22) + '" fill="#ff5c5c" font-size="10">now ' + time + "</text>";
+}
+
+// Day separators and time labels; fewer of them the longer the span.
+function planTimeAxis(x, from, to, top, bottom) {
+  const days = Math.round((to - from) / 86400);
+  const labelEvery = days > 10 ? 5 : 1;
+  const hours = days <= 2 ? [0, 6, 12, 18] : days <= 4 ? [0, 12] : [0];
+  const line = (at, colour) => '<line x1="' + at + '" y1="' + top + '" x2="' + at + '" y2="' + bottom + '" stroke="' + colour + '" stroke-width="1"/>';
+  let g = "";
+  let day = 0;
+  for (const d = new Date(from * 1000); d.getTime() / 1000 < to; d.setHours(d.getHours() + 1)) {
+    const h = d.getHours();
+    if (!hours.includes(h)) continue;
+    const at = x(d.getTime() / 1000).toFixed(1);
+    g += line(at, h === 0 ? "#ffffff40" : "#ffffff18");
+    // The first label starts at the line, clear of the price unit beside it.
+    const anchor = d.getTime() / 1000 === from ? "start" : "middle";
+    if (days <= 4) g += '<text x="' + at + '" y="' + (bottom + 16) + '" fill="var(--mut)" font-size="10" text-anchor="' + anchor + '">' + String(h).padStart(2, "0") + ":00</text>";
+    if (h === 0 && day++ % labelEvery === 0) {
+      const label = days <= 4 ? { weekday: "short", day: "numeric", month: "short" } : { day: "numeric", month: "short" };
+      const yAt = days <= 4 ? top + 10 : bottom + 16;
+      g += '<text x="' + (+at + 3) + '" y="' + yAt + '" fill="var(--mut)" font-size="9">' + d.toLocaleDateString(undefined, label) + "</text>";
+    }
+  }
+  return g;
+}
+
+// Recorded data for the span on screen. Reloaded when the span changes, when
+// tomorrow's prices arrive, and every quarter-hour for new samples.
+const PLANHIST = { days: 2, key: "", published: [], samples: [], error: "" };
+
+async function loadPlanHistory(key, from, to) {
+  PLANHIST.key = key;
+  const span = "?from=" + from + "&to=" + to;
+  const [prices, history] = await Promise.all([
+    call("/api/v1/prices/range" + span),
+    call("/api/v1/history/range" + span),
+  ]);
+  if (PLANHIST.key !== key) return; // another span was chosen meanwhile
+  PLANHIST.published = (prices.ok && prices.j && prices.j.slots) || [];
+  PLANHIST.samples = (history.ok && history.j && history.j.samples) || [];
+  const missing = ((prices.j && prices.j.missing) || []).length;
+  PLANHIST.error = !prices.ok || !history.ok ? "some recorded data could not be loaded"
+    : missing ? "prices for " + missing + " day(s) could not be fetched" : "";
+  refreshPlanView();
+}
+
+function setPlanDays(days) {
+  PLANHIST.days = days;
+  PLANHIST.key = "";
+  PLANHIST.published = [];
+  PLANHIST.samples = [];
+  document.querySelectorAll("#plan_span button").forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
+  refreshPlanView();
 }
 
 function renderPlanner(st) {
@@ -892,96 +1088,104 @@ function renderPlanner(st) {
   const note = document.getElementById("planner_note");
   const plan = (st.policy && st.policy.plan && st.policy.plan.slots) || [];
   if (!plan.length) { svg.innerHTML = ""; if (note) note.textContent = "No plan yet — the Cost Optimizer builds one when prices and PV forecast are available (set the mode to “Cost Optimizer”)."; return; }
+  const lst = window.LASTSTATE;
+  const now = Date.now() / 1000;
+  const prices = lst && lst.prices;
+  const days = PLANHIST.days;
+  const [from, to] = planWindow(days, now, hasTomorrowPrices(prices, now));
+  const key = [from, to, Math.floor(now / 900)].join(":");
+  if (PLANHIST.key !== key) loadPlanHistory(key, from, to);
+
+  const step = days > 4 ? 3600 : 900;
+  const planned = plan.filter((s) => s.start + 900 > now && s.start < to);
+  const planStart = planned.length ? planned[0].start : now;
+  const past = bucketSamples(PLANHIST.samples, step, from, planStart);
+  const line = planPrices(PLANHIST.published, plan, from, to);
+
   const H = chartHeight(svg, 220), padL = 34, padB = 22, padT = 12;
   const W = chartWidth(svg, 720);
   setViewBox(svg, W, H);
-  const n = plan.length;
-  const x = (i) => padL + (i / Math.max(1, n - 1)) * (W - 2 * padL);
-  const bw = (W - 2 * padL) / n;
-  let pmin = Infinity, pmax = -Infinity, pvmax = 1, powmax = 1;
-  plan.forEach((s) => { pmin = Math.min(pmin, s.price); pmax = Math.max(pmax, s.price); pvmax = Math.max(pvmax, s.pv_w || 0); powmax = Math.max(powmax, Math.abs(s.power_w || 0)); });
-  if (!isFinite(pmin)) { pmin = 0; pmax = 1; }
+  const bottom = H - padB, height = bottom - padT;
+  const x = (t) => padL + ((t - from) / (to - from)) * (W - 2 * padL);
+  const width = (secs) => Math.max(1, x(from + secs) - x(from));
+
+  const shown = line.map((p) => toShownPrice(p.price));
+  let pmin = shown.length ? Math.min(...shown) : 0, pmax = shown.length ? Math.max(...shown) : 1;
   if (pmax === pmin) pmax = pmin + 0.01;
-  const yP = (v) => padT + (1 - (v - pmin) / (pmax - pmin)) * (H - padB - padT);
-  const yPv = (v) => (H - padB) - (v / pvmax) * (H - padB - padT) * 0.55;
-  const powAreaMid = H - padB;
+  const pvmax = Math.max(1, ...past.map((b) => b.pv), ...planned.map((s) => s.pv_w || 0));
+  const powmax = Math.max(1, ...past.map((b) => Math.abs(b.bat)), ...planned.map((s) => Math.abs(s.power_w || 0)));
+  const yP = (v) => padT + (1 - (v - pmin) / (pmax - pmin)) * height;
+  const yPv = (v) => bottom - (v / pvmax) * height * 0.55;
+  const yS = (v) => padT + (1 - v / 100) * height;
+
   let g = "";
-  // Sleep slots: band over the full height (inverters off, nothing flows),
-  // with a marker where each sleep run starts.
-  plan.forEach((s, i) => {
+  // Sleep slots: band over the full height (inverters off, nothing flows).
+  planned.forEach((s, i) => {
     if (s.intent !== "sleep") return;
-    g += '<rect x="' + (x(i) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + Math.max(1, bw).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#5a6acf" opacity="0.28"/>';
-    if (i === 0 || plan[i - 1].intent !== "sleep") {
-      g += '<text x="' + (x(i) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
+    g += '<rect x="' + x(s.start).toFixed(1) + '" y="' + padT + '" width="' + width(900).toFixed(1) + '" height="' + height + '" fill="#5a6acf" opacity="0.28"/>';
+    if (i === 0 || planned[i - 1].intent !== "sleep") {
+      g += '<text x="' + (x(s.start) + 2).toFixed(1) + '" y="' + (padT + 10) + '" fill="#aab4ff" font-size="9">sleep</text>';
     }
   });
-  const pvPts = plan.map((s, i) => x(i).toFixed(1) + "," + yPv(s.pv_w || 0).toFixed(1)).join(" ");
-  g += '<polygon points="' + padL + "," + (H - padB) + " " + pvPts + " " + (W - padL) + "," + (H - padB) + '" fill="var(--solar)" opacity="0.28"/>';
-  // Estimated slots (tomorrow extrapolated from today, day-ahead not yet
-  // published) get a dotted price line (same colour/width, round-cap dots)
-  // and a tinted backdrop so they cannot be mistaken for confirmed prices.
-  const estIdx = plan.findIndex((s) => s.estimated);
-  if (estIdx >= 0) {
-    g += '<rect x="' + (x(estIdx) - bw / 2).toFixed(1) + '" y="' + padT + '" width="' + (W - padL - x(estIdx) + bw / 2).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="#ffffff" opacity="0.05"/>';
+
+  const pv = past.map((b) => ({ t: b.t, w: b.pv })).concat(planned.map((s) => ({ t: s.start, w: s.pv_w || 0 })));
+  if (pv.length) {
+    g += '<polygon points="' + x(pv[0].t).toFixed(1) + "," + bottom + " "
+      + pv.map((p) => x(p.t).toFixed(1) + "," + yPv(p.w).toFixed(1)).join(" ")
+      + " " + x(pv[pv.length - 1].t).toFixed(1) + "," + bottom + '" fill="var(--solar)" opacity="0.28"/>';
   }
-  const confEnd = estIdx >= 0 ? estIdx : n;
-  const confPts = plan.slice(0, confEnd + (estIdx >= 0 ? 1 : 0)).map((s, i) => x(i).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
-  g += '<polyline points="' + confPts + '" fill="none" stroke="var(--grid)" stroke-width="2" opacity="0.9"/>';
-  if (estIdx >= 0) {
-    const estPts = plan.slice(estIdx).map((s, k) => x(estIdx + k).toFixed(1) + "," + yP(s.price).toFixed(1)).join(" ");
-    g += '<polyline points="' + estPts + '" fill="none" stroke="var(--grid)" stroke-width="2" stroke-linecap="round" stroke-dasharray="0.1 5" opacity="0.9"/>';
-  }
-  const half = (H - padB - padT) * 0.22;
-  plan.forEach((s, i) => {
-    const p = s.power_w || 0;
-    if (Math.abs(p) < 1) return;
-    const h = Math.min(half, (Math.abs(p) / powmax) * half);
-    if (p > 0) g += '<rect x="' + (x(i) - bw * 0.4).toFixed(1) + '" y="' + (powAreaMid - h).toFixed(1) + '" width="' + Math.max(1, bw * 0.8).toFixed(1) + '" height="' + h.toFixed(1) + '" fill="var(--battery)" opacity="0.85"/>';
-    else g += '<rect x="' + (x(i) - bw * 0.4).toFixed(1) + '" y="' + powAreaMid + '" width="' + Math.max(1, bw * 0.8).toFixed(1) + '" height="' + h.toFixed(1) + '" fill="var(--load)" opacity="0.7"/>';
-  });
-  let lastH = -1;
-  let lastDay = new Date(plan[0].start * 1000).getDate();
-  plan.forEach((s, i) => {
-    const d = new Date(s.start * 1000);
-    const h = d.getHours();
-    if (d.getDate() !== lastDay) {
-      lastDay = d.getDate();
-      g += '<line x1="' + x(i) + '" y1="' + padT + '" x2="' + x(i) + '" y2="' + (H - padB) + '" stroke="#ffffff40" stroke-width="1"/>';
-      g += '<text x="' + (x(i) + 3) + '" y="' + (padT + 10) + '" fill="var(--mut)" font-size="9">' + d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) + (plan[i].estimated ? " (estimated)" : "") + "</text>";
-    }
-    if (h % 6 === 0 && h !== lastH) {
-      lastH = h;
-      g += '<line x1="' + x(i) + '" y1="' + padT + '" x2="' + x(i) + '" y2="' + (H - padB) + '" stroke="#ffffff18" stroke-width="1"/>';
-      g += '<text x="' + x(i) + '" y="' + (H - 6) + '" fill="var(--mut)" font-size="10" text-anchor="middle">' + String(h).padStart(2, "0") + ":00</text>";
-    }
-  });
-  const pmid = (pmin + pmax) / 2;
-  const axis = (v) => '<text x="6" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
-  g += axis(pmax) + axis(pmid) + axis(pmin);
-  g += '<text x="6" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">EUR/kWh</text>';
-  g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
-  // Projected battery trajectory (dashed): integrate the plan's slot powers
-  // from the current SOC, so the whole charge/discharge/sleep story is
-  // visible — including energy tonight's cheap block buys for tomorrow.
-  const lst = window.LASTSTATE;
+
+  // Battery power: recorded (faded) before now, planned after.
+  const half = height * 0.22;
+  const bar = (t, secs, w, opacity) => {
+    if (Math.abs(w) < 1) return "";
+    const h = Math.min(half, (Math.abs(w) / powmax) * half);
+    const charge = w > 0;
+    return '<rect x="' + x(t).toFixed(1) + '" y="' + (charge ? bottom - h : bottom).toFixed(1) + '" width="' + Math.max(1, width(secs) * 0.8).toFixed(1)
+      + '" height="' + h.toFixed(1) + '" fill="var(--' + (charge ? "battery" : "load") + ')" opacity="' + opacity + '"/>';
+  };
+  past.forEach((b) => { g += bar(b.t, Math.min(step, planStart - b.t), b.bat, 0.45); });
+  planned.forEach((s) => { g += bar(s.start, 900, s.power_w || 0, 0.85); });
+
+  // Estimated prices (not yet published) are dotted.
+  const asPoint = (p) => ({ t: p.t, v: toShownPrice(p.price) });
+  const priceStyle = 'stroke="var(--grid)" stroke-width="2" opacity="0.9"';
+  g += gappedLines(line.filter((p) => !p.estimated).map(asPoint), 1800, x, yP, priceStyle);
+  g += gappedLines(line.filter((p) => p.estimated).map(asPoint), 1800, x, yP, priceStyle + ' stroke-linecap="round" stroke-dasharray="0.1 5"');
+
+  g += planTimeAxis(x, from, to, padT, bottom);
+  const axis = (v) => '<text x="4" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
+  g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
+  g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
+  if (pvmax >= 100) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
+
+  // Battery level: recorded (solid) and projected from the current level
+  // through the plan's slot powers (dashed).
+  const socStyle = 'stroke="#eaf6f1" stroke-width="1.6" opacity="0.85"';
+  g += gappedLines(past.map((b) => ({ t: b.t, v: b.soc })), step * 2, x, yS, socStyle);
   if (lst && lst.battery && lst.battery.capacity_wh > 0) {
     const cap = lst.battery.capacity_wh;
     let wh = cap * (lst.battery.soc_percent || 0) / 100;
-    const yS = (v) => padT + (1 - v / 100) * (H - padB - padT);
-    const pts = plan.map((s, i) => {
-      wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * 0.25));
-      return x(i).toFixed(1) + "," + yS(wh * 100 / cap).toFixed(1);
+    const projected = [{ t: Math.max(from, now), v: lst.battery.soc_percent || 0 }];
+    planned.forEach((s) => {
+      const hours = (s.start + 900 - Math.max(s.start, now)) / 3600;
+      wh = Math.max(0, Math.min(cap, wh + (s.power_w || 0) * hours));
+      projected.push({ t: s.start + 900, v: wh * 100 / cap });
     });
-    g += '<polyline points="' + pts.join(" ") + '" fill="none" stroke="#eaf6f1" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>';
+    g += gappedLines(projected, 1800, x, yS, socStyle + ' stroke-dasharray="5 4"');
     [0, 50, 100].forEach((v) => {
       g += '<text x="' + (W - 4) + '" y="' + (yS(v) + 3).toFixed(1) + '" fill="#eaf6f1" font-size="8" text-anchor="end" opacity="0.6">' + v + "%</text>";
     });
   }
   // Last, so it stays on top. Redrawn with the chart on every status update.
-  g += planNowMarker(plan, x, padT, H - padB, Date.now() / 1000);
+  g += planNowMarker(x, from, to, padT, bottom, now);
   svg.innerHTML = g;
-  if (note) note.textContent = "Price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " EUR/kWh · PV peak " + (pvmax / 1000).toFixed(1) + " kW · bars: green = charge, orange = discharge · shaded = sleep · dashed line = projected battery %"
-    + (estIdx >= 0 ? " · prices after midnight are ESTIMATED (today's curve repeated; day-ahead publishes around midday)" : "");
+  if (note) {
+    note.textContent = "Buying price " + pmin.toFixed(2) + "–" + pmax.toFixed(2) + " " + priceUnit() + "/kWh · " + exchangeNote()
+      + " · left of “now” is recorded, right is planned · battery %: solid recorded, dashed projected"
+      + (line.some((p) => p.estimated) ? " · dotted prices are ESTIMATED" : "")
+      + (PLANHIST.error ? " · " + PLANHIST.error : "");
+  }
 }
 
 // ---------------------------------------------------------------- history
@@ -1626,6 +1830,7 @@ function fillSettingsFields(CFG) {
   // applied cap (0 = no cap, shown as an empty "no limit" field).
   if ($("p_charge")) $("p_charge").value = po.charge_limit_w ?? 0;
   if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
+  updateKrHints();
 }
 
 function renderSolarStrings(list) {
@@ -1789,6 +1994,7 @@ function applyTariffPreset() {
   $("cfg_tariff_export_floor").value = p.export_floor_eur_kwh;
   updateDkRow();
   msg("cfg_msg", "filled in typical " + $("cfg_tariff_preset").selectedOptions[0].text + " values — check them against your bill and save", "");
+  updateKrHints();
 }
 
 function updateDkRow() {
@@ -1819,6 +2025,7 @@ function wireDriverSettings() {
   $("up_install").addEventListener("click", installUpdate);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
+  document.querySelectorAll("#plan_span button").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }
@@ -1860,7 +2067,7 @@ function wireDriverSettings() {
     const r = await call("/api/v1/tariff/dk", { owner });
     const j = r.j || {};
     if (r.ok && j.result) {
-      msg("eds_msg", "stored tariff for " + j.result.owner + " (mean " + (j.result.mean_eur_kwh || 0).toFixed(3) + " EUR/kWh)");
+      msg("eds_msg", "stored tariff for " + j.result.owner + " (mean " + fmtPrice(j.result.mean_eur_kwh || 0) + ")");
       await loadConfig();
     } else if (r.status === 429) { msg("eds_msg", "rate limited — try again in a minute", "warn"); }
     else { msg("eds_msg", "failed: " + (j.error || r.status), "warn"); }
@@ -1870,10 +2077,10 @@ function wireDriverSettings() {
     const r = await call("/api/v1/backtest");
     const j = r.j || {};
     if (r.ok && j.no_battery) {
-      const f = (x) => (x == null ? "?" : x.toFixed(2));
-      msg("backtest_msg", "no battery €" + f(j.no_battery.cost_eur) + " · greedy €" + f(j.greedy.cost_eur)
-        + " (saves €" + f(j.greedy_saving_eur) + ") · DP €" + f(j.dp.cost_eur) + " (saves €" + f(j.dp_saving_eur)
-        + "; DP vs greedy €" + f(j.dp_vs_greedy_eur) + ")");
+      const f = fmtMoney;
+      msg("backtest_msg", "no battery " + f(j.no_battery.cost_eur) + " · greedy " + f(j.greedy.cost_eur)
+        + " (saves " + f(j.greedy_saving_eur) + ") · DP " + f(j.dp.cost_eur) + " (saves " + f(j.dp_saving_eur)
+        + "; DP vs greedy " + f(j.dp_vs_greedy_eur) + ")");
     } else { msg("backtest_msg", "failed: " + (j.error || r.status), "warn"); }
   });
   $("do-walk").addEventListener("click", async () => {

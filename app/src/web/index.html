@@ -145,6 +145,7 @@ footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:cent
 header nav { display:flex; gap:6px; flex-wrap:wrap; }
 header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
 header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
+#plan_span button.on { background:var(--acc); color:#04140f; font-weight:700; }
 .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#ffffff14; }
 .badge.ok { background:#28c7a633; color:var(--acc2); }
 .badge.warn { background:#ff6b6b22; color:#ff9d9d; }
@@ -322,14 +323,20 @@ body:not(.adv) [data-adv] { display:none !important; }
     </details>
     <div id="planner_wrap">
       <div class="legend">
-        <span>48-hour cost plan</span>
+        <span>Cost plan</span>
         <span><i style="background:var(--solar)"></i>PV</span>
         <span><i style="background:var(--grid)"></i>Price</span>
         <span><i style="background:var(--battery)"></i>Charge (up)</span>
         <span><i style="background:var(--load)"></i>Discharge (down)</span>
         <span><i style="background:#5a6acf"></i>Sleep (inverters off)</span>
-        <span><i style="background:#eaf6f1"></i>Battery % (dashed)</span>
+        <span><i style="background:#eaf6f1"></i>Battery %</span>
       </div>
+      <p id="plan_span">
+        <button class="ghost on" data-days="2">48 hours</button>
+        <button class="ghost" data-days="4">4 days</button>
+        <button class="ghost" data-days="7">7 days</button>
+        <button class="ghost" data-days="30">30 days</button>
+      </p>
       <svg id="planner" class="chart" viewBox="0 0 720 220" preserveAspectRatio="none" onclick="fsChart(this)"></svg>
       <div class="muted small" id="planner_note"></div>
       <div class="muted small">This is the current prediction: the plan is recalculated every 15 minutes —

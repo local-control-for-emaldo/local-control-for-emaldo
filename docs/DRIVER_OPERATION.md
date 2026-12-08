@@ -470,6 +470,20 @@ it is at or below `policy.absolute_min_percent`, whatever the price:
 - The main fuse guard and the hard limits still apply, so it can be held back.
 - A restart forgets a recharge in progress; above the minimum it does not resume.
 
+## Plan graph and prices in the web UI
+
+- The graph spans 2, 4, 7 or 30 calendar days, ending with the last day that has
+  published prices: yesterday and today until tomorrow's arrive (about 13:00),
+  then today and tomorrow. Left of "now" is recorded history, right is the plan.
+  Estimated prices for an unpublished day are therefore not shown.
+- `GET /api/v1/prices/range?from=&to=` (signed in) returns spot and buying price
+  per slot, at most 31 days. Missing days are fetched from Nord Pool once and
+  kept, so price day files are retained at least 31 days even if
+  `paths.price_cache_days` is lower. Past buying prices use today's tariff.
+- The page shows kronor. The browser fetches the EUR/SEK rate from
+  `api.frankfurter.dev`; without it the page shows EUR. The planner, the stored
+  settings, logs, MQTT and the e-ink panel stay in EUR.
+
 ## Main fuse guard
 
 `policy.fuse_guard` (`enabled`, `main_fuse_a`, `limit_percent`; defaults on,

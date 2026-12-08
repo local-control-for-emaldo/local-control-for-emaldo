@@ -29,6 +29,7 @@ static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
 pub type CmdHandler =
     Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
 
+mod price_api;
 mod safety_api;
 
 pub struct WebServer {
@@ -412,6 +413,25 @@ impl WebServer {
                     200,
                     &serde_json::json!({ "from": from, "to": to, "samples": samples, "rollups": rollups }),
                 );
+            }
+            ("GET", "/api/v1/prices/range") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let time_of = |k: &str| query_of(k).and_then(|v| v.parse::<i64>().ok());
+                let (Some(from), Some(to)) = (time_of("from"), time_of("to")) else {
+                    let _ = respond_json(stream, 400, &serde_json::json!({"error": "from and to are required"}));
+                    return;
+                };
+                // Never ask the market for days it cannot have published.
+                let horizon = crate::telemetry::now_unix() as i64 + 2 * 86_400;
+                let reply = price_api::range_json(
+                    &self.cfg.get(),
+                    &self.history_dir(),
+                    (from, to.min(horizon)),
+                    crate::prices::fetch_url,
+                );
+                let _ = respond_json(stream, 200, &reply);
             }
             ("GET", "/api/v1/history/rollups") => {
                 if !self.check_auth(stream, &headers) {
