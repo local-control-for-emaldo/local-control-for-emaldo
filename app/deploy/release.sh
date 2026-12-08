@@ -20,7 +20,15 @@ VERSION=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml | 
 
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo build --release --locked --target "$TARGET"
+# The program is handed to others: keep the builder's home folder and user name
+# out of the source paths inside it. Given with --config, which adds to the
+# flags in .cargo/config.toml (RUSTFLAGS would replace them).
+cargo build --release --locked --target "$TARGET" \
+    --config "target.$TARGET.rustflags=['--remap-path-prefix=$HOME=/build']"
+if grep -qa -F "$HOME" "target/$TARGET/release/local-control-for-emaldo"; then
+    echo "the program still contains $HOME; not releasing" >&2
+    exit 1
+fi
 
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
