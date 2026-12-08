@@ -54,6 +54,12 @@ pub fn registry() -> Vec<Entry> {
             order: 1,
             make: || Arc::new(DpPlanner),
         },
+        Entry {
+            id: "simple",
+            label: "Simple",
+            order: 2,
+            make: || Arc::new(crate::simple::SimplePlanner),
+        },
     ];
     // --- third-party models (feature-gated) -------------------------------
     // Example:

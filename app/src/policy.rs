@@ -553,6 +553,8 @@ struct PlanKey {
     reserve_milli: i32,
     sleep_min: u32,
     balancing: bool,
+    /// The planner and its settings, so that changing them takes effect now.
+    choices: u64,
 }
 
 impl PlanKey {
@@ -567,6 +569,7 @@ impl PlanKey {
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
             sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
+            choices: planner_choices(cfg),
             balancing: full_charge_window(
                 cfg.optimizer.full_charge_interval_days,
                 cfg.optimizer.full_charge_last,
@@ -576,6 +579,15 @@ impl PlanKey {
             .0,
         }
     }
+}
+
+/// A fingerprint of everything the user chooses about planning.
+fn planner_choices(cfg: &crate::config::PolicyConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&cfg.optimizer).unwrap_or_default().hash(&mut hasher);
+    cfg.absolute_min_percent.to_bits().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The SOC floor no discharge may cross: the user reserve, but never
@@ -2007,6 +2019,18 @@ mod opt_tests {
             discharge_limit_w: 3000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn changing_the_planner_or_its_settings_replans_at_once() {
+        let (st, mut c) = (st_with(50.0), cfg_opt());
+        let before = PlanKey::new(&c, &st, 1000);
+        assert!(PlanKey::new(&c, &st, 1000) == before);
+        c.optimizer.planner = "simple".into();
+        let simple = PlanKey::new(&c, &st, 1000);
+        assert!(simple != before);
+        c.optimizer.min_spread_eur_kwh += 0.01;
+        assert!(PlanKey::new(&c, &st, 1000) != simple);
     }
 
     #[test]
