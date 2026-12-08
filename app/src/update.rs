@@ -7,8 +7,8 @@
 // The previous program is kept, and a separate systemd timer puts it back
 // unless the new one reports itself healthy.
 //
-// The repository is private, so the owner stores a read-only GitHub token on
-// the device. The repository name is fixed in the code on purpose: a settings
+// The repository is private, so a read-only GitHub token made by its owner is
+// stored on the device. The repository name is fixed in the code on purpose: a settings
 // change must not be able to redirect where program code comes from.
 
 use std::io::{Read, Write};

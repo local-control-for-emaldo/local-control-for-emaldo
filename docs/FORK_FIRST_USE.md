@@ -12,12 +12,12 @@ This software controls real battery hardware. Read the whole page first.
   guard has no grid meter there and would block charging.
 - **Three phases, Power Core 2.0.** The fuse guard assumes one inverter per
   phase.
-- **Based on release v0.14.0.** Later changes on the original `main` are not
-  included, among them emergency recharge, planner settings, `lce cmd` and
-  `lce evtap`.
-- **Not yet installed on a battery.** The new functions pass their tests and a
-  short read-only run of an earlier build was made on one unit, but nobody has
-  run this version in control of a battery.
+- **Based on release v0.14.0** plus the original project's emergency recharge,
+  planner settings, `lce cmd` and `lce evtap`. Its v0.15.0 (EV charging) and
+  later changes are not included.
+- **Tried on one unit only.** It has controlled the owner's battery for a short
+  time. The **Update** button and its automatic rollback have not yet been run
+  on real hardware.
 
 ## What behaves differently
 
@@ -28,7 +28,9 @@ This software controls real battery hardware. Read the whole page first.
 | Fuse guard | Always on (default 16 A fuse, 80 %); no fresh meter data means no charging |
 | Power | Capped at 10000 W; a limit of `0` ("no limit") now means 10000 W |
 | Raw register writes | Only the power registers are accepted |
-| Version | Reports 0.14.1 |
+| Version | Reports 0.14.2 or later |
+| Signing in | The user name now counts: use `admin` (or leave it empty) with your usual password. A password saved in your browser under another name no longer works |
+| Accounts | More users can be added, as admin or view-only |
 
 See [Driver operation](DRIVER_OPERATION.md) for the details.
 
@@ -43,10 +45,9 @@ Send the repository owner the **public** file, `~/.ssh/lce_readonly.pub`. Keep
 the other file to yourself. A key already added to a GitHub account cannot be
 used, so make a new one.
 
-When the owner has added it, clone the `gui` branch (the changes are not on
-`main`):
+When the owner has added it, clone the repository:
 
-    git clone -b gui -c core.sshCommand="ssh -i ~/.ssh/lce_readonly -o IdentitiesOnly=yes" git@github.com:klaparp/local-control-for-emaldo.git
+    git clone -c core.sshCommand="ssh -i ~/.ssh/lce_readonly -o IdentitiesOnly=yes" git@github.com:klaparp/local-control-for-emaldo.git
     cd local-control-for-emaldo/app
 
 Later, `git pull` in that folder fetches new changes.
@@ -121,8 +122,8 @@ In `trial/config.json` set `control.writes_enabled` to `false` and
     systemctl stop lce-driver
     ./lce.trial driver --read-only --config /root/emaldo-local/trial/config.json
 
-Open `https://<battery-address>:4443/`, log in with your usual password and
-check that the grid meter shows values, the battery level is right and the log
+Open `https://<battery-address>:4443/`, sign in as `admin` with your usual
+password and check that the grid meter shows values, the battery level is right and the log
 has no errors. Do not leave this running unattended. Stop it with Ctrl-C and
 restore control:
 
@@ -156,10 +157,31 @@ Afterwards:
 Restoring the old config also restores its `power_scale`. The original program
 ignores `hardlimits.json`.
 
+## Later updates with the Update button
+
+The steps above are needed once: the button exists only in this fork. After
+that, new releases can be installed from the web page.
+
+1. Ask the repository owner for a **token** (a fine-grained GitHub token with
+   read-only *Contents* access to this repository only). The SSH key from step 1
+   cannot be used for this. Treat the token like a password.
+2. Sign in as an admin and open **Settings → Unit → Software update**. Under
+   *GitHub access token*, enter your own password in the password field, paste
+   the token and press **Save token**.
+3. Press **Check for update**. If a newer release is offered, enter your
+   password again and press **Update now**. Pick a time when a short pause in
+   battery control is acceptable.
+4. After a minute or two, reload the page and check the installed version,
+   **Settings** and the first charge or discharge.
+
+Only the program file is replaced; settings, hard limits and recorded data stay.
+The previous program returns by itself after three minutes unless the new one
+reports that it runs with live data. The owner can withdraw a token at any
+time. Without a token, update with `git pull` and step 5.
+
 ## Optional
 
-- **External SolarEdge inverter:** Settings → External solar inverter. Enable
-  Modbus TCP on the inverter first. The reading is shown on Settings only and
-  is not yet part of the house load or the plan.
-- **Update button:** for the repository owner only. A read-only SSH key gives no
-  access to releases, so update with `git pull` and step 5 instead.
+- **External solar inverter:** Settings → Solar → External inverter. SolarEdge
+  (enable Modbus TCP on the inverter first) or Growatt (needs an RS-485 to
+  Modbus TCP gateway; not tried against a real Growatt). The reading is shown
+  but is not yet part of the house load or the plan.
