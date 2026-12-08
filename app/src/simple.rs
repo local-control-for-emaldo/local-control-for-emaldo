@@ -6,7 +6,7 @@
 // than they want the last cent of arbitrage.
 //
 //   low      = price of the dearest of the cheapest quarter-hours needed to
-//              fill the battery, within a day (never above the day's median)
+//              fill the battery, within a day (never above the cheapest 30 %)
 //   use from = (low + wear) / round-trip efficiency + wear + minimum spread
 //
 // Charging does not depend on a profitable use being in sight. The floor, the
@@ -18,6 +18,9 @@ use lce_planner_api::{Intent, Plan, PlanSlot};
 const DAY_SECS: i64 = 24 * 3600;
 /// Below this a slot is treated as no action.
 const MIN_ACTION_W: f64 = 100.0;
+/// "Low" never means more than this share of the day. Slow charging would
+/// otherwise call ordinary prices low, and then nothing is high enough to use.
+const LOW_SHARE_PERCENT: usize = 30;
 
 pub struct SimplePlanner;
 
@@ -35,7 +38,8 @@ fn levels(prices: &[f64], slots_to_fill: usize, input: &api::PlannerInput) -> Le
     let mut sorted = prices.to_vec();
     sorted.sort_by(f64::total_cmp);
     let last = sorted.len() - 1;
-    let low = sorted[slots_to_fill.clamp(1, sorted.len()) - 1].min(sorted[last / 2]);
+    let cheap_share = sorted[last * LOW_SHARE_PERCENT / 100];
+    let low = sorted[slots_to_fill.clamp(1, sorted.len()) - 1].min(cheap_share);
     let wear = input.wear_eur_per_kwh.max(0.0);
     let efficiency = input.round_trip_eff.clamp(0.5, 1.0);
     let high = (low + wear) / efficiency + wear + input.min_spread.max(0.0);
@@ -210,6 +214,16 @@ mod tests {
         assert_eq!(plan.now_power_w, 2000);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Idle), "0.31 is neither low nor high");
         assert_eq!(intents(&plan, 2)[0], Intent::Discharge);
+    }
+
+    #[test]
+    fn slow_charging_does_not_stretch_what_counts_as_low() {
+        // At 500 W a full charge would take the whole day.
+        let mut slow = input([0.26, 0.31, 0.40], 90.0);
+        slow.charge_limit_w = 500.0;
+        let plan = SimplePlanner.plan(&slow).unwrap();
+        assert!(intents(&plan, 1).iter().all(|i| *i != Intent::Charge), "0.31 is not low");
+        assert!(intents(&plan, 2).contains(&Intent::Discharge), "the top must still be used");
     }
 
     #[test]

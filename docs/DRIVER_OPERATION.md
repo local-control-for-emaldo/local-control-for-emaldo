@@ -652,7 +652,7 @@ For keeping the battery charged (backup power) more than for the last cent
 (`app/src/simple.rs`). Per day of prices:
 
 - **low** = the price of the dearest among the cheapest quarter-hours needed to
-  fill the battery at the planned charge power, never above the median. At or
+  fill the battery at the planned charge power, never above the cheapest 30 %. At or
   below it the battery charges, whether or not a profitable use follows.
 - **use from** = (low + wear) / round-trip efficiency + wear + minimum spread.
   At or above it the battery covers the house, down to the reserve.
