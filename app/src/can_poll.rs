@@ -146,6 +146,8 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 charge_mos_open: bak.charge_mos_open(),
                 charging: bak.charging(),
                 last_seen: crate::telemetry::now_unix(),
+                temps_c: bak.temps_c,
+                cells_mv: bak.cells_mv,
             });
         }
     }

@@ -153,6 +153,11 @@ pub struct CanState {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CanBattery {
+    /// Every cell's voltage and every temperature sensor, in pack order.
+    #[serde(default)]
+    pub cells_mv: Vec<u16>,
+    #[serde(default)]
+    pub temps_c: Vec<f64>,
     pub cabinet: u8,
     pub position: u8,
     pub cell_count: u8,
