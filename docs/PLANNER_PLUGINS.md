@@ -73,6 +73,8 @@ pub trait Planner: Send + Sync {
     /// Produce a 24–48 h plan from the given inputs. Pure: no side effects on
     /// the battery; the engine validates and applies the result.
     fn plan(&self, input: &PlannerInput) -> Result<Plan, PlannerError>;
+    /// Settings the user may change for this model (none by default).
+    fn settings(&self) -> Vec<SettingSpec> { Vec::new() }
 }
 ```
 
@@ -117,6 +119,16 @@ Notes:
 - `state_dir` gives each model a private place to persist learned parameters —
   **models never touch lce's `history.jsonl` or config**.
 - Models are **pure** (`input → Plan`): easy to unit-test, safe to run.
+- **Model settings.** A model may declare settings (`SettingSpec`: key, label,
+  help, kind `number`/`bool`/`choice`, default, unit, min/max/step, options,
+  `advanced`). `GET /api/v1/planners` lists them with the model; Settings →
+  Planner shows them when that model is selected (`advanced` ones only with the
+  Advanced switch on); the values are stored under
+  `policy.optimizer.planner_settings.<id>` and passed back in
+  `PlannerInput::settings`, checked by `resolve_settings`: every declared key
+  is present, a number is clamped to min/max, a wrong kind or unknown choice
+  gives the default, and undeclared keys are dropped. Sidecars declare none
+  yet.
 
 ### 3.2 Two ways to plug a model in
 

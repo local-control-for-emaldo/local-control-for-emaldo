@@ -21,6 +21,24 @@ history lives in `CHANGES.md`.
   vendor stack") and follow what happens live while it charges — which port
   carries the gun traffic and which values appear — then add the correct
   live source to our app based on that observation.
+- **Live test 2026-12-07 (EV cable in, car asking to charge):** the Volvo
+  went "plugging in", yet the unit showed **no LED change** (`ev_red`/
+  `ev_green` 0), **no CH9344 port opened by any process**, and a 45 s
+  read of `/dev/ttyCH9344USB4` produced **0 bytes**. The vendor app never
+  constructs its EV module on this box: `HasEvGun` is a flag in the
+  *inverter* telemetry (`bmtp.ReadInputPowerRsp.HasEvGun` /
+  `ReadOutputPowerRsp.HasEvGun`, per-inverter `EvGunErr`), and the app only
+  adds `evgun`/`evctrl` when that bit is set. The app also holds no CH9344
+  descriptor at any point in normal operation; the 0.14 driver's "serial
+  connected 3 port(s)" are other UARTs. So the app is not the missing
+  piece — the power stage behind the gun does not advertise/drive the EV
+  session.
+- **Consequence:** the EV protocol cannot be observed on this unit until
+  the cabinet's EV stage reports a gun. The emulator (`emulator/README.md`
+  "Build from scratch") is the only place where a fake inverter can set
+  `HasEvGun` and `lce evtap` (`app/src/evtap.rs`) can log what the app
+  sends on USB4; the guest image has to be rebuilt first (`rootfs.img` is
+  not kept in the repo).
 
 ## 2. Unvalidated fields in the 0x0FA0 gauge block
 - `0x0FB2` (constant ≈ −1550, purpose unknown), `0x0FBE` (temperature-ish,

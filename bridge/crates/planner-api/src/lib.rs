@@ -17,6 +17,7 @@
 //   * serialisable so the same contract works over HTTP and for the web UI.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// What the battery should do in a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -108,6 +109,101 @@ pub struct Site {
     pub pv_strings: Vec<PvString>,
 }
 
+/// A value of a planner setting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// A planner's settings by key, as stored by the host and passed in
+/// `PlannerInput::settings`.
+pub type Settings = BTreeMap<String, SettingValue>;
+
+/// How the host shows and checks a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    /// A number, clamped to `min`/`max` when they are given.
+    Number,
+    /// A switch.
+    Bool,
+    /// One of `options` (by `value`).
+    Choice,
+}
+
+/// One entry of a `Choice` setting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// A setting a planner declares (`Planner::settings`). The host lists these
+/// with the planner (`GET /api/v1/planners`), shows them in Settings under
+/// the planner, stores the values per planner id and passes them back,
+/// checked, in `PlannerInput::settings`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingSpec {
+    /// Stable key, unique within the planner.
+    pub key: String,
+    /// Label in the UI.
+    pub label: String,
+    /// Longer explanation (tooltip).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help: String,
+    pub kind: SettingKind,
+    /// Used when nothing valid is stored.
+    pub default: SettingValue,
+    /// Unit shown after the label, e.g. "kWh".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    /// The choices of a `Choice` setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingOption>,
+    /// Shown only with the UI's Advanced switch on.
+    #[serde(default)]
+    pub advanced: bool,
+}
+
+/// The settings a planner gets: one value per declared key. A stored value
+/// is kept when it has the declared kind (a number clamped to `min`/`max`, a
+/// choice that is one of the options); otherwise the default is used. Keys
+/// the planner does not declare are dropped.
+pub fn resolve_settings(specs: &[SettingSpec], stored: Option<&Settings>) -> Settings {
+    let mut out = Settings::new();
+    for spec in specs {
+        let v = stored.and_then(|m| m.get(&spec.key));
+        let checked = match (spec.kind, v) {
+            (SettingKind::Number, Some(SettingValue::Number(x))) if x.is_finite() => {
+                let mut x = *x;
+                if let Some(lo) = spec.min {
+                    x = x.max(lo);
+                }
+                if let Some(hi) = spec.max {
+                    x = x.min(hi);
+                }
+                Some(SettingValue::Number(x))
+            }
+            (SettingKind::Bool, Some(SettingValue::Bool(b))) => Some(SettingValue::Bool(*b)),
+            (SettingKind::Choice, Some(SettingValue::Text(t))) if spec.options.iter().any(|o| &o.value == t) => {
+                Some(SettingValue::Text(t.clone()))
+            }
+            _ => None,
+        };
+        out.insert(spec.key.clone(), checked.unwrap_or_else(|| spec.default.clone()));
+    }
+    out
+}
+
 /// Everything a planner may use to build a `Plan`.
 ///
 /// Prices are given as the *resolved* buy/sell prices so a planner does not
@@ -179,6 +275,10 @@ pub struct PlannerInput {
     /// writable state directory.
     #[serde(default)]
     pub state_dir: Option<String>,
+    /// This planner's settings (see `Planner::settings`), checked by
+    /// `resolve_settings`: every declared key is present.
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 /// Errors a planner may return. The host falls back to the greedy planner when
@@ -211,6 +311,12 @@ pub trait Planner: Send + Sync {
     fn label(&self) -> &'static str;
     /// Build a plan from the inputs. Must be pure: no hardware side effects.
     fn plan(&self, input: &PlannerInput) -> Result<Plan, PlannerError>;
+    /// Settings the user may change for this planner. The host shows them in
+    /// Settings when this planner is selected and passes the values in
+    /// `PlannerInput::settings`. None by default.
+    fn settings(&self) -> Vec<SettingSpec> {
+        Vec::new()
+    }
 }
 
 /// Why a returned `Plan` was rejected by the host.
@@ -294,6 +400,7 @@ mod tests {
             pv_raw: vec![],
             site: None,
             state_dir: None,
+            settings: Settings::new(),
         }
     }
 
@@ -335,12 +442,98 @@ mod tests {
         // state_dir existed must keep working.
         let mut v = serde_json::to_value(input()).unwrap();
         let o = v.as_object_mut().unwrap();
-        for k in ["estimated_from", "pv_raw", "site", "state_dir", "history"] {
+        for k in ["estimated_from", "pv_raw", "site", "state_dir", "history", "settings"] {
             o.remove(k);
         }
         let back: PlannerInput = serde_json::from_value(v).unwrap();
         assert!(back.estimated_from.is_none() && back.pv_raw.is_empty());
         assert!(back.site.is_none() && back.state_dir.is_none());
+        assert!(back.settings.is_empty());
+    }
+
+    fn specs() -> Vec<SettingSpec> {
+        vec![
+            SettingSpec {
+                key: "terminal_value".into(),
+                label: "Value of energy left at the end".into(),
+                help: String::new(),
+                kind: SettingKind::Number,
+                default: SettingValue::Number(1.0),
+                unit: "x".into(),
+                min: Some(0.0),
+                max: Some(2.0),
+                step: Some(0.1),
+                options: vec![],
+                advanced: true,
+            },
+            SettingSpec {
+                key: "learn".into(),
+                label: "Learn efficiency".into(),
+                help: String::new(),
+                kind: SettingKind::Bool,
+                default: SettingValue::Bool(true),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: vec![],
+                advanced: false,
+            },
+            SettingSpec {
+                key: "season".into(),
+                label: "Season".into(),
+                help: String::new(),
+                kind: SettingKind::Choice,
+                default: SettingValue::Text("auto".into()),
+                unit: String::new(),
+                min: None,
+                max: None,
+                step: None,
+                options: vec![
+                    SettingOption { value: "auto".into(), label: "Automatic".into() },
+                    SettingOption { value: "winter".into(), label: "Winter".into() },
+                ],
+                advanced: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn settings_fall_back_to_defaults() {
+        let r = resolve_settings(&specs(), None);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r["terminal_value"], SettingValue::Number(1.0));
+        assert_eq!(r["learn"], SettingValue::Bool(true));
+        assert_eq!(r["season"], SettingValue::Text("auto".into()));
+    }
+
+    #[test]
+    fn stored_settings_are_checked() {
+        let stored: Settings = serde_json::from_str(
+            r#"{"terminal_value": 5, "learn": "yes", "season": "winter", "old_key": 1}"#,
+        )
+        .unwrap();
+        let r = resolve_settings(&specs(), Some(&stored));
+        assert_eq!(r["terminal_value"], SettingValue::Number(2.0), "clamped to max");
+        assert_eq!(r["learn"], SettingValue::Bool(true), "wrong kind: default");
+        assert_eq!(r["season"], SettingValue::Text("winter".into()));
+        assert!(!r.contains_key("old_key"), "undeclared keys are dropped");
+
+        let stored: Settings = serde_json::from_str(r#"{"season": "summer", "learn": false}"#).unwrap();
+        let r = resolve_settings(&specs(), Some(&stored));
+        assert_eq!(r["season"], SettingValue::Text("auto".into()), "not an option: default");
+        assert_eq!(r["learn"], SettingValue::Bool(false));
+    }
+
+    #[test]
+    fn setting_specs_roundtrip_as_flat_json() {
+        let v = serde_json::to_value(specs()).unwrap();
+        assert_eq!(v[0]["kind"], "number");
+        assert_eq!(v[0]["max"], 2.0);
+        assert!(v[1].get("min").is_none(), "unset bounds are left out");
+        assert_eq!(v[2]["options"][1]["value"], "winter");
+        let back: Vec<SettingSpec> = serde_json::from_value(v).unwrap();
+        assert_eq!(back, specs());
     }
 
     #[test]

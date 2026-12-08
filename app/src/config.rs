@@ -520,6 +520,10 @@ pub struct OptimizerConfig {
     /// energy left over, which keeps its value for the next day.
     #[serde(default)]
     pub load_margin_percent: f64,
+    /// Values of the settings planners declare (`Planner::settings`), per
+    /// planner id. The planner gets them checked against its declaration.
+    #[serde(default)]
+    pub planner_settings: std::collections::BTreeMap<String, lce_planner_api::Settings>,
 }
 
 fn default_planner() -> String {
@@ -545,6 +549,7 @@ impl Default for OptimizerConfig {
             pv_routing: false,
             wear_eur_per_kwh: 0.013,
             load_margin_percent: 0.0,
+            planner_settings: Default::default(),
         }
     }
 }

@@ -32,6 +32,13 @@ pub struct Entry {
     make: fn() -> Arc<dyn api::Planner>,
 }
 
+impl Entry {
+    /// The settings this planner declares.
+    pub fn settings(&self) -> Vec<api::SettingSpec> {
+        (self.make)().settings()
+    }
+}
+
 /// All planners the host knows about, built-in first.
 pub fn registry() -> Vec<Entry> {
     let mut v = vec![
@@ -58,6 +65,13 @@ pub fn registry() -> Vec<Entry> {
     //     make: || Arc::new(emaldo_plan_martin::Martin::default()),
     // });
     // ----------------------------------------------------------------------
+    #[cfg(test)]
+    v.push(Entry {
+        id: "test-settings",
+        label: "Test (settings)",
+        order: 99,
+        make: || Arc::new(tests::SettingsPlanner),
+    });
     v.sort_by_key(|e| e.order);
     v
 }
@@ -69,6 +83,11 @@ pub fn make_planner(id: &str) -> Option<Arc<dyn api::Planner>> {
         .into_iter()
         .find(|e| e.id == id)
         .map(|e| (e.make)())
+}
+
+/// The settings a planner declares; none for unknown ids and sidecars.
+pub fn settings_for(id: &str) -> Vec<api::SettingSpec> {
+    make_planner(id).map(|p| p.settings()).unwrap_or_default()
 }
 
 /// True when `id` names a registered planner.
@@ -363,7 +382,48 @@ mod tests {
             pv_raw: vec![],
             site: None,
             state_dir: None,
+            settings: Default::default(),
         }
+    }
+
+    /// Greedy with one declared setting, echoed in the reason.
+    pub(super) struct SettingsPlanner;
+
+    impl api::Planner for SettingsPlanner {
+        fn id(&self) -> &'static str {
+            "test-settings"
+        }
+        fn label(&self) -> &'static str {
+            "Test (settings)"
+        }
+        fn settings(&self) -> Vec<api::SettingSpec> {
+            vec![api::SettingSpec {
+                key: "terminal_value".into(),
+                label: "Value of energy left at the end".into(),
+                help: String::new(),
+                kind: api::SettingKind::Number,
+                default: api::SettingValue::Number(1.0),
+                unit: "x".into(),
+                min: Some(0.0),
+                max: Some(2.0),
+                step: Some(0.1),
+                options: vec![],
+                advanced: true,
+            }]
+        }
+        fn plan(&self, input: &api::PlannerInput) -> Result<api::Plan, api::PlannerError> {
+            let mut p = GreedyPlanner.plan(input)?;
+            p.reason = format!("terminal_value={:?}", input.settings.get("terminal_value"));
+            Ok(p)
+        }
+    }
+
+    #[test]
+    fn settings_come_from_the_registered_planner() {
+        assert!(settings_for("greedy").is_empty() && settings_for("dp").is_empty());
+        assert!(settings_for("http://127.0.0.1:8099").is_empty());
+        assert!(settings_for("does-not-exist").is_empty());
+        assert_eq!(settings_for("test-settings")[0].key, "terminal_value");
     }
 
     #[test]

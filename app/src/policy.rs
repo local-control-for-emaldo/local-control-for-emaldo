@@ -1230,6 +1230,10 @@ fn compute_plan(
             pv_raw: pv_raw.clone(),
             site: ctx.site.clone(),
             state_dir: ctx.history_dir.as_deref().and_then(|d| planner_state_dir(d, planner)),
+            settings: lce_planner_api::resolve_settings(
+                &crate::planners::settings_for(planner),
+                o.planner_settings.get(planner),
+            ),
         };
         let (plan, used) = crate::planners::run(planner, &pin);
         if !plan.slots.is_empty() {
@@ -1997,6 +2001,19 @@ mod opt_tests {
             discharge_limit_w: 3000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_planner_gets_its_stored_settings_checked() {
+        let s = st_with(50.0);
+        let ctx = PlannerContext::default();
+        let mut c = cfg_opt();
+        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(plan.reason, "terminal_value=Some(Number(1.0))", "default when nothing is stored");
+        let stored: lce_planner_api::Settings = serde_json::from_str(r#"{"terminal_value": 5}"#).unwrap();
+        c.optimizer.planner_settings.insert("test-settings".into(), stored);
+        let plan = preview_plan_with_inputs(&c, &s, "test-settings", None, None, &ctx).expect("plan");
+        assert_eq!(plan.reason, "terminal_value=Some(Number(2.0))", "clamped to the declared max");
     }
 
     #[test]

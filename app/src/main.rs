@@ -18,6 +18,7 @@ mod bms;
 mod boost;
 mod backtest;
 mod backlight;
+mod evtap;
 mod bridge;
 mod bus;
 mod can;
@@ -213,6 +214,52 @@ fn backlight_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `lce cmd`: load the config, build the same command context the roles use,
+/// and dispatch once. Returns the process exit code.
+fn cmd_cli(args: &[String]) -> i32 {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprintln!("usage: lce cmd <name> [json-args]");
+        return 2;
+    };
+    let cfg_path = std::env::var("LCE_CONFIG").unwrap_or_else(|_| "/root/emaldo-local/config.json".into());
+    let store = match config::Store::load(std::path::Path::new(&cfg_path)) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("config {cfg_path}: {e}"); return 1; }
+    };
+    let arg = match args.get(1) {
+        Some(j) => match serde_json::from_str::<serde_json::Value>(j) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("args: {e}"); return 2; }
+        },
+        // A bare scalar as well: `lce cmd set_mode charge`
+        None => serde_json::Value::Null,
+    };
+    let telem = telemetry::Store::new();
+    let bus = bus::Bus::new();
+    let state_dir = store.get().paths.state_dir.clone();
+    let ctrl = control::Controller::new(store.clone(), telem.clone(), bus, std::path::PathBuf::from(state_dir));
+    let ctx = commands::CmdCtx {
+        cfg: store.clone(),
+        telem: telem.clone(),
+        ctrl: ctrl.clone(),
+        walk: None,
+    };
+    match commands::dispatch(cmd, &arg, &ctx) {
+        Ok(m) => { println!("{m}"); save_and_report(&store); 0 }
+        Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+/// Persist the store (the command handlers update it via `ctx.cfg`).
+fn save_and_report(store: &std::sync::Arc<crate::config::Store>) {
+    let cfg = store.get();
+    if let Err(e) = store.save(&cfg) {
+        eprintln!("save: {e}");
+    } else {
+        println!("saved");
+    }
+}
+
 fn main() {
     // Dispatch before any TLS provider is installed: each role installs the
     // crypto provider it is built and tested with.
@@ -220,10 +267,23 @@ fn main() {
     if argv.first().map(String::as_str) == Some("panel-probe") {
         std::process::exit(panel::probe());
     }
+    // `lce cmd <name> [json]` — run one command through the same dispatcher
+    // the web UI and MQTT use (local, root-only, no HTTP auth), e.g.
+    //   lce cmd set_mode '{"mode":"charge"}'
+    if argv.first().map(String::as_str) == Some("cmd") {
+        std::process::exit(cmd_cli(&argv[1..]));
+    }
     // `lce backlight` and `lce panel-probe` are handled before the role
     // dispatch, so each role's TLS provider is still unused here.
     if argv.first().map(String::as_str) == Some("backlight") {
         std::process::exit(backlight_cli(&argv[1..]));
+    }
+    // `lce evtap <link> [log]` — put a pty behind a (possibly absent) serial
+    // device name and log every byte written to it, with timestamps. Used to
+    // observe what the vendor app sends to the EV-gun UART, and to answer it
+    // with a canned frame (`EVTAP_REPLY=<hex>`). Runs until killed.
+    if argv.first().map(String::as_str) == Some("evtap") {
+        std::process::exit(evtap::run(&argv[1..]));
     }
     let role = match role_of(&argv) {
         Role::Auto => detect_role(&argv),

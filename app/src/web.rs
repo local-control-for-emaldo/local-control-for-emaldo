@@ -532,7 +532,14 @@ impl WebServer {
                 }
                 let list: Vec<serde_json::Value> = crate::planners::registry()
                     .iter()
-                    .map(|e| serde_json::json!({"id": e.id, "label": e.label, "order": e.order}))
+                    .map(|e| {
+                        serde_json::json!({
+                            "id": e.id,
+                            "label": e.label,
+                            "order": e.order,
+                            "settings": e.settings(),
+                        })
+                    })
                     .collect();
                 let _ = respond_json(stream, 200, &serde_json::json!({ "planners": list }));
             }
