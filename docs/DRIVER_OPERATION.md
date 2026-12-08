@@ -252,8 +252,8 @@ auto-reverts after ~15–20 s. Hard constraints keep the unit awake
 regardless of the plan: an active schedule-override slot, the 60 s
 pre-wake window before the next non-sleep slot, mode ≠ optimize, and
 the stale-telemetry watchdog. The absolute-min floor deliberately does
-NOT block sleep: a sleeping battery loses nothing at all, so below the
-floor sleep IS the defence (the grid-paid hold only runs in awake
+NOT block sleep (the opt-in emergency recharge below does): a sleeping
+battery loses nothing at all, so below the floor sleep IS the defence (the grid-paid hold only runs in awake
 slots — and its size self-corrects, see below). A
 dead-man switch in the controller wakes the inverters if the policy
 loop stops updating it for 30 s, and `control.writes_enabled=false`
@@ -455,6 +455,20 @@ incremental image over whatever the chip already holds.
   `systemctl reset-failed monitor` before starting it again.
 - **`emaldo-access`** restart-loops when the NAS refuses the 2210 forward; the
   direct SSH path is unaffected.
+
+## Emergency recharge (opt-in)
+
+`policy.emergency_charge_enabled` (default off) charges the battery back up when
+it is at or below `policy.absolute_min_percent`, whatever the price:
+
+- It runs until `absolute_min_percent` plus `emergency_charge_margin_percent`
+  (default 1 %), never above the maximum charge level.
+- The power covers the gap in a quarter-hour plus the housekeeping bleed, capped
+  by `charge_limit_w` (3000 W if unset). A larger planned charge is kept.
+- It overrides schedule slots and planned sleep. Mode `auto` and a disabled
+  policy are left alone.
+- The main fuse guard and the hard limits still apply, so it can be held back.
+- A restart forgets a recharge in progress; above the minimum it does not resume.
 
 ## Main fuse guard
 
