@@ -711,6 +711,7 @@ function renderDriverState(st) {
   ]);
   const pol = st.policy || {};
   refreshRate();
+  renderBoost(pol);
   $("today").innerHTML = kv([
     ["mode", MODE_NAME[appliedMode()] || appliedMode() || "Auto"],
     ["price now", st.prices && st.prices.next_slots && st.prices.next_slots[0]
@@ -1145,6 +1146,37 @@ function redrawPlan() {
 }
 
 // Mouse and touch: a press that stays put selects a time, one that moves drags.
+function wireBoost() {
+  const start = $("boost_start");
+  if (!start) return;
+  const send = async (minutes) => {
+    const r = await call("/api/v1/boost", { minutes });
+    if (!r.ok) { msg("boost_msg", "failed: " + ((r.j && r.j.error) || ("HTTP " + r.status)), "warn"); return; }
+    msg("boost_msg", minutes ? "started — takes effect within a few seconds" : "stopped — back to normal within a few seconds");
+  };
+  start.addEventListener("click", () => send(+$("boost_minutes").value));
+  $("boost_stop").addEventListener("click", () => send(0));
+}
+
+// "Charging until 14:30 (12 min left)", or empty when no charge runs.
+function boostText(until, now) {
+  if (!until || until <= now) return "";
+  const d = new Date(until * 1000);
+  const time = [d.getHours(), d.getMinutes()].map((v) => String(v).padStart(2, "0")).join(":");
+  const minutes = Math.ceil((until - now) / 60);
+  const left = minutes >= 60 ? Math.floor(minutes / 60) + " h " + (minutes % 60) + " min" : minutes + " min";
+  return "Emergency charge runs until " + time + " (" + left + " left)";
+}
+
+function renderBoost(policy) {
+  const out = $("boost_state");
+  if (!out) return;
+  const text = boostText(policy.boost_until, Date.now() / 1000);
+  // The summary says what the charge is doing, including a fuse or level limit.
+  out.textContent = text ? text + ". " + localPriceText(policy.summary || "") : "Not running.";
+  $("boost_stop").hidden = !text;
+}
+
 function wirePlanChart() {
   const svg = $("planner");
   if (!svg) return;
@@ -2151,6 +2183,7 @@ function wireDriverSettings() {
   if ($("cfg_tariff_preset")) $("cfg_tariff_preset").addEventListener("change", applyTariffPreset);
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
   wirePlanChart();
+  wireBoost();
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }

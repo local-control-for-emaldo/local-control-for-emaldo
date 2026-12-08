@@ -37,6 +37,10 @@ pub trait PolicySource: Send + Sync {
     fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
         None
     }
+    /// The manual "charge now" timer. The bridge role has none.
+    fn boost(&self) -> Option<&crate::boost::BoostStore> {
+        None
+    }
     fn policy(&self) -> crate::config::PolicyConfig;
     fn control(&self) -> crate::config::ControlConfig;
     /// Clear a one-shot override table whose 24 h deadline has passed.
@@ -162,6 +166,7 @@ impl Engine {
         // Latched so a recharge runs to its target instead of stopping as
         // soon as the SoC is back above the minimum.
         let mut recharging = false;
+        let mut boosting = false;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -179,6 +184,19 @@ impl Engine {
                 self.act.apply_safety(0, "hard limit: battery level limit reached");
                 last_sent = None;
             }
+            let boost_until = self
+                .src
+                .boost()
+                .and_then(|b| b.active_until(now))
+                .filter(|_| cfg.enabled);
+            // The charge setpoint stays latched in the inverters, and the
+            // normal path may not write (auto mode, sleep, policy off).
+            if boosting && boost_until.is_none() {
+                self.act.apply_safety(0, "manual charge ended");
+                last_sent = None;
+            }
+            boosting = boost_until.is_some();
+            self.telem.update(|s| s.policy.boost_until = boost_until.unwrap_or(0));
             if !cfg.enabled {
                 recharging = false;
                 if crate::fuse::overloaded(&cfg.fuse_guard, &st, now) && st.battery.power_w > 100.0 {
@@ -243,7 +261,7 @@ impl Engine {
 
             // Watchdog: stale telemetry with an active policy is unsafe.
             let stale = now.saturating_sub(st.updated_at) > control.watchdog_secs;
-            if stale && cfg.mode != "auto" {
+            if stale && (cfg.mode != "auto" || boosting) {
                 self.telem.add_event("error", "policy", format!(
                     "watchdog: telemetry stale {}s with mode={} — setpoint 0",
                     now.saturating_sub(st.updated_at), cfg.mode));
@@ -413,8 +431,14 @@ impl Engine {
             } else {
                 defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
             };
-            // An emergency recharge needs the inverters, so it beats sleep.
-            let want_sleep = want_sleep && !recharging;
+            // A manual charge beats everything the mode, plan or schedule say.
+            let (setpoint_w, reason) = if boosting {
+                crate::boost::setpoint(&cfg, &st, &reason)
+            } else {
+                (setpoint_w, reason)
+            };
+            // Both kinds of forced charge need the inverters, so they beat sleep.
+            let want_sleep = want_sleep && !recharging && !boosting;
             // Sleeping replaces whatever the defence produced: a sleeping
             // battery loses nothing, so it needs no grid-paid hold — sleep
             // IS the absolute-min defence while it lasts.
@@ -426,7 +450,8 @@ impl Engine {
             if let Some(sc) = &self.sleep {
                 sc.set_desired(want_sleep, &reason);
             }
-            let hands_off = cfg.mode == "auto"
+            let hands_off = !boosting
+                && cfg.mode == "auto"
                 && cfg.override_slots.is_empty()
                 && cfg.override_default == 0x80;
             // Last word on the setpoint: the main fuses.
@@ -769,6 +794,13 @@ fn plain_summary(
             format!("Protecting the main fuses: charging is limited to {}.", power(setpoint_w))
         } else {
             "Protecting the main fuses: the battery is not charged right now (a phase has no room, or there is no fresh grid meter data).".into()
+        };
+    }
+    if reason.starts_with("manual charge") {
+        return if setpoint_w > 0 {
+            format!("Emergency charge: charging at {} until the time is up, then back to normal.", power(setpoint_w))
+        } else {
+            "Emergency charge: the battery is not taking more right now; it rests until the time is up.".into()
         };
     }
     if reason.starts_with("watchdog") {

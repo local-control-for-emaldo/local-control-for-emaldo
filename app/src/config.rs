@@ -1179,6 +1179,8 @@ pub struct Store {
     inner: RwLock<Config>,
     /// Loaded from its own file; saving the config never touches it.
     limits: crate::hardlimits::LimitStore,
+    /// A manual charge in progress, also in its own file.
+    boost: crate::boost::BoostStore,
     path: PathBuf,
     /// Serializes save() end to end (read-modify-write). Web handlers,
     /// MQTT/HA commands and the policy engine all save; without this lock two
@@ -1554,6 +1556,9 @@ impl crate::policy::PolicySource for Store {
     fn hard_limits(&self) -> Option<&crate::hardlimits::LimitStore> {
         Some(self.limits())
     }
+    fn boost(&self) -> Option<&crate::boost::BoostStore> {
+        Some(Store::boost(self))
+    }
     fn policy(&self) -> PolicyConfig {
         self.inner.read().unwrap().policy.clone()
     }
@@ -1687,6 +1692,7 @@ impl Store {
             limits: crate::hardlimits::LimitStore::load(
                 path.parent().unwrap_or_else(|| Path::new(".")),
             ),
+            boost: crate::boost::BoostStore::load(path.parent().unwrap_or_else(|| Path::new("."))),
             path: path.to_path_buf(),
             save_lock: std::sync::Mutex::new(()),
         }))
@@ -1699,6 +1705,10 @@ impl Store {
 
     pub fn limits(&self) -> &crate::hardlimits::LimitStore {
         &self.limits
+    }
+
+    pub fn boost(&self) -> &crate::boost::BoostStore {
+        &self.boost
     }
 
     pub fn get(&self) -> Config {

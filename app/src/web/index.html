@@ -258,6 +258,19 @@ body:not(.adv) [data-adv] { display:none !important; }
     <div class="card"><h2>Power</h2><div id="power"></div></div>
     <div class="card"><h2>Today</h2><div id="today"></div></div>
     <div class="card"><h2>Connectivity</h2><div id="conn"></div></div>
+    <div class="card" data-pane="driver"><h2>Emergency charge</h2>
+      <label for="boost_minutes">Charge now for</label>
+      <select id="boost_minutes">
+        <option value="15">15 min</option><option value="30">30 min</option>
+        <option value="60" selected>1 h</option><option value="120">2 h</option>
+        <option value="180">3 h</option><option value="240">4 h</option><option value="300">5 h</option>
+      </select>
+      <p><button id="boost_start">Start charging</button> <button id="boost_stop" class="ghost" hidden>Stop</button></p>
+      <div class="small" id="boost_state">Not running.</div>
+      <div class="small muted" id="boost_msg"></div>
+      <p class="muted small">Charges at your max charge power, whatever the price. Mode and schedule are left as
+        they are and take over again afterwards. Main fuse protection and hard limits still apply.</p>
+    </div>
     <div class="card" data-pane="bridge"><h2>Alarms / status</h2><div id="alarms" class="muted small">no data yet</div></div>
     <div class="card" data-pane="bridge"><h2>Temperatures</h2><div id="temps" class="muted small">no data yet</div></div>
     <div class="card" data-pane="bridge"><h2>Relay sessions</h2><div id="sessions" class="muted small">no data yet</div></div>

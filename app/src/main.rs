@@ -14,6 +14,7 @@
 
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
+mod boost;
 mod backtest;
 mod backlight;
 mod bridge;

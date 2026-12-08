@@ -488,6 +488,19 @@ it is at or below `policy.absolute_min_percent`, whatever the price:
   `rates-SEK.json` next to the price files. Without a rate the page shows EUR.
   Stored settings, logs, MQTT and the e-ink panel stay in EUR.
 
+## Emergency charge (manual)
+
+The Overview card "Emergency charge" (`app/src/boost.rs`, `POST /api/v1/boost`
+with `{"minutes": N}`, 0 stops) charges at `charge_limit_w` (3000 W if unset)
+for 15 min to 5 h, whatever the price.
+
+- It overrides mode, plan, schedule and sleep without changing them; they take
+  over when the time is up. In `auto` mode the setpoint is written back to 0.
+- At the maximum charge level the battery rests until the time is up.
+- The fuse guard, hard limits, stale-telemetry watchdog and read-only mode still
+  apply. It cannot be started while the policy engine is off.
+- The end time is kept in `boost.json`, so a restart resumes the charge.
+
 ## Main fuse guard
 
 `policy.fuse_guard` (`enabled`, `main_fuse_a`, `limit_percent`; defaults on,

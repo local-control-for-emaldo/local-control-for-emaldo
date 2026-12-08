@@ -814,6 +814,12 @@ impl WebServer {
                     None => { let _ = respond(stream, 409, "application/json", br#"{"error":"command handler not ready"}"#); }
                 }
             }
+            ("POST", "/api/v1/boost") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                self.handle_boost(stream, &body);
+            }
             ("POST", "/api/v1/password") => {
                 if !self.check_auth(stream, &headers) {
                     return;
@@ -831,6 +837,31 @@ impl WebServer {
                 let _ = respond(stream, 404, "application/json", br#"{"error":"not found"}"#);
             }
         }
+    }
+
+    /// Start (`{"minutes": 60}`) or stop (`{"minutes": 0}`) a manual charge.
+    fn handle_boost(&self, stream: &mut impl Write, body: &[u8]) {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let Some(minutes) = request["minutes"].as_u64() else {
+            let _ = respond_json(stream, 400, &serde_json::json!({"error": "minutes is required"}));
+            return;
+        };
+        let boost = self.cfg.boost();
+        let outcome = if minutes == 0 {
+            boost.stop().map(|_| 0)
+        } else if !self.cfg.get().policy.enabled {
+            Err("the policy engine is switched off".to_string())
+        } else {
+            boost.start(minutes, crate::telemetry::now_unix())
+        };
+        let _ = match outcome {
+            Ok(until) => {
+                let what = if minutes == 0 { "stopped".into() } else { format!("started for {minutes} min") };
+                self.telem.add_event("warn", "boost", format!("manual charge {what}"));
+                respond_json(stream, 200, &serde_json::json!({"until": until}))
+            }
+            Err(error) => respond_json(stream, 400, &serde_json::json!({"error": error})),
+        };
     }
 
     /// Where the 48-hour series lives: the role that recorded it does not
