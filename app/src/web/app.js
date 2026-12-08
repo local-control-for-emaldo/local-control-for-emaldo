@@ -1009,6 +1009,7 @@ function fuseText(f) {
   if (!f.meter_ok) return "Main fuse protection: no grid meter data — charging is blocked.";
   const phases = f.phase_a.map((a, i) => "L" + (i + 1) + " " + a.toFixed(1)).join(" · ");
   return "Main fuse protection: " + phases + " A (limit " + f.limit_a.toFixed(1) + " A)"
+    + (f.planning_charge_w ? " — the plan counts on " + (f.planning_charge_w / 1000).toFixed(1) + " kW charging" : "")
     + (f.limiting ? " — limiting charging now" : "");
 }
 

@@ -11,6 +11,8 @@
 // It is a software aid that reacts within seconds; it does not replace the
 // fuses or a certified load balancer.
 
+use std::collections::VecDeque;
+
 use crate::config::FuseGuardConfig;
 use crate::telemetry::{FuseStatus, State};
 
@@ -50,6 +52,7 @@ impl FuseGuard {
             meter_ok: meter_usable(st, now),
             phase_a: st.meter.current_a,
             limiting: false,
+            planning_charge_w: None,
         };
         if !cfg.enabled {
             *self = FuseGuard::default();
@@ -75,6 +78,67 @@ impl FuseGuard {
         status.limiting = granted < wanted_w;
         self.granted_w = granted;
         (granted, status)
+    }
+}
+
+/// Charge power the fuses leave room for right now, whether or not the battery
+/// is charging. None when the guard is off or there is no usable measurement.
+pub fn headroom_w(cfg: &FuseGuardConfig, st: &State, now: u64) -> Option<i32> {
+    // i32::MAX: everything the battery draws from the grid is counted as its own.
+    (cfg.enabled && meter_usable(st, now)).then(|| allowed_charge_w(cfg, st, i32::MAX))
+}
+
+/// How long the house load is remembered when estimating future room.
+const ROOM_WINDOW_SECS: u64 = 2 * 3600;
+const ROOM_SAMPLE_SECS: u64 = 30;
+/// Two minutes of data before the estimate is used.
+const ROOM_MIN_SAMPLES: usize = 4;
+/// Margin below the cautious reading, so a plan is not late if the house draws
+/// more than it has lately.
+const ROOM_MARGIN_PERCENT: i64 = 80;
+/// Rounded down to this, so that small changes do not cause replanning.
+const ROOM_STEP_W: i32 = 500;
+/// Never plan as if charging were impossible: the guard still has the last word.
+const ROOM_FLOOR_W: i32 = 1000;
+
+/// Recent fuse headroom, to tell the planner what charging power to count on.
+/// Without it the planner assumes the configured maximum, reserves too few
+/// quarter-hours and the battery is not full in time.
+#[derive(Debug, Default)]
+pub struct ChargeRoom {
+    /// (time, headroom W), oldest first.
+    samples: VecDeque<(u64, i32)>,
+}
+
+impl ChargeRoom {
+    pub fn note(&mut self, now: u64, headroom_w: Option<i32>) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(at, _)| now.saturating_sub(at) > ROOM_WINDOW_SECS)
+        {
+            self.samples.pop_front();
+        }
+        let due = self
+            .samples
+            .back()
+            .is_none_or(|&(at, _)| now.saturating_sub(at) >= ROOM_SAMPLE_SECS);
+        if let (Some(watts), true) = (headroom_w, due) {
+            self.samples.push_back((now, watts));
+        }
+    }
+
+    /// A cautious figure: a quarter of the recent readings were lower, less a
+    /// margin. None until there is enough data.
+    pub fn planning_w(&self) -> Option<i32> {
+        if self.samples.len() < ROOM_MIN_SAMPLES {
+            return None;
+        }
+        let mut watts: Vec<i32> = self.samples.iter().map(|&(_, w)| w).collect();
+        watts.sort_unstable();
+        let cautious = i64::from(watts[watts.len() / 4]) * ROOM_MARGIN_PERCENT / 100;
+        let stepped = i32::try_from(cautious).unwrap_or(i32::MAX) / ROOM_STEP_W * ROOM_STEP_W;
+        Some(stepped.max(ROOM_FLOOR_W))
     }
 }
 
@@ -149,6 +213,38 @@ mod tests {
             out = guard.limit(&cfg(), &st, wanted, NOW + n * 5).0;
         }
         (out, amps)
+    }
+
+    #[test]
+    fn headroom_is_known_while_idle_and_while_charging() {
+        // Limit 16 A, fullest phase 10 A: 6 A x 3 x 230 V.
+        assert_eq!(headroom_w(&cfg(), &state([2.0, 10.0, 3.0], NOW), NOW), Some(4140));
+        // The battery's own 3 kW is part of the measured current and counts as room.
+        let mut charging = state([2.0, 10.0, 3.0], NOW);
+        charging.battery.power_w = 3000.0;
+        assert_eq!(headroom_w(&cfg(), &charging, NOW), Some(7140));
+        assert_eq!(headroom_w(&cfg(), &State::default(), NOW), None);
+    }
+
+    #[test]
+    fn planning_power_is_cautious_stepped_and_forgets() {
+        let mut room = ChargeRoom::default();
+        for (n, watts) in [6000, 4000, 5000].into_iter().enumerate() {
+            room.note(NOW + n as u64 * 30, Some(watts));
+        }
+        assert_eq!(room.planning_w(), None, "not enough data yet");
+        room.note(NOW + 90, Some(7000));
+        // Sorted 4000 5000 6000 7000: second lowest 5000, less 20 %, stepped.
+        assert_eq!(room.planning_w(), Some(4000));
+        room.note(NOW + 100, Some(0)); // too soon after the last one
+        assert_eq!(room.planning_w(), Some(4000));
+        // A busy house for a while: never below the floor.
+        for n in 0..20 {
+            room.note(NOW + 120 + n * 30, Some(200));
+        }
+        assert_eq!(room.planning_w(), Some(ROOM_FLOOR_W));
+        room.note(NOW + 3 * ROOM_WINDOW_SECS, None);
+        assert_eq!(room.planning_w(), None, "old readings are dropped");
     }
 
     #[test]

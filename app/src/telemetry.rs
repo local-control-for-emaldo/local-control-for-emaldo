@@ -85,6 +85,8 @@ pub struct FuseStatus {
     pub limiting: bool,
     pub limit_a: f64,
     pub phase_a: [f64; 3],
+    /// Charge power the planner counts on, from recent fuse headroom.
+    pub planning_charge_w: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -155,6 +155,7 @@ impl Engine {
         // EMA over ~20 ticks. Fed to the optimizer for hold decisions.
         let mut bleed_ema: f64 = 0.0;
         let mut fuse_guard = crate::fuse::FuseGuard::default();
+        let mut charge_room = crate::fuse::ChargeRoom::default();
         // Replan cache: the plan is recomputed only when its inputs move
         // (slot boundary, new prices/forecast, SOC drift, config change),
         // not on every 5 s tick — the per-tick recompute used to rewrite a
@@ -178,6 +179,7 @@ impl Engine {
             }
             let st = self.telem.current();
             let now = crate::telemetry::now_unix();
+            charge_room.note(now, crate::fuse::headroom_w(&cfg.fuse_guard, &st, now));
             // A setpoint stays latched in the inverters, so this runs even
             // when the policy is off, asleep or hands-off.
             if limits.is_some_and(|l| l.current().breached(&st, now)) {
@@ -456,7 +458,8 @@ impl Engine {
                 && cfg.override_default == 0x80;
             // Last word on the setpoint: the main fuses.
             let wanted_w = setpoint_w;
-            let (setpoint_w, fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+            let (setpoint_w, mut fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
+            fuse.planning_charge_w = charge_room.planning_w();
             let reason = if setpoint_w < wanted_w {
                 format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
             } else {
@@ -559,7 +562,8 @@ impl PlanKey {
             prices_at: st.prices.updated_at,
             solar_at: st.solar.updated_at,
             soc_bucket: (st.battery.soc_percent / 2.0) as i32,
-            charge_limit_w: cfg.charge_limit_w,
+            // Replan when the room under the fuses changes, too.
+            charge_limit_w: planning_charge_limit_w(cfg, st),
             discharge_limit_w: cfg.discharge_limit_w,
             reserve_milli: (cfg.reserve_percent * 1000.0) as i32,
             sleep_min: if cfg.sleep.enabled { cfg.sleep.min_slots } else { 0 },
@@ -1067,6 +1071,16 @@ pub fn preview_plan_with_inputs(
     Some(plan)
 }
 
+/// The charge power a plan may count on: the configured limit, or less when the
+/// main fuses have not been leaving that much room.
+fn planning_charge_limit_w(policy: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> i32 {
+    let configured = if policy.charge_limit_w > 0 { policy.charge_limit_w } else { 3000 };
+    match st.policy.fuse.planning_charge_w {
+        Some(room) if policy.fuse_guard.enabled => configured.min(room),
+        _ => configured,
+    }
+}
+
 fn compute_plan(
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
@@ -1151,11 +1165,7 @@ fn compute_plan(
         .reserve_percent
         .max(policy.absolute_min_percent - o.reserve_margin_percent);
     let max_soc_percent = if balancing { 100.0 } else { o.max_soc_percent };
-    let charge_limit_w = if policy.charge_limit_w > 0 {
-        policy.charge_limit_w as f64
-    } else {
-        3000.0
-    };
+    let charge_limit_w = f64::from(planning_charge_limit_w(policy, st));
     let discharge_limit_w = if policy.discharge_limit_w > 0 {
         policy.discharge_limit_w as f64
     } else {
@@ -1301,11 +1311,7 @@ fn compute_plan(
             .max(policy.absolute_min_percent - o.reserve_margin_percent),
         reserve_margin_percent: o.reserve_margin_percent,
         max_soc_percent: if balancing { 100.0 } else { o.max_soc_percent },
-        charge_limit_w: if policy.charge_limit_w > 0 {
-            policy.charge_limit_w as f64
-        } else {
-            3000.0
-        },
+        charge_limit_w,
         discharge_limit_w: if policy.discharge_limit_w > 0 {
             policy.discharge_limit_w as f64
         } else {
@@ -2001,6 +2007,26 @@ mod opt_tests {
             discharge_limit_w: 3000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_plan_counts_on_no_more_than_the_fuses_leave() {
+        let ctx = PlannerContext::default();
+        let mut c = cfg_opt();
+        c.fuse_guard.enabled = true;
+        let charging = |st: &State| -> (usize, f64) {
+            let plan = preview_plan_with_inputs(&c, st, "dp", None, None, &ctx).expect("plan");
+            let slots: Vec<f64> =
+                plan.slots.iter().map(|s| f64::from(s.power_w as i32)).filter(|w| *w > 0.0).collect();
+            (slots.len(), slots.iter().copied().fold(0.0, f64::max))
+        };
+        let mut st = st_with(20.0);
+        let (free_slots, free_max) = charging(&st);
+        assert!(free_max > 2000.0, "{free_max}");
+        st.policy.fuse.planning_charge_w = Some(1500);
+        let (slots, max) = charging(&st);
+        assert!(max <= 1500.0, "{max}");
+        assert!(slots > free_slots, "slower charging needs more quarter-hours: {slots} vs {free_slots}");
     }
 
     #[test]

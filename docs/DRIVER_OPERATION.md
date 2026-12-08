@@ -622,3 +622,26 @@ chip, network, processes, battery, versions, services, devices and packages.
 Usage and traffic are measured over half a second and refreshed every 5 s while
 the tab is open; versions and lists are cached for a minute. Process command
 lines are not shown, as they can hold passwords. Viewers see this tab too.
+
+## Minimum price spread in the "Optimal" (DP) planner
+
+`optimizer.min_spread_eur_kwh` is the profit a whole charge–discharge cycle
+must clear, on top of losses and wear, charged once on the energy going in.
+Wear is charged on every kWh moved, in both directions. (Earlier builds also
+added the spread to discharging, which doubled the hurdle.)
+
+A plan of only sleep is a valid result: no cycle clears the hurdle. The
+measured standby drain matters too, because it eats stored energy while it
+waits for the expensive hours.
+
+## Planning with the room the main fuses leave
+
+The planner no longer assumes the configured maximum charge power. The fuse
+headroom is noted every 30 s over the last two hours; the plan counts on the
+value a quarter of the readings were below, less 20 %, in 500 W steps and never
+under 1 kW (`fuse::ChargeRoom`). It therefore reserves enough quarter-hours to
+be full in time. For the first two minutes after a start, and without the fuse
+guard, the configured limit is used. The Plan page shows the figure.
+
+A planned charge is written at this power even if the fuses would allow more at
+that moment. Manual and emergency charging are not affected.
