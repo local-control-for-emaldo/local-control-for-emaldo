@@ -2264,6 +2264,14 @@ function fillSettingsFields(CFG) {
   $("cfg_absmin").value = po.absolute_min_percent ?? 10;
   if ($("cfg_emerg")) $("cfg_emerg").checked = !!po.emergency_charge_enabled;
   if ($("cfg_emerg_margin")) $("cfg_emerg_margin").value = po.emergency_charge_margin_percent ?? 1;
+  if ($("cfg_rr_on")) {
+    const rr = po.reserve_recharge || {};
+    $("cfg_rr_on").checked = rr.enabled !== false;
+    $("cfg_rr_start").value = rr.start_percent ?? 1;
+    $("cfg_rr_band").value = rr.band_percent ?? 2;
+    setAmpInput("cfg_rr_power", rr.power_w ?? 500);
+    $("cfg_rr_window").value = rr.window_minutes ?? 120;
+  }
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
@@ -2456,6 +2464,16 @@ async function saveSettings() {
   if ($("cfg_emerg")) {
     c.policy.emergency_charge_enabled = $("cfg_emerg").checked;
     c.policy.emergency_charge_margin_percent = Math.max(0, n("cfg_emerg_margin", 1));
+  }
+  if ($("cfg_rr_on")) {
+    const start = Math.max(0, n("cfg_rr_start", 1));
+    c.policy.reserve_recharge = {
+      enabled: $("cfg_rr_on").checked,
+      start_percent: start,
+      band_percent: Math.max(start, n("cfg_rr_band", 2)),
+      power_w: Math.min(MAX_BATTERY_POWER_W, ampInputW("cfg_rr_power")),
+      window_minutes: Math.max(15, Math.round(n("cfg_rr_window", 120))),
+    };
   }
   if ($("cfg_hist_raw")) {
     c.history = { raw_days: Math.max(1, n("cfg_hist_raw", 30)), rollup_days: Math.max(0, n("cfg_hist_rollup", 0)) };

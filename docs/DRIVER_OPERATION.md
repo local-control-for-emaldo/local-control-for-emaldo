@@ -679,3 +679,23 @@ Planner, "max charge to SOC") where you want it.
 day-ahead price (`spot`) and the configured charges are all without VAT.
 Builds before 0.14.5 treated the spot as already including VAT, which made
 buying prices and the differences between hours too small.
+
+## Reserve recharge (hysteresis around the reserve)
+
+Holding the battery exactly at its reserve costs a trickle: on the reference
+battery the standby drain plus fixed inverter losses are about 130 W, so a
+setpoint below roughly 150 W puts almost nothing into the pack (measured: 48 W
+no effect, 97 W net -12 W, 145 W net 0 W, 200 W net +68 W, 297 W net +168 W).
+
+With `policy.reserve_recharge` (default on) the battery may sink below the
+reserve and is then brought back in one go:
+
+- below `reserve - start_percent` (1 %): charge in the cheapest quarter-hours
+  within `window_minutes` (120), as many as the missing energy needs;
+- below `reserve - band_percent` (2 %), with no prices, or when the window ends:
+  charge at once;
+- charge power `power_w` (500 W in total), capped by the charge limit; the
+  cycle runs until the reserve is reached. Sleep is switched off while it runs.
+
+The fuse guard and the hard limits still apply. The web UI shows the power in
+A per phase (W / 690).
