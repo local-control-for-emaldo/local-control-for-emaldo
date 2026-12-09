@@ -15,11 +15,19 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "pv_w": st.pv.power_w,
         "grid_w": st.grid.net_w,
+        "grid_phase_w": grid_phase_w(st),
         "battery_w": st.battery.power_w,
         "load_w": st.load.net_w,
         "soc_percent": st.battery.soc_percent,
         "updated_at": st.updated_at,
     }))
+}
+
+/// Per-phase grid power (+ import) from the grid meter. Only the meter measures
+/// phases; the other flows have no per-phase reading, so they are not sent.
+/// None while the meter is absent, so the page hides the phase figures.
+fn grid_phase_w(st: &State) -> Option<[i32; 3]> {
+    st.meter.available.then_some(st.meter.power_w)
 }
 
 #[cfg(test)]
@@ -38,7 +46,22 @@ mod tests {
         let reply = live_json(&signed_up(), &State::default()).unwrap();
         let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["battery_w", "grid_w", "load_w", "pv_w", "soc_percent", "updated_at"]);
+        assert_eq!(
+            keys,
+            ["battery_w", "grid_phase_w", "grid_w", "load_w", "pv_w", "soc_percent", "updated_at"]
+        );
+    }
+
+    #[test]
+    fn grid_phases_only_when_the_meter_is_there() {
+        let mut st = State::default();
+        let reply = live_json(&signed_up(), &st).unwrap();
+        assert!(reply["grid_phase_w"].is_null());
+
+        st.meter.available = true;
+        st.meter.power_w = [1200, -300, 50];
+        let reply = live_json(&signed_up(), &st).unwrap();
+        assert_eq!(reply["grid_phase_w"], serde_json::json!([1200, -300, 50]));
     }
 
     #[test]

@@ -13,13 +13,60 @@
     --fg:#eaf6f1; --mut:#8fb3a8; --line:#1f4a52;
     --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b;
     --acc:#28c7a6; --acc2:#7cf6b0; --danger:#ff6b6b;
+    /* Surfaces and text colours used across the page. */
+    --glass:#ffffff12; --glass2:#ffffff0f; --glass3:#ffffff14;
+    --line-soft:#ffffff10; --line-faint:#ffffff08;
+    --well:#061018; --field:#08151f; --node:#0c2233; --on-acc:#04140f;
+    --ok-bg:#28c7a633; --bad-bg:#ff6b6b22; --bad-fg:#ff9d9d;
+    --card-a:#16304a88; --card-b:#10243688; --glow1:#0f4f4a55; --glow2:#17406e55;
+  }
+  /* Bright: light surfaces, darker accents so text and lines stay readable. */
+  [data-theme="bright"] {
+    --bg1:#eef7f4; --bg2:#dde9f4;
+    --card:#ffffffe6; --card2:#f6fbf9;
+    --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
+    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+    --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
+    --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
+    --line-soft:#0f2a2214; --line-faint:#0f2a220c;
+    --well:#f1f7f5; --field:#ffffff; --node:#f4faf8; --on-acc:#ffffff;
+    --ok-bg:#14a08533; --bad-bg:#d6313122; --bad-fg:#b42424;
+    --card-a:#ffffffdd; --card-b:#ffffffc8; --glow1:#7fd6c260; --glow2:#9ab8ff55;
+  }
+  /* Season palettes (dark base). They only apply with the Season choice. */
+  [data-season="jul"] {
+    --bg1:#071f15; --bg2:#1f1520; --acc:#d7263d; --acc2:#3fc57a; --on-acc:#ffffff;
+    --glow1:#1f7a4a55; --glow2:#a3203a40;
+  }
+  [data-season="pask"] {
+    --bg1:#10231a; --bg2:#23304a; --acc:#f2c94c; --acc2:#b9e27a; --on-acc:#2a2208;
+    --glow1:#f2c94c33; --glow2:#b58ad533;
+  }
+  [data-season="midsommar"] {
+    --bg1:#0a2240; --bg2:#0f3d6e; --acc:#ffcc00; --acc2:#7ab8ff; --on-acc:#0a2240;
+    --glow1:#ffcc0033; --glow2:#2b7bd040;
+  }
+  [data-season="vinter"] {
+    --bg1:#0b1d2b; --bg2:#1b3850; --acc:#8fd8ff; --acc2:#e8f7ff; --on-acc:#06202e;
+    --glow1:#bfe6ff33; --glow2:#5aa0d033;
+  }
+  [data-season="var"] {
+    --bg1:#0b2418; --bg2:#173a2a; --acc:#8fd46a; --acc2:#d6f08a; --on-acc:#0c2010;
+    --glow1:#8fd46a33; --glow2:#f4e27a22;
+  }
+  [data-season="sommar"] {
+    --bg1:#072a2a; --bg2:#0f4a48; --acc:#28c7a6; --acc2:#9af0d0;
+  }
+  [data-season="host"] {
+    --bg1:#1f1109; --bg2:#33200f; --acc:#f08a3e; --acc2:#ffc46b; --on-acc:#2a1405;
+    --glow1:#f08a3e33; --glow2:#8a3e1e44;
   }
   * { box-sizing: border-box; }
   body {
     margin:0; color:var(--fg); font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;
     background:
-      radial-gradient(1200px 600px at 80% -10%, #0f4f4a55, transparent 60%),
-      radial-gradient(900px 500px at -10% 10%, #17406e55, transparent 55%),
+      radial-gradient(1200px 600px at 80% -10%, var(--glow1), transparent 60%),
+      radial-gradient(900px 500px at -10% 10%, var(--glow2), transparent 55%),
       linear-gradient(160deg, var(--bg1), var(--bg2) 70%);
     background-attachment: fixed; min-height:100vh;
   }
@@ -28,19 +75,19 @@
   h2 { font-size: 13px; color: var(--mut); text-transform: uppercase; letter-spacing: .12em; margin: 0 0 10px; }
   h3 { font-size: 14px; color: var(--acc2); margin: 18px 0 6px; font-weight:600; }
   .card {
-    background: linear-gradient(180deg, #16304a88, #10243688);
-    border:1px solid #ffffff14; border-radius: 18px; padding: 18px; margin: 14px 0;
+    background: linear-gradient(180deg, var(--card-a), var(--card-b));
+    border:1px solid var(--glass3); border-radius: 18px; padding: 18px; margin: 14px 0;
     backdrop-filter: blur(10px); box-shadow: 0 10px 30px #00000040;
   }
   label { display:block; margin: 10px 0 4px; color: var(--mut); font-size: 12px; text-transform:uppercase; letter-spacing:.06em; }
-  input, select { width:100%; padding:9px 11px; border-radius:10px; border:1px solid var(--line); background:#08151f; color:var(--fg); }
+  input, select { width:100%; padding:9px 11px; border-radius:10px; border:1px solid var(--line); background:var(--field); color:var(--fg); }
   button {
     margin-top:14px; padding:10px 18px; border:0; border-radius:12px; cursor:pointer; font-weight:700;
-    color:#05221b; background: linear-gradient(135deg, var(--acc2), var(--acc));
+    color:var(--on-acc); background: linear-gradient(135deg, var(--acc2), var(--acc));
     box-shadow: 0 6px 18px #28c7a644; transition: transform .08s ease, box-shadow .2s;
   }
   button:hover { transform: translateY(-1px); box-shadow: 0 10px 24px #28c7a666; }
-  button.ghost { background: #ffffff12; color: var(--fg); box-shadow:none; border:1px solid var(--line); }
+  button.ghost { background: var(--glass); color: var(--fg); box-shadow:none; border:1px solid var(--line); }
   .row { display:flex; gap:14px; flex-wrap:wrap; }
   .row > div { flex:1; min-width:150px; }
   .big { font-size:24px; font-weight:800; }
@@ -51,31 +98,31 @@
   .small.err { color:var(--danger); }
   .small.ok { color:var(--acc2); }
   .hidden { display:none; }
-  .pill { display:inline-block; padding:3px 11px; border-radius:999px; background:#ffffff14; font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+  .pill { display:inline-block; padding:3px 11px; border-radius:999px; background:var(--glass3); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
-  td, th { padding:6px 8px; text-align:left; border-bottom:1px solid #ffffff10; }
+  td, th { padding:6px 8px; text-align:left; border-bottom:1px solid var(--line-soft); }
   th { color:var(--mut); font-weight:600; }
   code, pre { font:12px/1.45 ui-monospace,monospace; }
-  pre { white-space:pre-wrap; word-break:break-all; background:#061018; padding:12px; border-radius:10px; max-height:320px; overflow:auto; }
+  pre { white-space:pre-wrap; word-break:break-all; background:var(--well); padding:12px; border-radius:10px; max-height:320px; overflow:auto; }
   .planner-wrap { margin-top:14px; }
   .planner-head { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.08em; margin-bottom:4px; }
   .planner-legend i { display:inline-block; width:9px; height:9px; border-radius:2px; margin:0 4px 0 10px; vertical-align:middle; }
   /* pan-y: a finger drags the time line sideways but still scrolls the page. */
-  #planner { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:grab; touch-action:pan-y; user-select:none; }
-  #histchart { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
-  svg.chart:fullscreen { width:100vw; height:100vh; border-radius:0; background:#061018; cursor:zoom-out; }
+  #planner { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:grab; touch-action:pan-y; user-select:none; }
+  #histchart { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
+  svg.chart:fullscreen { width:100vw; height:100vh; border-radius:0; background:var(--well); cursor:zoom-out; }
   .tree { font-size:14px; }
-  .dt-grp { border:1px solid #ffffff10; border-radius:12px; margin:8px 0; overflow:hidden; }
-  .dt-grp > summary { cursor:pointer; padding:9px 12px; background:#ffffff08; font-weight:600; color:var(--acc2); list-style:none; }
+  .dt-grp { border:1px solid var(--line-soft); border-radius:12px; margin:8px 0; overflow:hidden; }
+  .dt-grp > summary { cursor:pointer; padding:9px 12px; background:var(--line-faint); font-weight:600; color:var(--acc2); list-style:none; }
   .dt-grp > summary::-webkit-details-marker { display:none; }
   .dt-grp > summary:before { content:'▸ '; color:var(--mut); }
   .dt-grp[open] > summary:before { content:'▾ '; }
-  .dt-row { display:flex; justify-content:space-between; gap:14px; padding:7px 12px; border-top:1px solid #ffffff08; }
+  .dt-row { display:flex; justify-content:space-between; gap:14px; padding:7px 12px; border-top:1px solid var(--line-faint); }
   .dt-k { color:var(--mut); white-space:nowrap; }
   .dt-v { text-align:right; word-break:break-word; }
   .chip { display:inline-block; padding:1px 9px; border-radius:999px; font-size:12px; font-weight:600; }
-  .chip.ok { background:#28c7a633; color:var(--acc2); }
-  .chip.off { background:#ff6b6b22; color:#ff9d9d; }
+  .chip.ok { background:var(--ok-bg); color:var(--acc2); }
+  .chip.off { background:var(--bad-bg); color:var(--bad-fg); }
 
   /* ---- energy flow hero ---- */
   .hero { position:relative; overflow:hidden; padding: 8px 4px 2px; }
@@ -84,6 +131,13 @@
   .flow .node-val { fill: var(--fg); font-size: 20px; font-weight: 800; }
   .flow .node-val.charge { fill: var(--battery); }
   .flow .node-val.draw { fill: var(--solar); }
+  .flow .node-phase { fill: var(--mut); font-size: 11px; }
+  .flow .fnode { cursor: pointer; outline: none; }
+  .flow .fnode.sel { filter: drop-shadow(0 0 5px var(--acc2)); }
+  .flow-detail { margin:4px auto 0; max-width:420px; padding:8px 12px; border:1px solid var(--glass3); border-radius:10px; text-align:left; }
+  .flow-detail b { color: var(--fg); }
+  .flow-detail .dt-row { display:flex; justify-content:space-between; gap:12px; padding:2px 0; }
+  .flow-detail .dt-k { color: var(--mut); }
   .flow .arc { fill:none; stroke-width:5; stroke-linecap:round; opacity:.22; }
   .flow .arc.active { opacity:.9; stroke-dasharray: 10 12; animation: flow 1s linear infinite; }
   .flow .arc.active.rev { animation-direction: reverse; }
@@ -91,14 +145,14 @@
   @keyframes flow { to { stroke-dashoffset: -22; } }
   .legend { display:flex; gap:18px; flex-wrap:wrap; justify-content:center; margin-top:6px; font-size:12px; color:var(--mut); }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; vertical-align:middle; }
-  .soc-bar { height:10px; border-radius:6px; background:#ffffff14; overflow:hidden; margin-top:8px; }
+  .soc-bar { height:10px; border-radius:6px; background:var(--glass3); overflow:hidden; margin-top:8px; }
   .soc-bar > span { display:block; height:100%; background:linear-gradient(90deg,var(--battery),var(--acc)); transition:width .6s; }
 
   /* nav pills */
   .tabs { display:flex; gap:8px; flex-wrap:wrap; margin: 6px 0 12px; }
-  .tabs a { padding:7px 14px; border-radius:999px; background:#ffffff0f; color:var(--fg); text-decoration:none; font-size:13px; border:1px solid transparent; }
+  .tabs a { padding:7px 14px; border-radius:999px; background:var(--glass2); color:var(--fg); text-decoration:none; font-size:13px; border:1px solid transparent; }
   .tabs a:hover { border-color:var(--line); }
-  .tabs .tabbtn { padding:7px 14px; border-radius:999px; background:#ffffff0f; color:var(--fg); font-size:13px; border:1px solid transparent; box-shadow:none; margin:0; font-weight:400; }
+  .tabs .tabbtn { padding:7px 14px; border-radius:999px; background:var(--glass2); color:var(--fg); font-size:13px; border:1px solid transparent; box-shadow:none; margin:0; font-weight:400; }
   .tabs .tabbtn:hover { border-color:var(--line); transform:none; }
   .banner { display:flex; align-items:center; gap:12px; }
   .banner .dot { width:9px; height:9px; border-radius:50%; background:var(--acc); box-shadow:0 0 12px var(--acc); }
@@ -113,12 +167,12 @@
 .card { background:var(--card2); border:1px solid var(--line); border-radius:14px; padding:14px; margin:12px 0; }
 .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); margin:0 0 8px; }
 .big { font-size:26px; font-weight:800; }
-.kv { display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-bottom:1px solid #ffffff08; font-size:13px; }
+.kv { display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-bottom:1px solid var(--line-faint); font-size:13px; }
 .kv b { font-weight:600; }
 .muted, .mut { color:var(--mut); }
 .small { font-size:12px; }
 .mono { font-family:ui-monospace,monospace; }
-.chart { width:100%; height:200px; display:block; background:#061018; border-radius:12px; border:1px solid #ffffff10; cursor:zoom-in; }
+.chart { width:100%; height:200px; display:block; background:var(--well); border-radius:12px; border:1px solid var(--line-soft); cursor:zoom-in; }
 .chart:fullscreen { width:100vw; height:100vh; border-radius:0; }
 .slots { display:grid; grid-template-columns:repeat(8,1fr); gap:6px 4px; margin:8px 0; }
 .slots select { width:100%; font-size:11px; padding:2px; }
@@ -137,9 +191,9 @@ label { display:block; margin:8px 0 2px; color:var(--mut); font-size:12px; }
 #sessions table td { font-size:11px; }
 #sessions { overflow-x:auto; }
 #sessions table { min-width:0; }
-input, select { background:#0d1117; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; }
-button { background:var(--acc); color:#04140f; border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
-button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
+input, select { background:var(--field); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px; }
+button { background:var(--acc); color:var(--on-acc); border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
+button.ghost { background:var(--glass); color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
 .logo { display:flex; align-items:center; gap:.3em; font-weight:800; letter-spacing:.04em; text-transform:lowercase; }
 .logo-bolt { height:1em; width:1em; flex:none; }
@@ -151,16 +205,16 @@ footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:cent
    rule here would otherwise override (tabs and the user field when signed out). */
 [hidden] { display:none !important; }
 header nav { display:flex; gap:6px; flex-wrap:wrap; }
-header nav button { background:#ffffff0f; color:var(--fg); font-weight:500; }
-header nav button.on { background:var(--acc); color:#04140f; font-weight:700; }
-#plan_span button.on { background:var(--acc); color:#04140f; font-weight:700; }
-.badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#ffffff14; }
-.badge.ok { background:#28c7a633; color:var(--acc2); }
-.badge.warn { background:#ff6b6b22; color:#ff9d9d; }
+header nav button { background:var(--glass2); color:var(--fg); font-weight:500; }
+header nav button.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
+#plan_span button.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
+.badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:var(--glass3); }
+.badge.ok { background:var(--ok-bg); color:var(--acc2); }
+.badge.warn { background:var(--bad-bg); color:var(--bad-fg); }
 
 /* Advanced mode: technical panes stay hidden until the operator opts in. */
 body:not(.adv) [data-adv] { display:none !important; }
-#adv-toggle.on { background:var(--acc); color:#04140f; font-weight:700; }
+#adv-toggle.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
 
 /* Schedule grid: each slot shows its quarter-hour range above the select. */
 .slots > div { min-width:0; }
@@ -177,9 +231,18 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 .side-tree summary { cursor:pointer; padding:6px 4px 2px; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); }
 .side-tree button { display:block; width:100%; margin:2px 0; padding:6px 8px 6px 18px; text-align:left; background:none;
   color:var(--fg); font-weight:500; box-shadow:none; border-radius:8px; }
-.side-tree button:hover { background:#ffffff12; transform:none; box-shadow:none; }
-.side-tree button.on { background:var(--acc); color:#04140f; font-weight:700; }
+.side-tree button:hover { background:var(--glass); transform:none; box-shadow:none; }
+.side-tree button.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
 .tree-body { flex:1; min-width:0; }
+/* Settings column: the page tree, with the non-settings views listed under it. */
+.tree-col { flex:0 0 200px; position:sticky; top:8px; align-self:flex-start; margin:12px 0; }
+.tree-col .side-tree { flex:none; position:static; margin:0 0 10px; }
+.views-tree { padding:8px; background:var(--card2); border:1px solid var(--line); border-radius:14px; }
+.views-tree .tree-title { padding:6px 4px 2px; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); }
+.views-tree button { display:block; width:100%; margin:2px 0; padding:6px 8px 6px 18px; text-align:left; background:none;
+  color:var(--fg); font-weight:500; box-shadow:none; border-radius:8px; }
+.views-tree button:hover { background:var(--glass); transform:none; box-shadow:none; }
+.views-tree button.on { background:var(--acc); color:var(--on-acc); font-weight:700; }
 .tree-off { display:none !important; }
 /* Checkbox beside its text, not centred above it. */
 .tree-body label:has(> input[type=checkbox]) { display:flex; gap:8px; align-items:flex-start; }
@@ -188,11 +251,12 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   .split { flex-direction:column; align-items:stretch; }
   /* The tree scrolls on its own, so the chosen page stays within reach. */
   .side-tree { flex:none; position:static; margin-bottom:0; max-height:38vh; overflow-y:auto; }
+  .tree-col { flex:none; position:static; margin:12px 0; }
 }
 
 /* Batteries tab: one tile per cell, the highest and lowest marked. */
 .cells { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; margin:8px 0; }
-.cell { background:#061018; border:1px solid var(--line); border-radius:6px; padding:4px 2px; text-align:center; font-size:12px; }
+.cell { background:var(--well); border:1px solid var(--line); border-radius:6px; padding:4px 2px; text-align:center; font-size:12px; }
 .cell small { display:block; color:var(--mut); font-size:10px; }
 .cell.high { border-color:var(--load); color:var(--load); }
 .cell.low { border-color:var(--grid); color:var(--grid); }
@@ -208,23 +272,73 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 .hw-card[open] > summary { margin-bottom:8px; }
 .hw-card .kv b { text-align:right; }
 
+
+  .flow [fill="#0c2233"] { fill: var(--node); }
+  .flow [fill="#ffffff"] { fill: var(--fg); }
+
+  /* Theme selector in the top bar. */
+  .theme-sel { width:auto; margin:0; padding:6px 10px; border-radius:999px; font-size:13px; }
+  /* Christmas: snowflakes and a sleigh with Santa and his reindeer. */
+  #jul-decor { position:fixed; inset:0; pointer-events:none; z-index:50; overflow:hidden; }
+  #jul-decor[hidden] { display:none; }
+  #jul-decor .flake { position:absolute; top:-6vh; color:#ffffff; opacity:.75; animation: snowfall linear infinite; line-height:1; }
+  #jul-decor .sleigh { position:absolute; top:7vh; left:0; width:300px; height:auto; animation: sleigh-fly 34s linear infinite; }
+  @keyframes snowfall { to { transform: translateY(112vh); } }
+  @keyframes sleigh-fly { from { transform: translateX(-320px); } to { transform: translateX(calc(100vw + 320px)); } }
+  @media (prefers-reduced-motion: reduce) {
+    #jul-decor .flake, #jul-decor .sleigh { animation: none; }
+    #jul-decor .sleigh { display:none; }
+    #jul-decor .flake { display:none; }
+  }
 </style>
 </head>
 <body>
+<div id="jul-decor" aria-hidden="true" hidden>
+  <svg class="sleigh" viewBox="0 0 300 110" aria-hidden="true">
+    <!-- Four reindeer, heads to the right; the lead one has the red nose. -->
+    <g fill="#9a6230" stroke="#5c3714" stroke-width="1">
+      <g><ellipse cx="30" cy="66" rx="20" ry="10"/><ellipse cx="52" cy="54" rx="9" ry="7"/>
+        <path d="M30 74v14M38 74v14M22 74v14M46 74v14" stroke-width="2.5" fill="none"/></g>
+      <g transform="translate(44 0)"><ellipse cx="30" cy="66" rx="20" ry="10"/><ellipse cx="52" cy="54" rx="9" ry="7"/>
+        <path d="M30 74v14M38 74v14M22 74v14M46 74v14" stroke-width="2.5" fill="none"/></g>
+      <g transform="translate(88 0)"><ellipse cx="30" cy="66" rx="20" ry="10"/><ellipse cx="52" cy="54" rx="9" ry="7"/>
+        <path d="M30 74v14M38 74v14M22 74v14M46 74v14" stroke-width="2.5" fill="none"/></g>
+      <g transform="translate(132 0)"><ellipse cx="30" cy="66" rx="20" ry="10"/><ellipse cx="52" cy="54" rx="9" ry="7"/>
+        <path d="M30 74v14M38 74v14M22 74v14M46 74v14" stroke-width="2.5" fill="none"/></g>
+    </g>
+    <g fill="none" stroke="#5c3714" stroke-width="2" stroke-linecap="round">
+      <path d="M48 47l-3-12l-6-3M55 46l2-13l7-2"/>
+      <path d="M92 47l-3-12l-6-3M99 46l2-13l7-2"/>
+      <path d="M136 47l-3-12l-6-3M143 46l2-13l7-2"/>
+      <path d="M180 47l-3-12l-6-3M187 46l2-13l7-2"/>
+    </g>
+    <circle cx="192" cy="55" r="2.8" fill="#ff2b2b"/>
+    <circle cx="185" cy="52" r="1.3" fill="#111111"/><circle cx="141" cy="52" r="1.3" fill="#111111"/>
+    <circle cx="97" cy="52" r="1.3" fill="#111111"/><circle cx="53" cy="52" r="1.3" fill="#111111"/>
+    <path d="M193 58q5 8 11 12" fill="none" stroke="#5c3714" stroke-width="1.5"/>
+    <!-- Sleigh and Santa -->
+    <path d="M204 62H286q6 0 4 10l-6 16H206q-6 0-6-14z" fill="#c9a03a" stroke="#7a5a12" stroke-width="1.2"/>
+    <path d="M196 94H292" stroke="#dddddd" stroke-width="3" stroke-linecap="round"/>
+    <rect x="222" y="46" width="24" height="18" rx="7" fill="#d7263d"/>
+    <circle cx="234" cy="40" r="8" fill="#f3c9a5"/>
+    <path d="M226 42q8 16 16 0q-2 9-8 10q-6-1-8-10z" fill="#ffffff"/>
+    <path d="M226 35q-3-16 12-19q8-2 9 6l-5 6q-6-2-9 2z" fill="#d7263d"/>
+    <rect x="224" y="31" width="22" height="5" rx="2.5" fill="#ffffff"/>
+    <circle cx="237" cy="38" r="1.2" fill="#111111"/>
+  </svg>
+</div>
 <header>
   <h1 class="logo logo-sm" id="hdr-logo"><svg class="logo-bolt" viewBox="0 0 512 512" aria-hidden="true"><path d="M286 64 L150 286 h84 l-30 162 150-232 h-88 z" fill="var(--acc)"/></svg><span>nomaldo</span></h1>
   <nav id="nav">
     <button data-tab="overview" class="on">Overview</button>
     <button data-tab="batteries" data-pane="batteries">Batteries</button>
-    <button data-tab="history" data-pane="history">History</button>
     <button data-tab="plan" data-pane="plan">Plan</button>
-    <button data-tab="schedule" data-pane="schedule">Schedule</button>
     <button data-tab="settings" data-pane="settings">Settings</button>
-    <button data-tab="hardware" data-pane="hardware">Hardware</button>
-    <button data-tab="system" data-pane="system" data-adv>System</button>
     <button data-tab="logs" data-pane="logs" data-adv>Logs</button>
-    <button id="adv-toggle" title="Show technical panes and options">Advanced</button>
   </nav>
+  <select id="theme_sel" class="theme-sel" aria-label="Theme">
+    <option value="season">Season</option><option value="dark">Dark</option><option value="bright">Bright</option>
+  </select>
   <div id="mode" class="badge">…</div>
   <div id="whoami" class="badge" hidden></div>
 </header>
@@ -270,20 +384,22 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <path d="M322 160 l-14 24 h12 l-3 16 15-24 h-12 z" fill="var(--acc2)"/>
 
         <!-- PV (top-left) -->
-        <g id="n_pv">
+        <g id="n_pv" class="fnode" data-flow="pv" tabindex="0" role="button" aria-label="Solar details">
           <rect x="150" y="42" width="60" height="40" rx="5" fill="#0c2233" stroke="var(--solar)" stroke-width="1.5"/>
           <path d="M150 56 h60 M150 70 h60 M170 42 v40 M190 42 v40" stroke="var(--solar)" stroke-opacity=".6" stroke-width="1"/>
           <text x="180" y="24" class="node-label" text-anchor="middle">Solar</text>
           <text id="v_pv" x="180" y="102" class="node-val" text-anchor="middle">–</text>
         </g>
         <!-- Grid (top-right) -->
-        <g id="n_grid">
+        <g id="n_grid" class="fnode" data-flow="grid" tabindex="0" role="button" aria-label="Grid details">
           <path d="M445 40 v42 M475 40 v42 M436 50 h48 M436 66 h48 M460 82 l-10 -10 M460 82 l10 -10" stroke="var(--grid)" stroke-width="2" fill="none"/>
           <text x="460" y="24" class="node-label" text-anchor="middle">Grid</text>
           <text id="v_grid" x="460" y="102" class="node-val" text-anchor="middle">–</text>
+          <!-- Per-phase lines; the text is filled and the group hidden in app.js. -->
+          <text id="p_grid" class="node-phase" x="460" y="118" text-anchor="middle"><tspan x="460" dy="0">L1 –</tspan><tspan x="460" dy="13">L2 –</tspan><tspan x="460" dy="13">L3 –</tspan></text>
         </g>
         <!-- Battery (left) -->
-        <g id="n_bat">
+        <g id="n_bat" class="fnode" data-flow="bat" tabindex="0" role="button" aria-label="Battery details">
           <rect x="55" y="150" width="44" height="60" rx="7" fill="#0c2233" stroke="var(--battery)" stroke-width="1.5"/>
           <rect x="68" y="142" width="18" height="9" rx="3" fill="var(--battery)"/>
           <rect id="bat_fill" x="58" y="152" width="38" height="0" rx="3" fill="var(--battery)" opacity=".55"/>
@@ -292,7 +408,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <text id="v_soc" x="77" y="250" class="node-label" text-anchor="middle">–</text>
         </g>
         <!-- Load (bottom) -->
-        <g id="n_load">
+        <g id="n_load" class="fnode" data-flow="load" tabindex="0" role="button" aria-label="Load details">
           <path d="M380 300 l20 -26 l20 26 z" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
           <rect x="390" y="300" width="20" height="14" rx="2" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
           <text x="400" y="332" class="node-label" text-anchor="middle">Load</text>
@@ -306,6 +422,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <span><i style="background:var(--battery)"></i>Battery</span>
       <span><i style="background:var(--load)"></i>Load</span>
     </div>
+    <!-- Filled by app.js when a symbol above is clicked (or activated by keyboard). -->
+    <div id="flow_detail" class="flow-detail small" aria-live="polite">Tap Solar, Grid, Battery or Load for details.</div>
     <p class="mut small" id="s_meta" style="text-align:center;margin:8px 0 0"></p>
   </section>
   <div class="grid">
@@ -513,7 +631,18 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <!-- ------------------------------------------------------------ settings -->
 <section id="settings" hidden>
   <div class="split">
+  <div class="tree-col">
   <div class="side-tree" role="navigation" aria-label="settings pages"></div>
+  <!-- Pages that are not settings. They open here; Settings stays highlighted on the top bar. -->
+  <div class="views-tree" role="navigation" aria-label="other pages">
+    <div class="tree-title">Views</div>
+    <button type="button" data-tab="history" data-nav-tab="settings">History</button>
+    <button type="button" data-tab="schedule" data-nav-tab="settings">Schedule</button>
+    <button type="button" data-tab="hardware" data-nav-tab="settings">Hardware</button>
+    <button type="button" data-tab="system" data-nav-tab="settings" data-adv>System</button>
+    <button type="button" id="adv-toggle" title="Show technical panes and options">Advanced</button>
+  </div>
+  </div>
   <div class="tree-body">
   <div class="card" data-node="Vendor|Work mode and limits" data-pane="bridge">
     <h2>Work mode and limits (vendor commands)</h2>

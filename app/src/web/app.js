@@ -483,7 +483,21 @@ function setArc(id, active, rev) {
 
 /// Drive the flow diagram. Same element ids as the original driver page:
 /// v_pv / v_grid / v_bat / v_load / v_soc, bat_fill, soc_bar, s_meta.
-function renderHero(pv, grid, bat, load, soc, meta) {
+/// Per-phase lines under the grid figure. `watts` is three phase values, or
+/// null when there is no meter; the lines are hidden then, not shown as "–".
+function renderGridPhases(watts) {
+  const el = $("p_grid");
+  if (!el) return;
+  if (!Array.isArray(watts) || watts.length !== 3) {
+    el.style.display = "none";
+    return;
+  }
+  el.style.display = "";
+  const rows = el.querySelectorAll("tspan");
+  watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + fmtA(w); });
+}
+
+function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   if (!$("v_pv")) return;
   const f = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
   $("v_pv").textContent = f(pv);
@@ -506,9 +520,84 @@ function renderHero(pv, grid, bat, load, soc, meta) {
   // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
   setArc("a_bat", Math.abs(bat) > 20, bat > 0);
   setArc("a_load", load > 20);
+  renderGridPhases(gridPhases);
+  heroState = { pv, grid, bat, load, soc, gridPhases };
+  renderFlowDetail();
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
 }
+
+// The last figures drawn, so a click can explain them without a new request.
+let heroState = null;
+let selectedFlow = null;
+
+/// What a symbol of the flow diagram stands for, with its current figures.
+function describeFlow(key, h) {
+  const fmtTotal = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
+  if (key === "pv") {
+    return { title: "Solar", rows: [
+      ["Now", fmtTotal(h.pv)],
+      ["Status", h.pv > 20 ? "producing" : "not producing"],
+    ] };
+  }
+  if (key === "grid") {
+    const direction = h.grid > 20 ? "importing from the grid" : h.grid < -20 ? "exporting to the grid" : "idle";
+    const rows = [["Now", fmtTotal(h.grid)], ["Direction", direction]];
+    if (Array.isArray(h.gridPhases) && h.gridPhases.length === 3) {
+      h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), fmtTotal(w)]));
+    }
+    return { title: "Grid", rows };
+  }
+  if (key === "bat") {
+    const direction = h.bat > 50 ? "charging" : h.bat < -50 ? "discharging" : "idle";
+    return { title: "Battery", rows: [
+      ["Now", fmtTotal(h.bat)],
+      ["Direction", direction],
+      ["Charged", h.soc == null ? "–" : Math.round(h.soc) + " %"],
+    ] };
+  }
+  return { title: "Load", rows: [
+    ["Now", fmtTotal(h.load)],
+    ["Meaning", "power the house uses"],
+  ] };
+}
+
+/// Fill the detail box for the selected symbol. Keeps the selection across
+/// refreshes, so the figures stay current while it is open.
+function renderFlowDetail() {
+  const box = $("flow_detail");
+  if (!box) return;
+  document.querySelectorAll(".flow .fnode").forEach((el) => {
+    el.classList.toggle("sel", el.dataset.flow === selectedFlow);
+    el.setAttribute("aria-pressed", el.dataset.flow === selectedFlow ? "true" : "false");
+  });
+  if (!selectedFlow || !heroState) {
+    box.textContent = "Tap Solar, Grid, Battery or Load for details.";
+    return;
+  }
+  const d = describeFlow(selectedFlow, heroState);
+  box.innerHTML = "<b>" + esc(d.title) + "</b>" + d.rows.map(([k, v]) =>
+    treeRow(k, esc(v))).join("");
+}
+
+function selectFlow(key) {
+  // Tapping the same symbol again closes its details.
+  selectedFlow = selectedFlow === key ? null : key;
+  renderFlowDetail();
+}
+
+function wireFlowNodes() {
+  document.querySelectorAll(".flow .fnode").forEach((el) => {
+    el.addEventListener("click", () => selectFlow(el.dataset.flow));
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectFlow(el.dataset.flow);
+      }
+    });
+  });
+}
+wireFlowNodes();
 
 /// Collapsible device rows (the original page's tree look).
 function treeGroup(title, inner, open) {
@@ -590,7 +679,7 @@ async function refreshLive() {
   $("hero").hidden = !live;
   if (!live) return;
   renderHero(live.pv_w, live.grid_w, live.battery_w, live.load_w, live.soc_percent,
-    "updated " + new Date(live.updated_at * 1000).toLocaleTimeString());
+    "updated " + new Date(live.updated_at * 1000).toLocaleTimeString(), live.grid_phase_w);
 }
 
 function applyRolePanes() {
@@ -953,6 +1042,7 @@ function renderBridge(s) {
     pf ? (pf.addition_load_w || 0) + (pf.other_load_w || 0) : null,
     first ? first.soc : null,
     pf ? "updated " + ago(tele.power_flow.ts, s.now) + (ev ? " · EV " + kw(ev) : "") : "no power read yet",
+    null, // the bridge's power figures have no per-phase reading
   );
 
   renderBridgeExtras(s);
@@ -1066,7 +1156,8 @@ function renderDriverState(st) {
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
-    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""));
+    (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""),
+    st.meter && st.meter.available ? st.meter.power_w : null);
 
   // Device tree, the same grouping the original page had.
   let tree = "";
@@ -2828,24 +2919,130 @@ async function loadLogs() {
   $("log").textContent = r.ok ? lines.join("\n") : ((j.error || ("HTTP " + r.status)) + " — the driver role writes events, not a log file");
 }
 
+// ---------------------------------------------------------------- theme
+// The Swedish calendar picks the season palette, so the page follows Christmas,
+// Easter, Midsummer and the rest. Dark and Bright are fixed and ignore the date.
+const THEME_KEY = "emaldo_theme";
+const THEME_CHOICES = ["season", "dark", "bright"];
+const SEASON_NAMES = { jul: "Christmas", pask: "Easter", midsommar: "Midsummer", vinter: "Winter", var: "Spring", sommar: "Summer", host: "Autumn" };
+const DAY_MS = 86400000;
+
+/// Easter Sunday as { month, day } (anonymous Gregorian algorithm, Meeus/Jones/Butcher).
+function easterSunday(year) {
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return { month, day };
+}
+
+/// Midsummer Eve: the Friday that falls on 19-25 June.
+function midsummerEve(year) {
+  for (let day = 19; day <= 25; day++) {
+    const d = new Date(year, 5, day);
+    if (d.getDay() === 5) return d;
+  }
+  return null;
+}
+
+/// Whole calendar days from `from` to `to`. Dates are compared at midnight UTC so
+/// daylight saving changes do not shift the count.
+function daysBetween(from, to) {
+  const utc = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.round((utc(to) - utc(from)) / DAY_MS);
+}
+
+/// The season for a date, by the Swedish calendar: Christmas from Advent to
+/// Trettondedag jul; Easter from Palm Sunday to Easter Monday; Midsummer from the
+/// Thursday before Midsummer Eve to the Sunday after, and National Day (6 June).
+function seasonFor(date) {
+  const year = date.getFullYear(), month = date.getMonth() + 1, day = date.getDate();
+  if (month === 12 || (month === 1 && day <= 13)) return "jul";
+  const easter = easterSunday(year);
+  const sinceEaster = daysBetween(new Date(year, easter.month - 1, easter.day), date);
+  if (sinceEaster >= -7 && sinceEaster <= 1) return "pask";
+  const eve = midsummerEve(year);
+  if ((eve && daysBetween(eve, date) >= -1 && daysBetween(eve, date) <= 2) || (month === 6 && day === 6)) return "midsommar";
+  if (month <= 2) return "vinter";
+  if (month <= 5) return "var";
+  if (month <= 8) return "sommar";
+  return "host";
+}
+
+/// Applies a theme choice ("season", "dark" or "bright"). The base is dark unless
+/// Bright is chosen; the season palette only applies with the Season choice.
+function applyTheme(choice, date = new Date()) {
+  const root = document.documentElement;
+  const season = seasonFor(date);
+  root.dataset.theme = choice === "bright" ? "bright" : "dark";
+  if (choice === "season") root.dataset.season = season;
+  else delete root.dataset.season;
+  const decor = $("jul-decor");
+  if (decor) decor.hidden = !(choice === "season" && season === "jul");
+  const sel = $("theme_sel");
+  if (sel) {
+    sel.value = choice;
+    sel.options[0].textContent = "Season: " + SEASON_NAMES[season];
+  }
+}
+
+/// Falling snow for Christmas: a fixed set of flakes, placed at random once.
+function buildSnow(container, count) {
+  if (!container || container.querySelector(".flake")) return;
+  for (let n = 0; n < count; n++) {
+    const flake = document.createElement("span");
+    flake.className = "flake";
+    flake.textContent = "❄";
+    flake.style.left = (Math.random() * 100).toFixed(1) + "%";
+    flake.style.fontSize = (8 + Math.random() * 14).toFixed(0) + "px";
+    flake.style.animationDuration = (9 + Math.random() * 12).toFixed(1) + "s";
+    flake.style.animationDelay = (-Math.random() * 20).toFixed(1) + "s";
+    container.appendChild(flake);
+  }
+}
+
+function initTheme() {
+  let saved = "season";
+  try { saved = localStorage.getItem(THEME_KEY) || "season"; } catch (e) { /* storage blocked: keep the default */ }
+  if (!THEME_CHOICES.includes(saved)) saved = "season";
+  buildSnow($("jul-decor"), 45);
+  applyTheme(saved);
+  $("theme_sel").addEventListener("change", (e) => {
+    const choice = e.target.value;
+    try { localStorage.setItem(THEME_KEY, choice); } catch (err) { /* not saved; the choice still applies */ }
+    applyTheme(choice);
+  });
+}
+
 // ---------------------------------------------------------------- wiring
 
-document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
-  if (b.id === "adv-toggle") { setAdv(!advOn()); TREE_SECTIONS.forEach(showTreePage); return; }
-  document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x === b); });
-  show(b.dataset.tab);
-  if (b.dataset.tab === "schedule") loadSchedule();
-  if (b.dataset.tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else { loadConfig(); loadHardLimits(); loadUpdate(); } }
-  if (b.dataset.tab === "system") { if (ROLE === "bridge") loadSystem(); }
-  if (b.dataset.tab === "logs") loadLogs();
-  if (b.dataset.tab === "plan") loadStatus();
-  if (b.dataset.tab === "batteries") openBatteries();
-  if (b.dataset.tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
-  if (b.dataset.tab === "hardware") startHardware();
-  if (TREE_SECTIONS.includes(b.dataset.tab)) showTreePage(b.dataset.tab);
+// Opens a page. `navTab` is the top-bar tab to highlight: the views listed under
+// Settings highlight Settings. Advanced is not a page; it is handled by its button.
+function openTab(tab, navTab) {
+  document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === navTab); });
+  document.querySelectorAll(".views-tree button[data-tab]").forEach((x) => x.classList.toggle("on", x.dataset.tab === tab));
+  show(tab);
+  if (tab === "schedule") loadSchedule();
+  if (tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else { loadConfig(); loadHardLimits(); loadUpdate(); } }
+  if (tab === "system") { if (ROLE === "bridge") loadSystem(); }
+  if (tab === "logs") loadLogs();
+  if (tab === "plan") loadStatus();
+  if (tab === "batteries") openBatteries();
+  if (tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
+  if (tab === "hardware") startHardware();
+  if (TREE_SECTIONS.includes(tab)) showTreePage(tab);
   lockForViewer();
+}
+
+document.querySelectorAll("nav button, .views-tree button").forEach((b) => b.addEventListener("click", () => {
+  if (b.id === "adv-toggle") { setAdv(!advOn()); TREE_SECTIONS.forEach(showTreePage); return; }
+  openTab(b.dataset.tab, b.dataset.navTab || b.dataset.tab);
 }));
 
+initTheme();
 $("do-setup").addEventListener("click", doSetup);
 $("do-login").addEventListener("click", doLogin);
 $("li_pw").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
