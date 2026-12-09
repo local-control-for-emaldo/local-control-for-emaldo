@@ -96,8 +96,14 @@ pub struct Client {
     out: Mutex<Sender<Pkt>>,
     out_rx: Mutex<Option<Receiver<Pkt>>>,
     subs: Mutex<HashMap<String, Handler>>,
+    /// Last payload sent per topic by `publish_changed`, with the send time.
+    sent: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
     closed: AtomicBool,
 }
+
+/// An unchanged value is sent again after this long, so a subscriber that
+/// joined late (the topics are not retained) still gets it.
+const REPUBLISH_UNCHANGED: Duration = Duration::from_secs(60);
 
 impl Client {
     pub fn new(
@@ -121,6 +127,7 @@ impl Client {
             out: Mutex::new(tx),
             out_rx: Mutex::new(Some(rx)),
             subs: Mutex::new(HashMap::new()),
+            sent: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         });
         let rx = c.out_rx.lock().unwrap().take().unwrap();
@@ -151,6 +158,23 @@ impl Client {
             qos,
             retain: false,
         });
+    }
+
+    /// Like `publish` (QoS 0), but skips a payload equal to the last one sent
+    /// on that topic unless it is older than `REPUBLISH_UNCHANGED`. State
+    /// topics were sent on every telemetry update (several per second), which
+    /// cost the 1-core battery CPU for values that had not moved.
+    pub fn publish_changed(&self, topic: &str, payload: &[u8]) {
+        {
+            let mut sent = self.sent.lock().unwrap();
+            if let Some((last, at)) = sent.get(topic) {
+                if last == payload && at.elapsed() < REPUBLISH_UNCHANGED {
+                    return;
+                }
+            }
+            sent.insert(topic.to_string(), (payload.to_vec(), Instant::now()));
+        }
+        self.publish(topic, payload, 0);
     }
 
     /// QoS 1 + retain: what Home Assistant expects for discovery configs and
@@ -231,6 +255,9 @@ impl Client {
             full.extend_from_slice(&body);
             write_packet(&mut t, 0x82, &full).map_err(|e| format!("subscribe: {e}"))?;
         }
+
+        // A new session has seen none of the values sent before.
+        self.sent.lock().unwrap().clear();
 
         // Re-publish discovery configs and availability on every connect, so a
         // broker or Home Assistant restart does not silently drop the device.

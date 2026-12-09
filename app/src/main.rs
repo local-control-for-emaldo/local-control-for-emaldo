@@ -75,6 +75,8 @@ use std::sync::{Arc, Mutex};
 
 /// One version string for both roles: the crate version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Shortest gap between two MQTT state publishes.
+const MQTT_STATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Which role the argv selects. The bridge keeps its own command words (they
 /// are what the existing systemd unit and the operator docs already use), so
@@ -1271,7 +1273,14 @@ fn main() {
             .name("mqtt-pub".into())
             .spawn(move || loop {
                 match rx.recv() {
-                    Ok(st) => {
+                    Ok(mut st) => {
+                        // Updates come several times a second from many
+                        // threads; once a second is plenty for MQTT. Wait,
+                        // then take the newest state that arrived meanwhile.
+                        std::thread::sleep(MQTT_STATE_MIN_INTERVAL);
+                        while let Ok(newer) = rx.try_recv() {
+                            st = newer;
+                        }
                         let cfg = store.get();
                         if cfg.mqtt.broker_url.is_empty() {
                             continue;

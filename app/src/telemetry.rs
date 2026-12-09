@@ -382,17 +382,23 @@ impl Store {
         })
     }
 
-    pub fn update(&self, f: impl FnOnce(&mut State)) -> State {
+    /// Apply `f` and hand the new state to the subscribers. The state is
+    /// large (prices, plan), so it is only copied when someone listens, and
+    /// not at all for the caller: this runs several times a second on a
+    /// 1-core CPU.
+    pub fn update(&self, f: impl FnOnce(&mut State)) {
         let (st, subs) = {
             let mut g = self.inner.lock().unwrap();
             f(&mut g.state);
             g.state.updated_at = now_unix();
+            if g.subs.is_empty() {
+                return;
+            }
             (g.state.clone(), g.subs.clone())
         };
         for s in subs {
             let _ = s.try_send(st.clone()); // slow consumer: drop, next update follows
         }
-        st
     }
 
     pub fn current(&self) -> State {

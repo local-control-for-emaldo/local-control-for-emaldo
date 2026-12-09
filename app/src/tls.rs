@@ -76,10 +76,14 @@ pub fn server_config(
             )
         }
     };
-    let cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("tls server config: {e}"))?;
+    // Every request is a new connection (`Connection: close`). Session
+    // tickets let a returning browser skip the key signature, the costliest
+    // part of a handshake on the battery's 1-core CPU.
+    cfg.ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| format!("tls tickets: {e}"))?;
     Ok(Arc::new(cfg))
 }
 
