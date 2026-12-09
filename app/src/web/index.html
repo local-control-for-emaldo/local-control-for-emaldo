@@ -132,6 +132,13 @@
   .flow .node-val.charge { fill: var(--battery); }
   .flow .node-val.draw { fill: var(--solar); }
   .flow .node-phase { fill: var(--mut); font-size: 11px; }
+  /* Menu icons: outline style, coloured by the surrounding text. */
+  .ico { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+  header nav button, .views-tree button, .side-tree summary { display:inline-flex; align-items:center; gap:8px; }
+  .views-tree button { display:flex; }
+  .side-tree button { display:flex; align-items:center; gap:8px; }
+  .side-tree summary { display:flex; align-items:center; gap:7px; }
+  .side-tree summary .ico { width:14px; height:14px; }
   .flow .fnode { cursor: pointer; outline: none; }
   .flow .fnode.sel { filter: drop-shadow(0 0 5px var(--acc2)); }
   .flow-detail { margin:4px auto 0; max-width:420px; padding:8px 12px; border:1px solid var(--glass3); border-radius:10px; text-align:left; }
@@ -141,6 +148,14 @@
   .flow .arc { fill:none; stroke-width:5; stroke-linecap:round; opacity:.22; }
   .flow .arc.active { opacity:.9; stroke-dasharray: 10 12; animation: flow 1s linear infinite; }
   .flow .arc.active.rev { animation-direction: reverse; }
+  .flow .arc-glow { fill:none; stroke-width:12; stroke-linecap:round; opacity:0; filter:url(#fSoft); transition: opacity .4s; }
+  .flow .arc-glow.active { opacity:.5; }
+  .flow .soc-big { fill: #eafff6; font-size: 26px; font-weight: 800; paint-order: stroke; stroke: #06331f; stroke-width: 3px; }
+  .flow .hub-state { fill: #ff8f9a; font-size: 15px; font-weight: 800; letter-spacing:.2em; }
+  .flow .hub-sub { fill: var(--mut); font-size: 13px; }
+  .flow .hub-ring { transform-origin: 560px 400px; animation: hubpulse 3s ease-in-out infinite; }
+  @keyframes hubpulse { 0%, 100% { opacity:.35; } 50% { opacity:.9; } }
+  .flow .fnode:hover .node-label { fill: var(--fg); }
   .flow .spark { fill:#fff; }
   @keyframes flow { to { stroke-dashoffset: -22; } }
   .legend { display:flex; gap:18px; flex-wrap:wrap; justify-content:center; margin-top:6px; font-size:12px; color:var(--mut); }
@@ -281,7 +296,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   /* Christmas: snowflakes and a sleigh with Santa and his reindeer. */
   #jul-decor { position:fixed; inset:0; pointer-events:none; z-index:50; overflow:hidden; }
   #jul-decor[hidden] { display:none; }
-  #jul-decor .flake { position:absolute; top:-6vh; color:#ffffff; opacity:.75; animation: snowfall linear infinite; line-height:1; }
+  #jul-decor .flake { position:absolute; top:-6vh; color:#ffffff; opacity:.5; animation: snowfall linear infinite; line-height:1; }
   #jul-decor .sleigh { position:absolute; top:7vh; left:0; width:300px; height:auto; animation: sleigh-fly 34s linear infinite; }
   @keyframes snowfall { to { transform: translateY(112vh); } }
   @keyframes sleigh-fly { from { transform: translateX(-320px); } to { transform: translateX(calc(100vw + 320px)); } }
@@ -293,6 +308,28 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </style>
 </head>
 <body>
+<!-- Icons for menus: 24px grid, stroke drawn with currentColor. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 11l8-6.5 8 6.5M6 9.8V19h12V9.8"/><path d="M10 19v-4.5h4V19"/></symbol>
+  <symbol id="i-battery" viewBox="0 0 24 24"><rect x="3" y="7" width="16" height="10" rx="2"/><path d="M21 10.5v3"/><path d="M7 10v4M10.5 10v4" stroke-width="2.4"/></symbol>
+  <symbol id="i-plan" viewBox="0 0 24 24"><path d="M4 19.5h16"/><path d="M6 15.5l4-4.5 3.2 3 4.8-6.5"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-schedule" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10h16M9 3.5v4M15 3.5v4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-hardware" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9.5 3.5v3.5M14.5 3.5v3.5M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></symbol>
+  <symbol id="i-advanced" viewBox="0 0 24 24"><path d="M14.5 4.5a4.5 4.5 0 0 0-4.3 6L4.5 16a2 2 0 0 0 3 3l5.5-5.7a4.5 4.5 0 0 0 6-4.3l-2.6 1-2.2-.6-.6-2.2 1-2.6c-.2 0-.4-.6-.6-.6z"/></symbol>
+  <symbol id="i-logs" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8.5h6M9 12h6M9 15.5h4"/></symbol>
+  <symbol id="i-energy" viewBox="0 0 24 24"><path d="M13 3L5 13.5h6l-1 7.5 8-10.5h-6z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></symbol>
+  <symbol id="i-fuse" viewBox="0 0 24 24"><path d="M12 3l7 2.8V11c0 4.6-3 8.2-7 10-4-1.8-7-5.4-7-10V5.8z"/><path d="M9.5 12.5h5"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="4"/><path d="M4.5 20.5c1-3.8 4-5.8 7.5-5.8s6.5 2 7.5 5.8"/></symbol>
+  <symbol id="i-toggle" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="5"/><circle cx="16.5" cy="12" r="2.6"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="M3 7.5L12 3l9 4.5v9L12 21l-9-4.5z"/><path d="M3 7.5l9 4.5 9-4.5M12 12v9"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12.5h4l2.2-6 4 11 2.3-5H21"/></symbol>
+</defs></svg>
 <div id="jul-decor" aria-hidden="true" hidden>
   <svg class="sleigh" viewBox="0 0 300 110" aria-hidden="true">
     <!-- Four reindeer, heads to the right; the lead one has the red nose. -->
@@ -330,11 +367,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <header>
   <h1 class="logo logo-sm" id="hdr-logo"><svg class="logo-bolt" viewBox="0 0 512 512" aria-hidden="true"><path d="M286 64 L150 286 h84 l-30 162 150-232 h-88 z" fill="var(--acc)"/></svg><span>nomaldo</span></h1>
   <nav id="nav">
-    <button data-tab="overview" class="on">Overview</button>
-    <button data-tab="batteries" data-pane="batteries">Batteries</button>
-    <button data-tab="plan" data-pane="plan">Plan</button>
-    <button data-tab="settings" data-pane="settings">Settings</button>
-    <button data-tab="logs" data-pane="logs" data-adv>Logs</button>
+    <button data-tab="overview" class="on"><svg class="ico" aria-hidden="true"><use href="#i-overview"/></svg><span>Overview</span></button>
+    <button data-tab="batteries" data-pane="batteries"><svg class="ico" aria-hidden="true"><use href="#i-battery"/></svg><span>Batteries</span></button>
+    <button data-tab="plan" data-pane="plan"><svg class="ico" aria-hidden="true"><use href="#i-plan"/></svg><span>Plan</span></button>
+    <button data-tab="settings" data-pane="settings"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></button>
+    <button data-tab="logs" data-pane="logs" data-adv><svg class="ico" aria-hidden="true"><use href="#i-logs"/></svg><span>Logs</span></button>
   </nav>
   <select id="theme_sel" class="theme-sel" aria-label="Theme">
     <option value="season">Season</option><option value="dark">Dark</option><option value="bright">Bright</option>
@@ -373,48 +410,95 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <!-- One diagram: the page moves it to the sign-in view and back. -->
   <section class="card hero" id="hero">
     <h2 style="margin-bottom:0">Realtime power <span class="mut" style="float:right;text-transform:none" id="hdr_upd"></span></h2>
-<svg class="flow" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet" aria-label="Energy flow">
-        <!-- arcs (drawn first, behind nodes) -->
-        <path id="a_pv"   class="arc" style="stroke:var(--solar)"   d="M180 70 C 250 110, 270 150, 320 180"/>
-        <path id="a_grid" class="arc" style="stroke:var(--grid)"    d="M460 70 C 400 110, 370 150, 320 180"/>
-        <path id="a_bat"  class="arc" style="stroke:var(--battery)" d="M80 180 C 160 180, 240 180, 320 180"/>
-        <path id="a_load" class="arc" style="stroke:var(--load)"    d="M320 180 C 340 220, 360 250, 400 290"/>
-        <!-- centre -->
-        <circle cx="320" cy="180" r="30" fill="#0c2233" stroke="#7cf6b0" stroke-width="2"/>
-        <path d="M322 160 l-14 24 h12 l-3 16 15-24 h-12 z" fill="var(--acc2)"/>
+<svg class="flow" viewBox="0 0 1120 720" preserveAspectRatio="xMidYMid meet" aria-label="Energy flow">
+<defs>
+  <radialGradient id="gBg" cx="50%" cy="45%" r="70%"><stop offset="0" stop-color="#15385a"/><stop offset="1" stop-color="#06121f"/></radialGradient>
+  <radialGradient id="gHubGlow" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#ff5d6c" stop-opacity=".45"/><stop offset="1" stop-color="#ff5d6c" stop-opacity="0"/></radialGradient>
+  <linearGradient id="gHub" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a1c2c"/><stop offset="1" stop-color="#16121f"/></linearGradient>
+  <linearGradient id="gPlat" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d3b52"/><stop offset="1" stop-color="#0d1f30"/></linearGradient>
+  <linearGradient id="gPanel" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3e6fb4"/><stop offset="1" stop-color="#132c52"/></linearGradient>
+  <linearGradient id="gWallR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b5f86"/><stop offset="1" stop-color="#22395a"/></linearGradient>
+  <linearGradient id="gWallL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a6f98"/><stop offset="1" stop-color="#2a4468"/></linearGradient>
+  <linearGradient id="gRoof" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff7d6e"/><stop offset="1" stop-color="#b23a4a"/></linearGradient>
+  <radialGradient id="gWindow" cx="50%" cy="40%" r="60%"><stop offset="0" stop-color="#fff3b0"/><stop offset="1" stop-color="#f5a623"/></radialGradient>
+  <linearGradient id="gBatt" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8fe9ff" stop-opacity=".55"/><stop offset=".45" stop-color="#1b4c63" stop-opacity=".55"/><stop offset="1" stop-color="#7ef7d0" stop-opacity=".5"/></linearGradient>
+  <linearGradient id="gSoc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b9ffe0"/><stop offset="1" stop-color="#14a86a"/></linearGradient>
+  <linearGradient id="gGridTower" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#cfe6ff"/><stop offset="1" stop-color="#5aa0e8"/></linearGradient>
+  <filter id="fSoft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4"/></filter>
+  <clipPath id="cBatt"><path d="M150 270 L150 420 A40 14 0 0 0 230 420 L230 270 A40 14 0 0 1 150 270 Z"/></clipPath>
+</defs>
+<rect width="1120" height="720" fill="url(#gBg)"/>
+<circle cx="560" cy="400" r="150" fill="url(#gHubGlow)"/>
+<path id="g_pv" class="arc-glow" d="M652.0 204.0Q638.6 317.3 585.5 345.7" stroke="var(--solar)"/>
+<path id="g_grid" class="arc-glow" d="M832.0 300.0Q683.6 316.2 616.3 379.3" stroke="var(--grid)"/>
+<path id="g_bat" class="arc-glow" d="M234.0 380.0Q399.2 354.1 500.1 396.3" stroke="var(--battery)"/>
+<path id="g_load" class="arc-glow" d="M806.0 556.0Q663.7 508.4 610.7 432.1" stroke="var(--load)"/>
+<path id="a_pv" class="arc" style="stroke:var(--solar)" d="M652.0 204.0Q638.6 317.3 585.5 345.7"/>
+<path id="a_grid" class="arc" style="stroke:var(--grid)" d="M832.0 300.0Q683.6 316.2 616.3 379.3"/>
+<path id="a_bat" class="arc" style="stroke:var(--battery)" d="M234.0 380.0Q399.2 354.1 500.1 396.3"/>
+<path id="a_load" class="arc" style="stroke:var(--load)" d="M806.0 556.0Q663.7 508.4 610.7 432.1"/>
+<g id="n_pv" class="fnode" data-flow="pv" tabindex="0" role="button" aria-label="Solar details">
+<rect x="420" y="30" width="280" height="270" fill="transparent"/>
+<polygon points="660.5,190.0 560.0,248.0 560.0,260.0 660.5,202.0" fill="#0a1828" />
+<polygon points="459.5,190.0 560.0,248.0 560.0,260.0 459.5,202.0" fill="#06111e" />
+<polygon points="560.0,132.0 660.5,190.0 560.0,248.0 459.5,190.0" fill="url(#gPlat)" stroke="#2c5c6e" stroke-width="1"/>
+<polygon points="540.9,143.0 584.2,168.0 587.7,116.0 544.4,91.0" fill="url(#gPanel)" stroke="#c8dcff" stroke-width="1.2" stroke-linejoin="round"/>
+<path d="M555.4 151.3L558.8 99.3 M569.8 159.7L573.3 107.7 M541.8 130.0L585.1 155.0 M542.7 117.0L586.0 142.0 M543.5 104.0L586.8 129.0" stroke="#9fc0ff" stroke-opacity=".55" stroke-width=".8" fill="none"/>
+<polygon points="587.7,170.0 631.0,195.0 634.5,143.0 591.2,118.0" fill="url(#gPanel)" stroke="#c8dcff" stroke-width="1.2" stroke-linejoin="round"/>
+<path d="M602.1 178.3L605.6 126.3 M616.6 186.7L620.0 134.7 M588.6 157.0L631.9 182.0 M589.4 144.0L632.7 169.0 M590.3 131.0L633.6 156.0" stroke="#9fc0ff" stroke-opacity=".55" stroke-width=".8" fill="none"/>
+<text x="560" y="36" class="node-label" text-anchor="middle">Solar</text>
+<text id="v_pv" x="560" y="300" class="node-val" text-anchor="middle">–</text>
+</g>
+<g id="n_grid" class="fnode" data-flow="grid" tabindex="0" role="button" aria-label="Grid details">
+<rect x="800" y="60" width="260" height="360" fill="transparent"/>
+<polygon points="1030.5,300.0 930.0,358.0 930.0,370.0 1030.5,312.0" fill="#0a1828" />
+<polygon points="829.5,300.0 930.0,358.0 930.0,370.0 829.5,312.0" fill="#06111e" />
+<polygon points="930.0,242.0 1030.5,300.0 930.0,358.0 829.5,300.0" fill="url(#gPlat)" stroke="#2c5c6e" stroke-width="1"/>
+<path d="M906 300 L925 112 M954 300 L935 112 M917 230 L943 230 M921 186 L939 186 M924 150 L936 150" stroke="url(#gGridTower)" stroke-width="3" fill="none" stroke-linecap="round"/>
+<path d="M912 262 L940 214 M948 262 L920 214 M912 210 L940 170 M948 210 L920 170" stroke="#8fbff5" stroke-width="1.2" fill="none" opacity=".8"/>
+<path d="M906 230 L884 240 M954 230 L976 240 M925 150 L906 162 M935 150 L954 162" stroke="#8fbff5" stroke-width="1.2" fill="none" opacity=".7"/>
+<text x="930" y="56" class="node-label" text-anchor="middle">Grid</text>
+<text id="v_grid" x="930" y="410" class="node-val" text-anchor="middle">–</text>
+<text id="p_grid" class="node-phase" x="930" y="428" text-anchor="middle"><tspan x="930" dy="0">L1 –</tspan><tspan x="930" dy="13">L2 –</tspan><tspan x="930" dy="13">L3 –</tspan></text>
+</g>
+<g id="n_bat" class="fnode" data-flow="bat" tabindex="0" role="button" aria-label="Battery details">
+<rect x="90" y="220" width="200" height="290" fill="transparent"/>
+<ellipse cx="190" cy="424" rx="92" ry="32" fill="url(#gPlat)" stroke="#2c5c6e"/>
+<ellipse cx="190" cy="430" rx="92" ry="32" fill="#06111e" opacity=".6" transform="translate(0 -6)"/>
+<path d="M150 270 L150 420 A40 14 0 0 0 230 420 L230 270 A40 14 0 0 1 150 270 Z" fill="url(#gBatt)" stroke="#8fe9ff" stroke-opacity=".7" stroke-width="1.5"/>
+<g clip-path="url(#cBatt)"><rect id="bat_fill" x="150" y="420" width="80" height="0" fill="url(#gSoc)" opacity=".85"/></g>
+<ellipse cx="190" cy="270" rx="40" ry="14" fill="#bfefff" fill-opacity=".35" stroke="#8fe9ff" stroke-opacity=".7" stroke-width="1.2"/>
+<rect x="178" y="246" width="24" height="10" rx="3" fill="#8fe9ff" fill-opacity=".8"/>
+<text x="190" y="236" class="node-label" text-anchor="middle">Battery</text>
+<text id="v_soc" x="190" y="352" class="soc-big" text-anchor="middle">–</text>
+<text id="v_bat" x="190" y="490" class="node-val charge" text-anchor="middle">–</text>
+</g>
+<g id="n_load" class="fnode" data-flow="load" tabindex="0" role="button" aria-label="Load details">
+<rect x="760" y="420" width="290" height="270" fill="transparent"/>
+<polygon points="1000.5,540.0 900.0,598.0 900.0,610.0 1000.5,552.0" fill="#0a1828" />
+<polygon points="799.5,540.0 900.0,598.0 900.0,610.0 799.5,552.0" fill="#06111e" />
+<polygon points="900.0,482.0 1000.5,540.0 900.0,598.0 799.5,540.0" fill="url(#gPlat)" stroke="#2c5c6e" stroke-width="1"/>
+<polygon points="948.5,540.0 900.0,568.0 900.0,522.0 948.5,494.0" fill="url(#gWallR)" stroke="#2a3b55" stroke-width="1"/>
+<polygon points="851.5,540.0 900.0,568.0 900.0,522.0 851.5,494.0" fill="url(#gWallL)" stroke="#2a3b55" stroke-width="1"/>
+<polygon points="948.5,494.0 900.0,522.0 924.2,478.0" fill="url(#gWallR)" stroke="#2a3b55" stroke-width="1"/>
+<polygon points="875.8,450.0 924.2,478.0 900.0,522.0 851.5,494.0" fill="url(#gRoof)" stroke="#3a5a80" stroke-width="1"/>
+<polygon points="860.2,529.0 870.6,535.0 870.6,521.0 860.2,515.0" fill="url(#gWindow)" />
+<polygon points="877.5,539.0 887.9,545.0 887.9,531.0 877.5,525.0" fill="url(#gWindow)" />
+<polygon points="870.6,551.0 880.9,557.0 880.9,537.0 870.6,531.0" fill="#1b2b40" />
+<polygon points="882.7,474.0 906.9,488.0 894.8,509.0 870.6,495.0" fill="url(#gPanel)" stroke="#c8dcff" stroke-width=".8"/>
+<text x="782" y="520" class="node-label" text-anchor="end">Load</text>
+<text id="v_load" x="900" y="650" class="node-val" text-anchor="middle">–</text>
+</g>
+<circle cx="560" cy="400" r="62" fill="none" stroke="#ff5d6c" stroke-opacity=".35" stroke-width="2" class="hub-ring"/>
+<circle cx="560" cy="400" r="46" fill="url(#gHub)" stroke="#ff7d8a" stroke-width="2.5"/>
+<path d="M564 374 l-16 26 h12 l-4 20 l18 -28 h-12 z" fill="#ff8f9a"/>
+<rect x="490" y="470" width="140" height="26" rx="13" fill="#1b1a2c" stroke="#ff7d8a" stroke-opacity=".6"/>
+<text id="s_state" x="560" y="488" class="hub-state" text-anchor="middle">HOLDING</text>
+<text id="s_sub" x="560" y="514" class="hub-sub" text-anchor="middle"></text>
+</svg>
 
-        <!-- PV (top-left) -->
-        <g id="n_pv" class="fnode" data-flow="pv" tabindex="0" role="button" aria-label="Solar details">
-          <rect x="150" y="42" width="60" height="40" rx="5" fill="#0c2233" stroke="var(--solar)" stroke-width="1.5"/>
-          <path d="M150 56 h60 M150 70 h60 M170 42 v40 M190 42 v40" stroke="var(--solar)" stroke-opacity=".6" stroke-width="1"/>
-          <text x="180" y="24" class="node-label" text-anchor="middle">Solar</text>
-          <text id="v_pv" x="180" y="102" class="node-val" text-anchor="middle">–</text>
-        </g>
-        <!-- Grid (top-right) -->
-        <g id="n_grid" class="fnode" data-flow="grid" tabindex="0" role="button" aria-label="Grid details">
-          <path d="M445 40 v42 M475 40 v42 M436 50 h48 M436 66 h48 M460 82 l-10 -10 M460 82 l10 -10" stroke="var(--grid)" stroke-width="2" fill="none"/>
-          <text x="460" y="24" class="node-label" text-anchor="middle">Grid</text>
-          <text id="v_grid" x="460" y="102" class="node-val" text-anchor="middle">–</text>
-          <!-- Per-phase lines; the text is filled and the group hidden in app.js. -->
-          <text id="p_grid" class="node-phase" x="460" y="118" text-anchor="middle"><tspan x="460" dy="0">L1 –</tspan><tspan x="460" dy="13">L2 –</tspan><tspan x="460" dy="13">L3 –</tspan></text>
-        </g>
-        <!-- Battery (left) -->
-        <g id="n_bat" class="fnode" data-flow="bat" tabindex="0" role="button" aria-label="Battery details">
-          <rect x="55" y="150" width="44" height="60" rx="7" fill="#0c2233" stroke="var(--battery)" stroke-width="1.5"/>
-          <rect x="68" y="142" width="18" height="9" rx="3" fill="var(--battery)"/>
-          <rect id="bat_fill" x="58" y="152" width="38" height="0" rx="3" fill="var(--battery)" opacity=".55"/>
-          <text x="77" y="140" class="node-label" text-anchor="middle" dy="-4">Battery</text>
-          <text id="v_bat" x="77" y="232" class="node-val charge" text-anchor="middle">–</text>
-          <text id="v_soc" x="77" y="250" class="node-label" text-anchor="middle">–</text>
-        </g>
-        <!-- Load (bottom) -->
-        <g id="n_load" class="fnode" data-flow="load" tabindex="0" role="button" aria-label="Load details">
-          <path d="M380 300 l20 -26 l20 26 z" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
-          <rect x="390" y="300" width="20" height="14" rx="2" fill="#0c2233" stroke="var(--load)" stroke-width="1.5"/>
-          <text x="400" y="332" class="node-label" text-anchor="middle">Load</text>
-          <text id="v_load" x="400" y="352" class="node-val" text-anchor="middle">–</text>
-        </g>
-      </svg>
+
+
     <div class="soc-bar"><span id="soc_bar" style="width:0%"></span></div>
     <div class="legend">
       <span><i style="background:var(--solar)"></i>Solar</span>
@@ -636,11 +720,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
   <!-- Pages that are not settings. They open here; Settings stays highlighted on the top bar. -->
   <div class="views-tree" role="navigation" aria-label="other pages">
     <div class="tree-title">Views</div>
-    <button type="button" data-tab="history" data-nav-tab="settings">History</button>
-    <button type="button" data-tab="schedule" data-nav-tab="settings">Schedule</button>
-    <button type="button" data-tab="hardware" data-nav-tab="settings">Hardware</button>
-    <button type="button" data-tab="system" data-nav-tab="settings" data-adv>System</button>
-    <button type="button" id="adv-toggle" title="Show technical panes and options">Advanced</button>
+    <button type="button" data-tab="history" data-nav-tab="settings"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg><span>History</span></button>
+    <button type="button" data-tab="schedule" data-nav-tab="settings"><svg class="ico" aria-hidden="true"><use href="#i-schedule"/></svg><span>Schedule</span></button>
+    <button type="button" data-tab="hardware" data-nav-tab="settings"><svg class="ico" aria-hidden="true"><use href="#i-hardware"/></svg><span>Hardware</span></button>
+    <button type="button" data-tab="system" data-nav-tab="settings" data-adv><svg class="ico" aria-hidden="true"><use href="#i-system"/></svg><span>System</span></button>
+    <button type="button" id="adv-toggle" title="Show technical panes and options"><svg class="ico" aria-hidden="true"><use href="#i-advanced"/></svg><span>Advanced</span></button>
   </div>
   </div>
   <div class="tree-body">

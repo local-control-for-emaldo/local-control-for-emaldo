@@ -318,6 +318,14 @@ function showTreePage(sectionId) {
   drawTree(sectionId, names);
 }
 
+/// Icon for a settings group. Unknown groups get no icon.
+const GROUP_ICONS = { Energy: "energy", Solar: "sun", Battery: "battery", Connections: "plug", Unit: "cpu",
+  Accounts: "user", Vendor: "box", Control: "toggle", Status: "pulse" };
+function groupIcon(group) {
+  const name = GROUP_ICONS[group];
+  return name ? `<svg class="ico" aria-hidden="true"><use href="#i-${name}"/></svg>` : "";
+}
+
 function drawTree(sectionId, names) {
   const groups = new Map();
   names.forEach((name) => {
@@ -329,7 +337,7 @@ function drawTree(sectionId, names) {
     return `<button type="button" data-page="${esc(name)}"${on}>${esc(name.split("|")[1])}</button>`;
   };
   $(sectionId).querySelector(".side-tree").innerHTML = Array.from(groups, ([group, leaves]) =>
-    `<details data-group="${esc(group)}"${treeFolded.has(group) ? "" : " open"}><summary>${esc(group)}</summary>${leaves.map(leaf).join("")}</details>`).join("");
+    `<details data-group="${esc(group)}"${treeFolded.has(group) ? "" : " open"}><summary>${groupIcon(group)}${esc(group)}</summary>${leaves.map(leaf).join("")}</details>`).join("");
 }
 
 function wireTrees() {
@@ -473,12 +481,27 @@ function ago(ts, now) {
 
 function setArc(id, active, rev) {
   const el = document.getElementById(id);
+  // The soft glow under each line (g_<name>) lights up with its line.
+  const glow = document.getElementById("g_" + id.slice(2));
+  if (glow) glow.classList.toggle("active", !!active);
   if (el) {
     el.classList.toggle("active", !!active);
     // Arcs are drawn node -> centre; `rev` flips the animation for the
     // flows that can run the other way (battery charging, grid export).
     el.classList.toggle("rev", !!active && !!rev);
   }
+}
+
+/// The words in the middle of the diagram: what the battery is doing now.
+function renderHubState(bat, grid) {
+  const st = $("s_state");
+  if (!st) return;
+  const charging = bat > 50, discharging = bat < -50;
+  st.textContent = charging ? "CHARGING" : discharging ? "DISCHARGING" : "HOLDING";
+  const sub = $("s_sub");
+  if (sub) sub.textContent = charging ? "Battery is charging"
+    : discharging ? "Battery is supplying the house"
+    : "Battery is holding steady";
 }
 
 /// Drive the flow diagram. Same element ids as the original driver page:
@@ -504,10 +527,12 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   $("v_grid").textContent = f(grid);
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
-  $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " % charged";
+  $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " %";
+  renderHubState(bat, grid);
   $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
 
-  const top = 152, bot = 208, h = bot - top;
+  // The battery's liquid fills the cylinder between its top and bottom rims.
+  const top = 270, bot = 420, h = bot - top;
   const frac = Math.max(0, Math.min(1, (soc || 0) / 100));
   $("bat_fill").setAttribute("y", String(bot - h * frac));
   $("bat_fill").setAttribute("height", String(Math.max(0, h * frac)));
