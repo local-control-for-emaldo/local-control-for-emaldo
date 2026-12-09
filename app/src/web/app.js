@@ -42,11 +42,14 @@ const HL_FIELDS = [
   ["hl_max", "max_soc_percent", "maximum level", "%"],
   ["hl_load", "max_fuse_load_percent", "maximum fuse load", "%"],
   ["hl_fuse", "max_main_fuse_a", "largest main fuse", "A"],
-  ["hl_power", "max_power_w", "maximum power", "W"],
+  ["hl_power", "max_power_w", "maximum power", "A"],
 ];
 
 function showHardLimits(view) {
-  HL_FIELDS.forEach(([id, key]) => { $(id).value = view.limits[key]; });
+  HL_FIELDS.forEach(([id, key]) => {
+    if (key === "max_power_w") setAmpInput(id, view.limits[key]);
+    else $(id).value = view.limits[key];
+  });
   $("hl_fault").hidden = !view.fault;
   $("hl_fault").textContent = view.fault ? view.fault + " — charging and discharging are blocked." : "";
 }
@@ -67,13 +70,16 @@ async function reviewHardLimits() {
   const limits = {};
   for (const [id, key, name] of HL_FIELDS) {
     if ($(id).value.trim() === "") return msg("hl_msg", "Fill in the " + name + ".", "err");
-    limits[key] = Number($(id).value);
+    limits[key] = key === "max_power_w" ? ampInputW(id) : Number($(id).value);
   }
   const r = await call("api/v1/hardlimits/propose", { password: $("hl_pw").value, limits });
   $("hl_pw").value = "";
   if (!r.ok) return msg("hl_msg", (r.j && r.j.error) || "Not accepted.", "err");
   const changes = HL_FIELDS.filter(([, key]) => r.j.current[key] !== r.j.proposed[key])
-    .map(([, key, name, unit]) => `${name}: ${r.j.current[key]} → ${r.j.proposed[key]} ${unit}`);
+    .map(([, key, name, unit]) => {
+      const shown = (v) => (key === "max_power_w" ? wToA(v) : v);
+      return `${name}: ${shown(r.j.current[key])} → ${shown(r.j.proposed[key])} ${unit}`;
+    });
   $("hl_changes").textContent = changes.length ? "Changes: " + changes.join("; ") : "No value differs.";
   $("hl_code").textContent = r.j.code;
   $("hl_confirm").hidden = false;
@@ -248,7 +254,6 @@ function packCard(p, now) {
     ["State of charge", p.soc_percent + " %"],
     ["Health", p.health_percent + " %"],
     ["Voltage / current", volts.toFixed(2) + " V · " + amps.toFixed(1) + " A"],
-    ["Power (+ = charging)", Math.round(volts * amps) + " W"],
     ["Capacity", (p.full_charge / 100).toFixed(1) + " Ah"],
     ["Charge cycles", p.discharges],
     ["Cells lowest / average / highest", p.cell_min_mv + " / " + p.cell_avg_mv + " / " + p.cell_max_mv + " mV"],
@@ -430,17 +435,34 @@ function kv(pairs) {
     .map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
 }
 
-function kw(w) {
-  if (w === undefined || w === null) return "–";
-  const a = Math.abs(w);
-  return (a >= 1000 ? (w / 1000).toFixed(2) + " kW" : Math.round(w) + " W");
+// Power is shown as current per phase, since the main fuses are rated in
+// amps: total watts / (3 phases x 230 V). Energy stays in kWh.
+const PHASE_W_PER_A = 690;
+function wToA(w) { return Math.round((w / PHASE_W_PER_A) * 100) / 100; }
+// An input shown in A maps back to W; a value the user did not touch keeps
+// the exact W it came from, so rounding never changes a stored limit.
+function aToW(a, originalW) {
+  return originalW !== undefined && a === wToA(originalW) ? originalW : Math.round(a * PHASE_W_PER_A);
 }
-function fmtkW(w) {
-  if (w === undefined || w === null) return "–";
-  const k = w / 1000;
-  return (k >= 0 ? "" : "−") + Math.abs(k).toFixed(2) + " kW";
+function setAmpInput(id, w) {
+  const el = $(id);
+  if (!el) return;
+  el.dataset.w = w;
+  el.value = wToA(w);
 }
-function fmtW(w) { return (w === undefined || w === null) ? "–" : Math.round(w) + " W"; }
+function ampInputW(id) {
+  const el = $(id);
+  const original = el.dataset.w === undefined ? undefined : Number(el.dataset.w);
+  return aToW(+el.value || 0, original);
+}
+function fmtA(w) {
+  if (w === undefined || w === null) return "–";
+  const a = w / PHASE_W_PER_A;
+  return (a >= 0 ? "" : "−") + Math.abs(a).toFixed(1) + " A";
+}
+const kw = fmtA;
+const fmtkW = fmtA;
+const fmtW = fmtA;
 function ago(ts, now) {
   if (!ts) return "never";
   const d = now - ts;
@@ -809,7 +831,7 @@ const MODE_NAME = { auto: "Auto", optimize: "Cost optimizer", idle: "Idle", char
 const MODE_HELP = {
   "auto": "Auto — the battery just follows its own built-in behaviour; this software does not move energy based on electricity prices. Your charge/discharge limits, the reserve, and any schedule overrides still apply.",
   "optimize": "Cost optimizer — the software watches the electricity price (and the solar forecast), charges the battery when energy is cheap and powers the home from it when energy is expensive, to lower your bill. Your reserve and limits are always respected.",
-  "idle": "Idle — battery held at 0 W (no charge, no discharge).",
+  "idle": "Idle — battery held at 0 A (no charge, no discharge).",
   "charge": "Charge — charge at the charge limit (up to the max SOC), regardless of price.",
   "discharge": "Discharge — discharge at the discharge limit (down to the reserve), regardless of price.",
 };
@@ -1088,7 +1110,7 @@ function fuseText(f) {
   if (!f.meter_ok) return "Main fuse protection: no grid meter data — charging is blocked.";
   const phases = f.phase_a.map((a, i) => "L" + (i + 1) + " " + a.toFixed(1)).join(" · ");
   return "Main fuse protection: " + phases + " A (limit " + f.limit_a.toFixed(1) + " A)"
-    + (f.planning_charge_w ? " — the plan counts on " + (f.planning_charge_w / 1000).toFixed(1) + " kW charging" : "")
+    + (f.planning_charge_w ? " — the plan counts on " + (f.planning_charge_w / PHASE_W_PER_A).toFixed(1) + " A charging" : "")
     + (f.limiting ? " — limiting charging now" : "");
 }
 
@@ -1105,7 +1127,7 @@ function extPvPower(e) {
 function extPvText(e) {
   if (!e || !e.enabled) return "";
   if (!e.connected) return "not connected — " + (e.error || "waiting");
-  return Math.round(e.ac_power_w) + " W · " + e.status + " · " + e.model + " · " + e.lifetime_kwh.toFixed(0) + " kWh total";
+  return fmtA(e.ac_power_w) + " · " + e.status + " · " + e.model + " · " + e.lifetime_kwh.toFixed(0) + " kWh total";
 }
 
 // Usual Modbus TCP port per inverter type. A port the user typed is kept.
@@ -1436,7 +1458,7 @@ function selectionText(t, data) {
   const power = slot ? slot.power_w || 0 : record ? record.bat : null;
   if (power !== null) {
     parts.push((slot ? "planned " : "recorded ")
-      + (Math.abs(power) < 1 ? "idle" : (power > 0 ? "charge " : "discharge ") + (Math.abs(power) / 1000).toFixed(2) + " kW"));
+      + (Math.abs(power) < 1 ? "idle" : (power > 0 ? "charge " : "discharge ") + (Math.abs(power) / PHASE_W_PER_A).toFixed(1) + " A"));
   }
   const level = record ? record.soc : slot ? (data.projected.find((p) => p.t >= t) || {}).v : undefined;
   if (level !== undefined) parts.push("battery " + Math.round(level) + " %");
@@ -1615,7 +1637,7 @@ function renderPlanner(st) {
   const axis = (v) => '<text x="4" y="' + (yP(v) + 3).toFixed(1) + '" fill="var(--grid)" font-size="9">' + v.toFixed(2) + "</text>";
   g += axis(pmax) + axis((pmin + pmax) / 2) + axis(pmin);
   g += '<text x="4" y="' + (H - 2) + '" fill="var(--mut)" font-size="8">' + esc(priceUnit()) + "/kWh</text>";
-  if (pvmax >= 100) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / 1000).toFixed(1) + " kW</text>";
+  if (pvmax >= 100) g += '<text x="' + (W - 4) + '" y="' + (yPv(pvmax) + 9).toFixed(1) + '" fill="var(--solar)" font-size="9" text-anchor="end">PV ' + (pvmax / PHASE_W_PER_A).toFixed(1) + " A</text>";
 
   // Battery level: recorded (solid) and projected from the current level
   // through the plan's slot powers (dashed).
@@ -1811,7 +1833,7 @@ function renderHistory() {
   });
   [0.5, 1].forEach((f) => {
     const y = yPow(pmax * f).toFixed(1);
-    g += '<text x="' + (x1 + 4) + '" y="' + (Number(y) + 3) + '" fill="var(--mut,#888)" font-size="9" text-anchor="start">' + (pmax * f / 1000).toFixed(1) + " kW</text>";
+    g += '<text x="' + (x1 + 4) + '" y="' + (Number(y) + 3) + '" fill="var(--mut,#888)" font-size="9" text-anchor="start">' + (pmax * f / PHASE_W_PER_A).toFixed(1) + " A</text>";
   });
   // One tick type per zoom level, on round boundaries: at most ~13 labels
   // (about 8 px wide each), so the axis never turns into a wall of text and
@@ -2011,7 +2033,7 @@ function isoDate(d) {
 const ACTIONS = ["none", "idle", "charge-low", "charge-high", "charge-100", "discharge-low", "discharge-high"];
 const ACTION_LABEL = {
   "none": "no override",
-  "idle": "idle (0 W)",
+  "idle": "idle (0 A)",
   "charge-low": "charge to low %",
   "charge-high": "charge to high %",
   "charge-100": "charge to 100 %",
@@ -2298,8 +2320,8 @@ function fillSettingsFields(CFG) {
   if ($("p_absmin")) $("p_absmin").value = po.absolute_min_percent ?? 10;
   // The Plan page's limits come from the policy too, so a reload shows the
   // applied cap (0 = no cap, shown as an empty "no limit" field).
-  if ($("p_charge")) $("p_charge").value = po.charge_limit_w ?? 0;
-  if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
+  setAmpInput("p_charge", po.charge_limit_w ?? 0);
+  setAmpInput("p_discharge", po.discharge_limit_w ?? 0);
   updateKrHints();
   lockForViewer();
 }
@@ -2642,15 +2664,16 @@ function wireDriverSettings() {
 
 // Must match MAX_BATTERY_POWER_W in config.rs.
 const MAX_BATTERY_POWER_W = 10000;
+const MAX_BATTERY_POWER_A = Math.floor((MAX_BATTERY_POWER_W / PHASE_W_PER_A) * 100) / 100;
 
 async function applyPolicy() {
   const opt = $("p_mode").value;
   const mode = planOptMode(opt);
   const planner = planOptPlanner(opt);
-  const p = { mode, charge: +$("p_charge").value || 0, discharge: +$("p_discharge").value || 0, reserve: +$("p_reserve").value || 0,
+  const p = { mode, charge: ampInputW("p_charge"), discharge: ampInputW("p_discharge"), reserve: +$("p_reserve").value || 0,
     absmin: $("p_absmin") ? (+$("p_absmin").value || 0) : null };
   if ([p.charge, p.discharge].some((w) => w < 0 || w > MAX_BATTERY_POWER_W)) {
-    msg("p-msg", "Max charge and discharge must be 0–" + MAX_BATTERY_POWER_W + " W — not applied", "warn");
+    msg("p-msg", "Max charge and discharge must be 0–" + MAX_BATTERY_POWER_A + " A — not applied", "warn");
     return;
   }
   // Persist the planner choice (only meaningful for the Cost Optimizer) so the

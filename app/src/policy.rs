@@ -461,7 +461,12 @@ impl Engine {
             let (setpoint_w, mut fuse) = fuse_guard.limit(&cfg.fuse_guard, &st, wanted_w, now);
             fuse.planning_charge_w = charge_room.planning_w();
             let reason = if setpoint_w < wanted_w {
-                format!("fuse guard: {wanted_w} W held to {setpoint_w} W; {reason}")
+                // Amps per phase (3 x 230 V), the unit of the fuses and of the web UI.
+                format!(
+                    "fuse guard: {:.1} A held to {:.1} A per phase; {reason}",
+                    f64::from(wanted_w) / 690.0,
+                    f64::from(setpoint_w) / 690.0
+                )
             } else {
                 reason
             };
