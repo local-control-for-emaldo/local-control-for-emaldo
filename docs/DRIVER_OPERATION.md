@@ -672,3 +672,10 @@ settings can offer is the periodic full charge (`full_charge_interval_days`,
 default 14), which is disabled while the hard maximum is below 99 %. To use it,
 raise the hard maximum to 100 % and keep the everyday maximum (Settings →
 Planner, "max charge to SOC") where you want it.
+
+## Buying price
+
+`buy = (spot + markup + spot share x spot) x (1 + VAT)`, where the Nord Pool
+day-ahead price (`spot`) and the configured charges are all without VAT.
+Builds before 0.14.5 treated the spot as already including VAT, which made
+buying prices and the differences between hours too small.
