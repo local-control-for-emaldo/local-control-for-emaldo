@@ -22,6 +22,12 @@ const MIN_ACTION_W: f64 = 100.0;
 /// otherwise call ordinary prices low, and then nothing is high enough to use.
 const LOW_SHARE_PERCENT: usize = 30;
 
+/// A battery that is not full keeps charging a little above "low": up to this
+/// share of the gap between "low" and "use from", scaled by how empty it is
+/// (full: none). A stored kWh is worth more than a few öre, and an empty
+/// battery is the worst outcome for someone who wants backup power.
+const CHARGE_TOLERANCE_SHARE: f64 = 0.5;
+
 pub struct SimplePlanner;
 
 #[derive(Clone, Copy)]
@@ -44,6 +50,13 @@ fn levels(prices: &[f64], slots_to_fill: usize, input: &api::PlannerInput) -> Le
     let efficiency = input.round_trip_eff.clamp(0.5, 1.0);
     let high = (low + wear) / efficiency + wear + input.min_spread.max(0.0);
     Levels { low, high }
+}
+
+/// Highest buying price at which to charge with `stored` Wh in the battery.
+fn charge_ceiling(level: Levels, stored: f64, floor_wh: f64, full_wh: f64) -> f64 {
+    let span = (full_wh - floor_wh).max(1.0);
+    let emptiness = 1.0 - ((stored - floor_wh) / span).clamp(0.0, 1.0);
+    level.low + CHARGE_TOLERANCE_SHARE * emptiness * (level.high - level.low)
 }
 
 /// The sample covering `t`, else `default`.
@@ -129,7 +142,9 @@ impl api::Planner for SimplePlanner {
             let mut power = 0.0;
             if input.forced_idle.contains(&start) {
                 // The schedule pins this quarter-hour.
-            } else if price <= level.low && room_w >= MIN_ACTION_W {
+            } else if price <= charge_ceiling(level, stored, floor_wh, full_wh)
+                && room_w >= MIN_ACTION_W
+            {
                 intent = Intent::Charge;
                 power = input.charge_limit_w.min(room_w);
             } else if pv > load && room_w >= MIN_ACTION_W {
@@ -214,6 +229,19 @@ mod tests {
         assert_eq!(plan.now_power_w, 2000);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Idle), "0.31 is neither low nor high");
         assert_eq!(intents(&plan, 2)[0], Intent::Discharge);
+    }
+
+    #[test]
+    fn a_half_empty_battery_charges_a_little_above_low_a_full_one_does_not() {
+        // low 0.26, use from about 0.346: tolerance reaches 0.26 + 0.5 x 0.086 x emptiness.
+        let level = Levels { low: 0.26, high: 0.346 };
+        let (floor, full) = (2250.0, 14250.0);
+        assert!((charge_ceiling(level, floor, floor, full) - 0.303).abs() < 1e-9);
+        let half = charge_ceiling(level, 8250.0, floor, full);
+        assert!(half > 0.26 && half < 0.303, "{half}");
+        assert_eq!(charge_ceiling(level, full, floor, full), 0.26);
+        // Never reaches the use price, so charging never undoes a discharge.
+        assert!(charge_ceiling(level, 0.0, floor, full) < level.high);
     }
 
     #[test]

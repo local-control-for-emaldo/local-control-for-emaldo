@@ -20,9 +20,11 @@ use crate::telemetry::{FuseStatus, State};
 const METER_MAX_AGE_SECS: u64 = 20;
 /// A phase voltage below this means the sample (or the phase) is not usable.
 const MIN_PHASE_VOLTAGE: f64 = 150.0;
-/// Largest increase per meter sample. Reductions are immediate. Bounds the
-/// overshoot while the meter and the inverters lag behind each other.
+/// Largest increase per step. Reductions are immediate (every meter sample);
+/// increases come at most once per `RAMP_UP_INTERVAL_SECS`, so the battery
+/// cannot overshoot while the meter and the inverters lag behind each other.
 const RAMP_UP_W: i32 = 1000;
+const RAMP_UP_INTERVAL_SECS: u64 = 10;
 /// The inverters are one per phase.
 const PHASES: usize = 3;
 
@@ -34,6 +36,8 @@ pub struct FuseGuard {
     /// current can be attributed to the battery.
     granted_w: i32,
     sample_at: u64,
+    /// When the cap last rose (unix seconds).
+    raised_at: u64,
 }
 
 impl FuseGuard {
@@ -72,7 +76,13 @@ impl FuseGuard {
         if st.meter.updated_at != self.sample_at {
             self.sample_at = st.meter.updated_at;
             let allowed = allowed_charge_w(cfg, st, self.granted_w);
-            self.cap_w = allowed.min(self.cap_w.saturating_add(RAMP_UP_W));
+            if allowed < self.cap_w {
+                // Overload protection: down at once, never gradually.
+                self.cap_w = allowed;
+            } else if now.saturating_sub(self.raised_at) >= RAMP_UP_INTERVAL_SECS {
+                self.cap_w = allowed.min(self.cap_w.saturating_add(RAMP_UP_W));
+                self.raised_at = now;
+            }
         }
         let granted = wanted_w.min(self.cap_w);
         status.limiting = granted < wanted_w;
@@ -88,14 +98,16 @@ pub fn headroom_w(cfg: &FuseGuardConfig, st: &State, now: u64) -> Option<i32> {
     (cfg.enabled && meter_usable(st, now)).then(|| allowed_charge_w(cfg, st, i32::MAX))
 }
 
-/// How long the house load is remembered when estimating future room.
-const ROOM_WINDOW_SECS: u64 = 2 * 3600;
-const ROOM_SAMPLE_SECS: u64 = 30;
-/// Two minutes of data before the estimate is used.
-const ROOM_MIN_SAMPLES: usize = 4;
+/// How long the house load is remembered when estimating room. Minutes, not
+/// hours: after a blocked period the plan must see freed-up fuses soon, and the
+/// guard itself lowers charging at once if the load returns.
+const ROOM_WINDOW_SECS: u64 = 5 * 60;
+const ROOM_SAMPLE_SECS: u64 = 10;
+/// One minute of data before the estimate is used.
+const ROOM_MIN_SAMPLES: usize = 6;
 /// Margin below the cautious reading, so a plan is not late if the house draws
 /// more than it has lately.
-const ROOM_MARGIN_PERCENT: i64 = 80;
+const ROOM_MARGIN_PERCENT: i64 = 90;
 /// Rounded down to this, so that small changes do not cause replanning.
 const ROOM_STEP_W: i32 = 500;
 /// Never plan as if charging were impossible: the guard still has the last word.
@@ -204,6 +216,7 @@ mod tests {
     /// Run `samples` meter updates with a constant house load plus a battery
     /// that follows the previous setpoint.
     fn settle(house_a: [f64; 3], wanted: i32, samples: u64) -> (i32, [f64; 3]) {
+        // One meter sample every 5 s, as on the real meter.
         let mut guard = FuseGuard::default();
         let (mut out, mut amps) = (0, house_a);
         for n in 0..samples {
@@ -229,27 +242,34 @@ mod tests {
     #[test]
     fn planning_power_is_cautious_stepped_and_forgets() {
         let mut room = ChargeRoom::default();
-        for (n, watts) in [6000, 4000, 5000].into_iter().enumerate() {
-            room.note(NOW + n as u64 * 30, Some(watts));
+        for (n, watts) in [6000, 4000, 5000, 6000, 7000].into_iter().enumerate() {
+            room.note(NOW + n as u64 * ROOM_SAMPLE_SECS, Some(watts));
         }
         assert_eq!(room.planning_w(), None, "not enough data yet");
-        room.note(NOW + 90, Some(7000));
-        // Sorted 4000 5000 6000 7000: second lowest 5000, less 20 %, stepped.
-        assert_eq!(room.planning_w(), Some(4000));
-        room.note(NOW + 100, Some(0)); // too soon after the last one
-        assert_eq!(room.planning_w(), Some(4000));
+        room.note(NOW + 50, Some(8000));
+        // Sorted 4000 5000 6000 6000 7000 8000: index 1 is 5000, less 10 %, stepped.
+        assert_eq!(room.planning_w(), Some(4500));
+        room.note(NOW + 52, Some(0)); // too soon after the last one
+        assert_eq!(room.planning_w(), Some(4500));
         // A busy house for a while: never below the floor.
-        for n in 0..20 {
-            room.note(NOW + 120 + n * 30, Some(200));
+        for n in 0..40 {
+            room.note(NOW + 60 + n * ROOM_SAMPLE_SECS, Some(200));
         }
         assert_eq!(room.planning_w(), Some(ROOM_FLOOR_W));
-        room.note(NOW + 3 * ROOM_WINDOW_SECS, None);
+        // Freed-up fuses are seen within the window, not hours later.
+        for n in 0..40 {
+            room.note(NOW + 460 + n * ROOM_SAMPLE_SECS, Some(6000));
+        }
+        assert_eq!(room.planning_w(), Some(5000));
+        room.note(NOW + 1000 + 3 * ROOM_WINDOW_SECS, None);
         assert_eq!(room.planning_w(), None, "old readings are dropped");
     }
 
     #[test]
     fn ramps_to_the_wanted_power_when_there_is_room() {
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 1).0, 1000);
+        // Samples 5 s apart, one step per 10 s: 1 kW at 0 s, 2 kW at 10 s ...
+        assert_eq!(settle([1.0, 1.0, 1.0], 5000, 3).0, 2000);
         assert_eq!(settle([1.0, 1.0, 1.0], 5000, 10).0, 5000);
     }
 
@@ -266,14 +286,15 @@ mod tests {
         let mut guard = FuseGuard::default();
         let mut out = 0;
         for n in 0..10 {
-            let mut st = state([f64::from(out) / 690.0; 3], NOW + n);
+            let mut st = state([f64::from(out) / 690.0; 3], NOW + n * 10);
             st.battery.power_w = f64::from(out);
-            out = guard.limit(&cfg(), &st, 8000, NOW + n).0;
+            out = guard.limit(&cfg(), &st, 8000, NOW + n * 10).0;
         }
         assert_eq!(out, 8000);
-        let mut st = state([f64::from(out) / 690.0 + 8.0; 3], NOW + 10);
+        // The very next sample, no waiting for a ramp interval.
+        let mut st = state([f64::from(out) / 690.0 + 8.0; 3], NOW + 91);
         st.battery.power_w = f64::from(out);
-        let (reduced, status) = guard.limit(&cfg(), &st, 8000, NOW + 10);
+        let (reduced, status) = guard.limit(&cfg(), &st, 8000, NOW + 91);
         assert!((5510..=5530).contains(&reduced), "{reduced}");
         assert!(status.limiting);
     }
