@@ -643,6 +643,12 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label><input id="cfg_emerg" type="checkbox"> Emergency recharge below the absolute min</label>
         <span class="muted small">— starts at the floor and charges, at any price, to the floor plus the headroom below; it also wakes a sleeping unit</span></div>
       <div><label>Emergency recharge headroom (%)</label><input id="cfg_emerg_margin" type="number" min="0" step="0.5" value="1"></div>
+      <div><label><input id="cfg_rr_on" type="checkbox"> Reserve recharge (let the battery sink below the reserve, then bring it back at higher power)</label>
+        <span class="muted small">— avoids holding the level with a trickle: charging below about 0.2 A per phase mostly feeds the inverters' own losses</span></div>
+      <div><label>Reserve recharge: look for the cheapest quarter-hour when this far below the reserve (%)</label><input id="cfg_rr_start" type="number" min="0" step="0.5" value="1"></div>
+      <div><label>Reserve recharge: charge at once when this far below (%)</label><input id="cfg_rr_band" type="number" min="0" step="0.5" value="2"></div>
+      <div><label>Reserve recharge: power (A per phase)</label><input id="cfg_rr_power" type="number" min="0" max="14.49" step="0.05"></div>
+      <div><label>Reserve recharge: longest wait for the cheapest quarter-hour (minutes)</label><input id="cfg_rr_window" type="number" min="15" step="15" value="120"></div>
       <div><label><input id="cfg_sleep" type="checkbox"> Sleep when idle (switches the inverters off in quiet hours — saves the ~0.25 A standby draw)</label></div>
     </div>
     </div>

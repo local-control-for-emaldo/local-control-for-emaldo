@@ -253,6 +253,29 @@ pub struct AdminConfig {
     pub password_salt: String,
 }
 
+/// Reserve recharge: let the battery sink a little below the reserve, then
+/// bring it back at a higher power instead of holding it with a trickle (see
+/// `reserve.rs`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReserveRechargeConfig {
+    pub enabled: bool,
+    /// Below reserve - this: look for the cheapest quarter-hours in the window.
+    pub start_percent: f64,
+    /// Below reserve - this: charge at once.
+    pub band_percent: f64,
+    /// Charge power, W in total.
+    pub power_w: i32,
+    /// How long the cheapest quarter-hour may be waited for.
+    pub window_minutes: u32,
+}
+
+impl Default for ReserveRechargeConfig {
+    fn default() -> Self {
+        Self { enabled: true, start_percent: 1.0, band_percent: 2.0, power_w: 500, window_minutes: 120 }
+    }
+}
+
 /// Highest battery charge or discharge power the system can handle (whole
 /// bank, all phases together).
 pub const MAX_BATTERY_POWER_W: i32 = 10_000;
@@ -332,6 +355,8 @@ pub struct PolicyConfig {
     /// turned into an expensive import.
     #[serde(default)]
     pub emergency_charge_enabled: bool,
+    #[serde(default)]
+    pub reserve_recharge: ReserveRechargeConfig,
     /// Headroom above `absolute_min_percent` to recharge to, in percent
     /// (default 1 %), so the cycle does not sit exactly on the line.
     #[serde(default = "default_emergency_charge_margin")]
@@ -658,6 +683,7 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
             emergency_charge_enabled: false,
+            reserve_recharge: ReserveRechargeConfig::default(),
             emergency_charge_margin_percent: 1.0,
             enabled: true,
             mode: default_mode(),

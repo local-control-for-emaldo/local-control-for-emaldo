@@ -168,6 +168,7 @@ impl Engine {
         // soon as the SoC is back above the minimum.
         let mut recharging = false;
         let mut boosting = false;
+        let mut reserve_recharge = crate::reserve::ReserveRecharge::default();
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -433,6 +434,31 @@ impl Engine {
             } else {
                 defend_absolute_min(&cfg, &st, bleed_ema, setpoint_w, reason)
             };
+            // Let the battery sink a little below the reserve, then bring it back
+            // in the cheapest quarter-hours (or at once) instead of trickling.
+            let reserve_prices: Vec<(u64, f64)> =
+                st.prices.next_slots.iter().map(|s| (s.start, s.eur_kwh)).collect();
+            let reserve_charge = if cfg.mode == "auto" {
+                None
+            } else {
+                reserve_recharge.step(
+                    &cfg.reserve_recharge,
+                    &crate::reserve::Inputs {
+                        reserve_percent: cfg.reserve_percent,
+                        charge_limit_w: cfg.charge_limit_w,
+                        soc_percent: st.battery.soc_percent,
+                        capacity_wh: st.battery.capacity_wh,
+                        prices: &reserve_prices,
+                        now,
+                    },
+                )
+            };
+            let reserving = reserve_charge.is_some();
+            let (setpoint_w, reason) = match reserve_charge {
+                // A larger charge that the plan already asks for is kept.
+                Some(d) if setpoint_w < d.power_w => (d.power_w, d.reason),
+                _ => (setpoint_w, reason),
+            };
             // A manual charge beats everything the mode, plan or schedule say.
             let (setpoint_w, reason) = if boosting {
                 crate::boost::setpoint(&cfg, &st, &reason)
@@ -440,7 +466,7 @@ impl Engine {
                 (setpoint_w, reason)
             };
             // Both kinds of forced charge need the inverters, so they beat sleep.
-            let want_sleep = want_sleep && !recharging && !boosting;
+            let want_sleep = want_sleep && !recharging && !boosting && !reserving;
             // Sleeping replaces whatever the defence produced: a sleeping
             // battery loses nothing, so it needs no grid-paid hold — sleep
             // IS the absolute-min defence while it lasts.
