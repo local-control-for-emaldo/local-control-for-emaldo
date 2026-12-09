@@ -141,6 +141,10 @@ input, select { background:#0d1117; color:var(--fg); border:1px solid #30363d; b
 button { background:var(--acc); color:#04140f; border:0; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:6px; }
 button.ghost { background:#ffffff12; color:var(--fg); font-weight:500; }
 button.link { background:none; color:var(--acc2); padding:0; }
+.logo { display:flex; align-items:center; gap:.3em; font-weight:800; letter-spacing:.04em; text-transform:lowercase; }
+.logo-bolt { height:1em; width:1em; flex:none; }
+.logo-sm { font-size:20px; margin:0; }
+.logo-lg { font-size:56px; justify-content:center; margin:24px 0 20px; }
 header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; max-width:860px; margin:0 auto; padding:16px 16px 0; }
 footer { max-width:860px; margin:0 auto; padding:24px 16px 40px; text-align:center; line-height:1.5; }
 /* The script hides things with the `hidden` attribute, which any `display`
@@ -208,7 +212,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </head>
 <body>
 <header>
-  <h1>Local control for Emaldo</h1>
+  <h1 class="logo logo-sm" id="hdr-logo"><svg class="logo-bolt" viewBox="0 0 512 512" aria-hidden="true"><path d="M286 64 L150 286 h84 l-30 162 150-232 h-88 z" fill="var(--acc)"/></svg><span>nomaldo</span></h1>
   <nav id="nav">
     <button data-tab="overview" class="on">Overview</button>
     <button data-tab="batteries" data-pane="batteries">Batteries</button>
@@ -228,6 +232,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <main>
 <!-- ------------------------------------------------------------ sign in -->
 <section id="setup" hidden>
+  <div class="logo logo-lg" role="img" aria-label="nomaldo"><svg class="logo-bolt" viewBox="0 0 512 512" aria-hidden="true"><path d="M286 64 L150 286 h84 l-30 162 150-232 h-88 z" fill="var(--acc)"/></svg><span>nomaldo</span></div>
   <div class="card">
     <h2>First-run setup</h2>
     <p class="muted">Set the operator password. Everything below stays editable in Settings.</p>
@@ -240,6 +245,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 </section>
 
 <section id="login" hidden>
+  <div class="logo logo-lg" role="img" aria-label="nomaldo"><svg class="logo-bolt" viewBox="0 0 512 512" aria-hidden="true"><path d="M286 64 L150 286 h84 l-30 162 150-232 h-88 z" fill="var(--acc)"/></svg><span>nomaldo</span></div>
   <div class="card">
     <h2>Log in</h2>
     <label>User <input id="li_user" autocomplete="username" autocapitalize="none" placeholder="admin"></label>
@@ -683,6 +689,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <h3>Device and display</h3>
     <div class="row">
       <div><label>Device name</label><input id="cfg_device_name"></div>
+      <div><label>Logo name</label><input id="cfg_brand" maxlength="24" placeholder="nomaldo"></div>
       <div data-adv><label>Display enabled</label><select id="cfg_display"><option value="true">on</option><option value="false">off</option></select></div>
       <div data-adv><label><input id="cfg_ups" type="checkbox"> UPS / KeepOn installed (shows the KeepOn row on the e-ink)</label></div>
       <div data-adv><label>Display brightness (%)</label><input id="cfg_brightness" type="number" min="0" max="100" step="1" value="50"></div>

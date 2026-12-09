@@ -542,6 +542,8 @@ function show(which) {
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
   $("nav").hidden = which === "setup" || which === "login";
   $("mode").hidden = which === "setup" || which === "login";
+  // The big logo sits on those two cards, so the small header one would repeat it.
+  $("hdr-logo").hidden = which === "setup" || which === "login";
   if (which === "setup" || which === "login") $("whoami").hidden = true;
   if (which !== "hardware") stopHardware();
   // The footer (and its sign-out link) only belongs on the authenticated app,
@@ -726,12 +728,22 @@ async function boot() {
   // card is shown - otherwise the login card was rendered without a user
   // field and the submit fell back to a default name.
   ROLE = j.role || "";
+  setBrand(j.brand);
   applyRolePanes();
   applyAccess(j);
   await loadCreds();
   if (j.setup_required) { show("setup"); return; }
   if (!j.authed) { show("login"); return; }
   startApp();
+}
+
+// The logo text; textContent keeps a typed name from being read as markup.
+function setBrand(name) {
+  const t = (name || "").trim() || "nomaldo";
+  document.querySelectorAll(".logo span").forEach((e) => { e.textContent = t; });
+  const big = document.querySelector(".logo-lg");
+  if (big) big.setAttribute("aria-label", t);
+  document.title = t;
 }
 
 async function doSetup() {
@@ -2317,6 +2329,7 @@ function fillSettingsFields(CFG) {
   $("cfg_meter").value = String(!!hw.meter_enabled);
   $("cfg_poll").value = hw.poll_interval_secs ?? 5;
   $("cfg_device_name").value = dv.name || "Power Core";
+  $("cfg_brand").value = (CFG.web && CFG.web.brand_name) || "nomaldo";
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
   $("cfg_brightness").value = hw.display_brightness ?? 50;
@@ -2461,6 +2474,10 @@ async function saveSettings() {
     display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
+  if (ROLE !== "bridge") {
+    c.web = Object.assign(c.web || {}, { brand_name: $("cfg_brand").value.trim() || "nomaldo" });
+    setBrand(c.web.brand_name);
+  }
   if ($("cfg_emerg")) {
     c.policy.emergency_charge_enabled = $("cfg_emerg").checked;
     c.policy.emergency_charge_margin_percent = Math.max(0, n("cfg_emerg_margin", 1));

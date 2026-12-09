@@ -270,6 +270,7 @@ impl WebServer {
                 let user = self.current_user(&headers);
                 let body = serde_json::json!({
                     "role": "driver",
+                    "brand": self.cfg.get().web.brand_name,
                     "setup_required": self.cfg.get().admin.password_hash.is_empty(),
                     "authed": user.is_some(),
                     "user": user.as_ref().map(|u| &u.name),

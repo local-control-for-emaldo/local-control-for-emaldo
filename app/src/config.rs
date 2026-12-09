@@ -68,6 +68,14 @@ pub struct WebConfig {
     pub lan_only: bool,
     #[serde(default = "default_lan_cidrs")]
     pub lan_cidrs: Vec<String>,
+    /// Name shown as the logo on every page. Served without a login (the
+    /// sign-in page needs it), so it must not hold anything private.
+    #[serde(default = "default_brand_name")]
+    pub brand_name: String,
+}
+
+fn default_brand_name() -> String {
+    "nomaldo".into()
 }
 
 fn default_lan_cidrs() -> Vec<String> {
@@ -1066,6 +1074,7 @@ impl Default for WebConfig {
             http_listen_addr: String::new(),
             lan_only: true,
             lan_cidrs: default_lan_cidrs(),
+            brand_name: default_brand_name(),
             tls_cert: String::new(),
             tls_key: String::new(),
         }
