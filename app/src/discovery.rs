@@ -58,7 +58,7 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     let base = base.trim_end_matches('/');
     let p = |t: &str, v: serde_json::Value| {
         if let Ok(b) = serde_json::to_vec(&v) {
-            c.publish(&format!("{base}/{t}"), &b, 0);
+            c.publish_changed(&format!("{base}/{t}"), &b);
         }
     };
     // The settings and override table, so an external controller can read
