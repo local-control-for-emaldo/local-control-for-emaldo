@@ -4,7 +4,7 @@
 // Buy/sell price model: turns a raw spot price (EUR/kWh) into the price the
 // house actually pays for importing a kWh and receives for exporting one.
 //
-//   import = spot + import_markup + spot * vat
+//   import = (spot + import_markup + spot_share * spot) * (1 + vat)
 //   export = (spot - export_fee).max(export_floor) * (1 or vs. vat, per flags)
 //
 // `markup` bundles the fixed per-kWh layers a retailer/grid adds on top of the
@@ -107,18 +107,9 @@ impl TariffConfig {
         if !self.enabled {
             return spot;
         }
-        // The price feed quotes the Nordic spot *with* 25 % VAT, and on top
-        // of the spot a Swedish household pays, per kWh:
-        //   - the grid owner's transfer fee (Kraftringen: 0.20 SEK + 5 % of the
-        //     spot, both incl. VAT), and
-        //   - the retailer's spot markup (Bixia).
-        // `import_markup` and `hourly_grid_eur` are quoted *excl.* VAT, so
-        // they are grossed up once together with the spot's own share. Spot-
-        // proportional parts are split out: `hourly_grid_share` is the
-        // fraction of the spot (incl. VAT) that the hourly table covers, and
-        // the flat model takes it from `import_markup_spot_share`.
+        // The day-ahead market price is wholesale, without VAT, like the
+        // markups and grid tariffs configured here. VAT goes on their sum.
         let vat = if self.vat_on_import { self.vat_rate.max(0.0) } else { 0.0 };
-        let spot_ex = spot / (1.0 + vat);
         let (flat, share) = match hour {
             Some(h) if self.hourly_grid_eur.len() == 24 => {
                 // The hourly grid tariff replaces the flat markup; the other
@@ -130,7 +121,7 @@ impl TariffConfig {
             }
             _ => (self.import_markup_eur_kwh, self.import_markup_spot_share),
         };
-        (spot_ex + flat + share * spot_ex) * (1.0 + vat)
+        (spot + flat + share * spot) * (1.0 + vat)
     }
 
     /// Export price (EUR/kWh received) for a spot price.
@@ -235,16 +226,16 @@ mod tests {
             vat_rate: 0.25,
             ..Default::default()
         };
-        // The feed's spot carries 25 % VAT: (0.30 / 1.25 + 0.80) * 1.25
-        assert!((t.import_price(0.30) - 1.30).abs() < 1e-9);
-        // Without VAT on import the feed spot is taken as-is.
+        // VAT on the spot and the markup alike: (0.30 + 0.80) * 1.25
+        assert!((t.import_price(0.30) - 1.375).abs() < 1e-9);
+        // Without VAT on import.
         t.vat_on_import = false;
         assert!((t.import_price(0.30) - 1.10).abs() < 1e-9);
-        // A spot-proportional grid charge is added on the ex-VAT spot.
+        // A spot-proportional grid charge is added before VAT.
         t.vat_on_import = true;
         t.import_markup_spot_share = 0.05;
-        // (0.24 + 0.80 + 0.05 * 0.24) * 1.25
-        assert!((t.import_price(0.30) - 1.315).abs() < 1e-9);
+        // (0.30 + 0.80 + 0.05 * 0.30) * 1.25
+        assert!((t.import_price(0.30) - 1.39375).abs() < 1e-9);
     }
 
     #[test]
@@ -325,13 +316,13 @@ mod tests {
             hourly_extra_eur_kwh: 0.0165,
             ..Default::default()
         };
-        // (0.10 / 1.25 + 0.0928 + 0.0165) * 1.25
-        assert!((t.import_price_at(0.10, Some(18)) - 0.236625).abs() < 1e-9);
+        // (0.10 + 0.0928 + 0.0165) * 1.25
+        assert!((t.import_price_at(0.10, Some(18)) - 0.261625).abs() < 1e-9);
         // The hourly share adds a fraction of the spot as well.
         let mut th = t.clone();
         th.hourly_grid_share = 0.05;
-        // (0.08 + 0.1093 + 0.05 * 0.08) * 1.25
-        assert!((th.import_price_at(0.10, Some(18)) - 0.241625).abs() < 1e-9);
+        // (0.10 + 0.1093 + 0.05 * 0.10) * 1.25
+        assert!((th.import_price_at(0.10, Some(18)) - 0.267875).abs() < 1e-9);
         // An old config without the field keeps its old prices.
         let old: TariffConfig = serde_json::from_str(
             r#"{"enabled":true,"hourly_grid_eur":[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]}"#,
