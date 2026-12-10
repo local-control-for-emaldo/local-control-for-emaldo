@@ -77,6 +77,10 @@ impl Link {
     }
 }
 
+/// Reports what happens on the link to the driver's event log: a level
+/// ("info", "warn") and a message.
+pub type Events = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Clone, Debug, Default)]
 pub struct ServerConfig {
     pub port: u16,
@@ -86,7 +90,7 @@ pub struct ServerConfig {
 
 /// Start listening in background threads and return the bound port (useful when
 /// the config asks for port 0). Fails only if the port cannot be bound.
-pub fn spawn(config: ServerConfig, link: SharedLink) -> std::io::Result<u16> {
+pub fn spawn(config: ServerConfig, link: SharedLink, events: Events) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", config.port))?;
     let port = listener.local_addr()?.port();
     thread::Builder::new().name("ocpp-accept".into()).spawn(move || {
@@ -95,9 +99,10 @@ pub fn spawn(config: ServerConfig, link: SharedLink) -> std::io::Result<u16> {
                 Ok(stream) => {
                     let link = Arc::clone(&link);
                     let password = config.password.clone();
+                    let events = Arc::clone(&events);
                     let spawned = thread::Builder::new()
                         .name("ocpp-session".into())
-                        .spawn(move || serve(stream, &link, password.as_deref()));
+                        .spawn(move || serve(stream, &link, password.as_deref(), &events));
                     if let Err(e) = spawned {
                         eprintln!("ocpp: cannot start a session thread: {e}");
                     }
@@ -109,12 +114,16 @@ pub fn spawn(config: ServerConfig, link: SharedLink) -> std::io::Result<u16> {
     Ok(port)
 }
 
-fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>) {
+fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>, events: &Events) {
+    let peer = stream
+        .peer_addr()
+        .map_or_else(|_| "unknown address".to_string(), |a| a.to_string());
     let mut ws = match tungstenite::accept_hdr(stream, |req: &Request, resp: Response| {
-        handshake(req, resp, password)
+        handshake(req, resp, password, &peer, events)
     }) {
         Ok(ws) => ws,
         Err(e) => {
+            events("warn", &format!("charge point from {peer}: handshake failed: {e}"));
             eprintln!("ocpp: handshake refused: {e}");
             return;
         }
@@ -126,6 +135,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>)
         lock(link).detach(session);
         return;
     }
+    events("info", &format!("charge point connected from {peer}"));
     eprintln!("ocpp: charge point connected");
     loop {
         // Commands first, so a queued stop is not delayed by a busy charge point.
@@ -155,6 +165,7 @@ fn serve(stream: std::net::TcpStream, link: &SharedLink, password: Option<&str>)
         }
     }
     lock(link).detach(session);
+    events("info", "charge point disconnected");
     eprintln!("ocpp: charge point disconnected");
 }
 
@@ -191,16 +202,34 @@ fn now_rfc3339() -> String {
         .unwrap_or_default()
 }
 
-/// Accept only the OCPP 1.6 sub-protocol, and the password when one is set.
-fn handshake(req: &Request, mut resp: Response, password: Option<&str>) -> Result<Response, ErrorResponse> {
-    let offers_ocpp = req
+/// Accept the connection. The OCPP 1.6 sub-protocol is selected when the charge
+/// point offers it. A charge point that offers none is still accepted (its
+/// firmware does this), and the fact is logged. The password is checked when set.
+fn handshake(
+    req: &Request,
+    mut resp: Response,
+    password: Option<&str>,
+    peer: &str,
+    events: &Events,
+) -> Result<Response, ErrorResponse> {
+    let offered: Vec<String> = req
         .headers()
         .get_all(SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    let offers_ocpp = offered
+        .iter()
         .any(|list| list.split(',').any(|p| p.trim() == SUBPROTOCOL));
-    if !offers_ocpp {
-        return Err(reject(StatusCode::BAD_REQUEST));
+    if offers_ocpp {
+        resp.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().expect("valid header"));
+    } else {
+        let shown = if offered.is_empty() { "nothing".to_string() } else { offered.join(", ") };
+        events(
+            "warn",
+            &format!("charge point from {peer} did not offer {SUBPROTOCOL} (offered: {shown}); accepted anyway"),
+        );
     }
     if let Some(expected) = password {
         let presented = req
@@ -209,10 +238,10 @@ fn handshake(req: &Request, mut resp: Response, password: Option<&str>) -> Resul
             .and_then(|v| v.to_str().ok())
             .and_then(basic_password);
         if presented.as_deref() != Some(expected) {
+            events("warn", &format!("charge point from {peer} sent the wrong password; refused"));
             return Err(reject(StatusCode::UNAUTHORIZED));
         }
     }
-    resp.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL.parse().expect("valid header"));
     Ok(resp)
 }
 
@@ -284,8 +313,12 @@ mod tests {
     fn a_charge_point_boots_and_receives_a_command_over_websocket() {
         use tungstenite::client::IntoClientRequest;
         let link: SharedLink = Arc::new(Mutex::new(Link::default()));
-        let port = spawn(ServerConfig { port: 0, password: Some("secret".into()) }, Arc::clone(&link))
-            .expect("bind a free port");
+        let port = spawn(
+            ServerConfig { port: 0, password: Some("secret".into()) },
+            Arc::clone(&link),
+            silent(),
+        )
+        .expect("bind a free port");
         let mut request = format!("ws://127.0.0.1:{port}/CP1").into_client_request().unwrap();
         request
             .headers_mut()
@@ -316,6 +349,27 @@ mod tests {
         bad.headers_mut().insert(AUTHORIZATION, "Basic Y2hhcmdlcjp3cm9uZw==".parse().unwrap());
         assert!(tungstenite::connect(bad).is_err());
 
+        client.close(None).ok();
+    }
+
+    fn silent() -> Events {
+        Arc::new(|_: &str, _: &str| {})
+    }
+
+    #[test]
+    fn a_charge_point_that_offers_no_subprotocol_is_still_accepted() {
+        let link: SharedLink = Arc::new(Mutex::new(Link::default()));
+        let port = spawn(ServerConfig { port: 0, password: None }, Arc::clone(&link), silent())
+            .expect("bind a free port");
+        use tungstenite::client::IntoClientRequest;
+        let request = format!("ws://127.0.0.1:{port}/zaptec-go").into_client_request().unwrap();
+        let (mut client, response) = tungstenite::connect(request).expect("handshake accepted");
+        assert!(response.headers().get(SEC_WEBSOCKET_PROTOCOL).is_none());
+        let boot = r#"[2,"b1","BootNotification",{"chargePointVendor":"Zaptec","chargePointModel":"Go"}]"#;
+        client.send(Message::Text(boot.into())).unwrap();
+        let Message::Text(reply) = client.read().unwrap() else { panic!("expected text") };
+        assert!(reply.as_str().starts_with("[3,"), "{}", reply.as_str());
+        assert!(lock(&link).connected());
         client.close(None).ok();
     }
 

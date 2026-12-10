@@ -68,7 +68,10 @@ impl EvHub {
         let listen_port = if !ev.enabled {
             0
         } else {
-            match ocpp_server::spawn(server, Arc::clone(&link)) {
+            let log_telem = Arc::clone(&telem);
+            let events: ocpp_server::Events =
+                Arc::new(move |level: &str, message: &str| log_telem.add_event(level, "ev", message));
+            match ocpp_server::spawn(server, Arc::clone(&link), events) {
                 Ok(port) => {
                     telem.add_event("info", "ev", format!("charge point listener on port {port}"));
                     port
