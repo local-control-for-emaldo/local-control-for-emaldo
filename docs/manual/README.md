@@ -343,21 +343,21 @@ charge/discharge/reserve limits. The **Work mode** select offers
 choices as the Plan tab, with Quick and Optimal being the two cost-optimizer
 planners.
 
-Everything is also available as raw MQTT topics under `emaldo/powercore/#` —
-for example `emaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
+Everything is also available as raw MQTT topics under `remaldo/powercore/#` —
+for example `remaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
 `…/battery/charge_blocked`. Useful for controllers:
 
-- `emaldo/powercore/policy/mode` — **retained**, and one of `auto`, `quick`,
+- `remaldo/powercore/policy/mode` — **retained**, and one of `auto`, `quick`,
   `optimal`, `idle`, `charge`, `discharge`. Read it to tell when the box is
   planning for itself (quick/optimal) so an external controller can keep its
   hands off.
-- `emaldo/powercore/policy/override_default` — what an empty schedule or a
+- `remaldo/powercore/policy/override_default` — what an empty schedule or a
   `0x80` quarter means in auto (`128` = idle, `101` = cover the house).
-- Commands are accepted on `emaldo/powercore/cmd/<name>` (`set_mode`,
+- Commands are accepted on `remaldo/powercore/cmd/<name>` (`set_mode`,
   `set_charge_limit`, `set_discharge_limit`, `set_reserve`, `set_grid_limit`,
   `set_override`, `set_override_default` for the schedule table — one-shot
   for 24 h by default, add `"repeat": true` to make it repeat daily). Each
-  command is answered on `emaldo/powercore/resp/<name>`; include an `"id"`
+  command is answered on `remaldo/powercore/resp/<name>`; include an `"id"`
   in the command and it is echoed in the reply so you can match request and
   answer.
 - A repeated `set_override` that only extends the deadline of the same table

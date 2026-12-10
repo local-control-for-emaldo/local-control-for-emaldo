@@ -163,7 +163,8 @@ pub fn overloaded(cfg: &FuseGuardConfig, st: &State, now: u64) -> bool {
         })
 }
 
-fn meter_usable(st: &State, now: u64) -> bool {
+/// True when the grid meter reading is fresh and its voltages are plausible.
+pub fn meter_usable(st: &State, now: u64) -> bool {
     st.meter.available
         && now.saturating_sub(st.meter.updated_at) <= METER_MAX_AGE_SECS
         && st.meter.voltage_v.iter().all(|v| *v >= MIN_PHASE_VOLTAGE)

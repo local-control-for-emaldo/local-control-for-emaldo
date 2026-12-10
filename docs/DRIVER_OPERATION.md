@@ -438,9 +438,9 @@ incremental image over whatever the chip already holds.
   stderr (`/root/emaldo-local/driver-stderr.log`), and `--can-probe` /
   `--can-poll` coexist with the running service on SocketCAN. The full
   telemetry is also on the HA Mosquitto broker under
-  `emaldo/powercore/#` — any MQTT client with the broker credentials
+  `remaldo/powercore/#` — any MQTT client with the broker credentials
   (from the `mqtt` config section) can subscribe from another host, and
-  `emaldo/powercore/cmd/#` accepts the command set in
+  `remaldo/powercore/cmd/#` accepts the command set in
   `app/src/commands.rs`.
 
 ## Known faults

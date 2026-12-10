@@ -11,7 +11,7 @@
   :root {
     --bg1:#071a14; --bg2:#0b2545; --card:#122a3fcc; --card2:#0e2033;
     --fg:#eaf6f1; --mut:#8fb3a8; --line:#1f4a52;
-    --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b;
+    --solar:#ffd24a; --grid:#6ab0ff; --battery:#7cf6b0; --load:#f59e0b; --car:#b59cff;
     --acc:#28c7a6; --acc2:#7cf6b0; --danger:#ff6b6b;
     /* Surfaces and text colours used across the page. */
     --glass:#ffffff12; --glass2:#ffffff0f; --glass3:#ffffff14;
@@ -25,7 +25,7 @@
     --bg1:#eef7f4; --bg2:#dde9f4;
     --card:#ffffffe6; --card2:#f6fbf9;
     --fg:#12302a; --mut:#4c6b63; --line:#c3d9d2;
-    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a;
+    --solar:#c98a00; --grid:#2a6fd0; --battery:#11875c; --load:#c7650a; --car:#6d4bd6;
     --acc:#14a085; --acc2:#0c7a62; --danger:#c93131;
     --glass:#0f2a2214; --glass2:#0f2a2210; --glass3:#0f2a2218;
     --line-soft:#0f2a2214; --line-faint:#0f2a220c;
@@ -290,6 +290,16 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 
   .flow [fill="#0c2233"] { fill: var(--node); }
   .flow [fill="#ffffff"] { fill: var(--fg); }
+  /* The diagram is 1120 units wide, so on a phone its text shrinks to a few
+     pixels. Phone sizes are set in diagram units to keep labels readable. */
+  @media (max-width:640px) {
+    .flow .node-label { font-size: 34px; }
+    .flow .node-val { font-size: 46px; }
+    .flow .node-phase { font-size: 28px; }
+    .flow .hub-state { font-size: 34px; }
+    .flow .hub-sub { font-size: 28px; }
+    .flow .soc-big { font-size: 56px; }
+  }
 
   /* Theme selector in the top bar. */
   .theme-sel { width:auto; margin:0; padding:6px 10px; border-radius:999px; font-size:13px; }
@@ -436,6 +446,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <path id="a_pv" class="arc" style="stroke:var(--solar)" d="M652.0 204.0Q638.6 317.3 585.5 345.7"/>
 <path id="a_grid" class="arc" style="stroke:var(--grid)" d="M832.0 300.0Q683.6 316.2 616.3 379.3"/>
 <path id="a_bat" class="arc" style="stroke:var(--battery)" d="M234.0 380.0Q399.2 354.1 500.1 396.3"/>
+<path id="g_ev" class="arc-glow" d="M340.0 600.0Q420.0 560.0 520.0 455.0" stroke="var(--car)"/>
+<path id="a_ev" class="arc" style="stroke:var(--car)" d="M340.0 600.0Q420.0 560.0 520.0 455.0"/>
 <path id="a_load" class="arc" style="stroke:var(--load)" d="M806.0 556.0Q663.7 508.4 610.7 432.1"/>
 <g id="n_pv" class="fnode" data-flow="pv" tabindex="0" role="button" aria-label="Solar details">
 <rect x="420" y="30" width="280" height="270" fill="transparent"/>
@@ -473,6 +485,14 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <text id="v_soc" x="190" y="352" class="soc-big" text-anchor="middle">–</text>
 <text id="v_bat" x="190" y="490" class="node-val charge" text-anchor="middle">–</text>
 </g>
+<g id="n_ev" class="fnode" data-flow="ev" tabindex="0" role="button" aria-label="Car charger details">
+<rect x="220" y="556" width="170" height="150" fill="transparent"/>
+<rect x="262" y="590" width="50" height="72" rx="8" fill="#0c2233" stroke="var(--car)" stroke-width="2"/>
+<circle cx="287" cy="606" r="6" fill="var(--car)"/>
+<path d="M312 626 Q336 640 352 620" fill="none" stroke="var(--car)" stroke-width="3" stroke-linecap="round"/>
+<text x="287" y="578" class="node-label" text-anchor="middle">Car</text>
+<text id="v_ev" x="287" y="692" class="node-val" text-anchor="middle">–</text>
+</g>
 <g id="n_load" class="fnode" data-flow="load" tabindex="0" role="button" aria-label="Load details">
 <rect x="760" y="420" width="290" height="270" fill="transparent"/>
 <polygon points="1000.5,540.0 900.0,598.0 900.0,610.0 1000.5,552.0" fill="#0a1828" />
@@ -505,6 +525,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <span><i style="background:var(--grid)"></i>Grid</span>
       <span><i style="background:var(--battery)"></i>Battery</span>
       <span><i style="background:var(--load)"></i>Load</span>
+      <span><i style="background:var(--car)"></i>Car</span>
     </div>
     <!-- Filled by app.js when a symbol above is clicked (or activated by keyboard). -->
     <div id="flow_detail" class="flow-detail small" aria-live="polite">Tap Solar, Grid, Battery or Load for details.</div>
@@ -515,6 +536,36 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <div class="card"><h2>Power</h2><div id="power"></div></div>
     <div class="card"><h2>Today</h2><div id="today"></div></div>
     <div class="card"><h2>Connectivity</h2><div id="conn"></div></div>
+    <div class="card" data-pane="driver" id="ev_card"><h2>Car charger</h2>
+      <div class="big" id="ev_now">–</div>
+      <div class="small" id="ev_state">No charger connected.</div>
+      <p><button id="ev_pause" data-admin disabled>Pause charging</button>
+        <span class="small muted" id="ev_reason"></span></p>
+      <label class="check"><input type="checkbox" id="ev_enabled" data-admin> Use the car charger</label>
+      <label for="ev_speed">Charge speed: <b id="ev_speed_out">16 A</b></label>
+      <input type="range" id="ev_speed" min="6" max="32" step="1" value="16" data-admin>
+      <label for="ev_priority">Priority</label>
+      <select id="ev_priority" data-admin>
+        <option value="battery">Battery first (the car gets what is left)</option>
+        <option value="ev">Car first (battery charging is cut back)</option>
+      </select>
+      <label for="ev_phases">Phases</label>
+      <select id="ev_phases" data-admin><option value="3">3 phases</option><option value="1">1 phase</option></select>
+      <label class="check"><input type="checkbox" id="ev_from_battery" data-admin> Charge the car while the battery is discharging</label>
+      <div class="small muted" id="ev_fuse"></div>
+      <details class="small"><summary>Charge point connection</summary>
+        <label for="ev_port">Listening port (restart the driver after a change)</label>
+        <input id="ev_port" type="number" min="1024" max="65535" data-admin>
+        <label for="ev_pw">Password the charger sends (leave empty for none)</label>
+        <input id="ev_pw" type="password" data-admin placeholder="unchanged">
+        <label class="check"><input type="checkbox" id="ev_pw_clear" data-admin> Clear the stored password</label>
+        <p><button id="ev_conn_save" data-admin>Save connection</button></p>
+        <div class="small muted" id="ev_conn_msg"></div>
+      </details>
+      <div class="small muted" id="ev_msg"></div>
+      <p class="muted small">Set the charger's OCPP 1.6J server to this device and the port above.
+        The car is charged only from the room the main fuses leave, and never above the charge speed.</p>
+    </div>
     <div class="card" data-pane="driver"><h2>Emergency charge</h2>
       <label for="boost_minutes" data-admin>Charge now for</label>
       <select id="boost_minutes" data-admin>
@@ -565,6 +616,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <span><i style="background:var(--grid)"></i>Grid</span>
       <span><i style="background:var(--solar)"></i>PV</span>
       <span><i style="background:var(--load)"></i>Load</span>
+      <span><i style="background:var(--car)"></i>Car</span>
     </div>
     <svg id="histchart" class="chart" viewBox="0 0 720 200" preserveAspectRatio="none" onclick="fsChart(this)"></svg>
     <div class="muted small" id="hist_note">Building history…</div>

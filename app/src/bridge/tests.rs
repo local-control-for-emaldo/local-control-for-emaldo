@@ -514,7 +514,7 @@ fn ui_requires_setup_then_authentication() {
         "/api/v1/config",
         &cfgbody,
         lan,
-        &[("cookie", &cookie), ("x-emaldo-local", "1")],
+        &[("cookie", &cookie), ("x-remaldo-local", "1")],
     ));
     assert_eq!(ok.status, 200);
     let out: Value = serde_json::from_slice(&ok.body).unwrap();
@@ -526,7 +526,7 @@ fn ui_requires_setup_then_authentication() {
     let badtype = body_json(&json!({"session_hours": "not a number"}));
     let out = handle_json(
         &ui,
-        req("POST", "/api/v1/config", &badtype, lan, &[("cookie", &cookie), ("x-emaldo-local", "1")]),
+        req("POST", "/api/v1/config", &badtype, lan, &[("cookie", &cookie), ("x-remaldo-local", "1")]),
     );
     assert_eq!(out["rejected"], json!(["session_hours"]));
     assert_eq!(bridge.cfg.get().session_hours, Config::default().session_hours);
@@ -598,7 +598,7 @@ fn ui_schedule_write_maps_to_the_module_command() {
         "/api/v1/schedule",
         &body,
         lan,
-        &[("cookie", &cookie), ("x-emaldo-local", "1")],
+        &[("cookie", &cookie), ("x-remaldo-local", "1")],
     ));
     let out: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(out["ok"], json!(false));
@@ -611,7 +611,7 @@ fn ui_schedule_write_maps_to_the_module_command() {
     let body = body_json(&json!({"high": 20, "low": 60, "slots": slots}));
     let out = handle_json(
         &ui,
-        req("POST", "/api/v1/schedule", &body, lan, &[("cookie", &cookie), ("x-emaldo-local", "1")]),
+        req("POST", "/api/v1/schedule", &body, lan, &[("cookie", &cookie), ("x-remaldo-local", "1")]),
     );
     assert_eq!(out["ok"], json!(false));
     assert!(out["error"].as_str().unwrap().contains("markers"));
@@ -621,7 +621,7 @@ fn ui_schedule_write_maps_to_the_module_command() {
     let body = body_json(&json!({"high": 80, "low": 25, "slots": short}));
     let out = handle_json(
         &ui,
-        req("POST", "/api/v1/schedule", &body, lan, &[("cookie", &cookie), ("x-emaldo-local", "1")]),
+        req("POST", "/api/v1/schedule", &body, lan, &[("cookie", &cookie), ("x-remaldo-local", "1")]),
     );
     assert!(out["error"].as_str().unwrap().contains("96 or 192"));
 
@@ -988,7 +988,7 @@ fn dotted_config_keys_reach_policy_fields() {
 
     let body = body_json(&json!({"policy.mode": "idle", "policy.reserve_percent": 33.5}));
     let out: Value = serde_json::from_slice(
-        &ui.handle(&req("POST", "/api/v1/config", &body, lan, &[("cookie", &cookie), ("x-emaldo-local", "1")])).body,
+        &ui.handle(&req("POST", "/api/v1/config", &body, lan, &[("cookie", &cookie), ("x-remaldo-local", "1")])).body,
     )
     .unwrap();
     assert!(out["rejected"].as_array().unwrap().is_empty(), "rejected: {out}");
@@ -1022,7 +1022,7 @@ fn a_restart_request_outside_systemd_is_refused() {
 
     let out: Value = serde_json::from_slice(
         &ui.handle(&req("POST", "/api/v1/restart", &body_json(&json!({"target": "bridge"})), lan,
-            &[("cookie", &cookie), ("x-emaldo-local", "1")])).body,
+            &[("cookie", &cookie), ("x-remaldo-local", "1")])).body,
     )
     .unwrap();
     assert_eq!(out["ok"], json!(false));

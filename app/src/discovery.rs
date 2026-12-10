@@ -366,6 +366,15 @@ pub fn publish_discovery(
                 "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}),
         );
     }
+    // Every other snapshot value gets a diagnostic entity. Values that a
+    // hand-written entity already reads are skipped, so nothing appears twice.
+    let covered: std::collections::HashSet<String> = ents
+        .iter()
+        .filter_map(|(_, obj)| obj.get("stat_t").and_then(|t| t.as_str()).map(str::to_string))
+        .collect();
+    ents.extend(crate::mqtt_snapshot::discovery_entries(
+        st, prefix, device_id, &dev, base, uniq_prefix, &covered,
+    ));
     let mut n = 0usize;
     for (topic, obj) in ents {
         if let Ok(b) = serde_json::to_vec(&obj) {
@@ -380,7 +389,7 @@ pub fn publish_discovery(
 /// ([`crate::config::MqttConfig::unique_prefix`]) because Home Assistant keeps
 /// the unique ids of entities deleted in its UI and then ignores their discovery
 /// configs; bumping the prefix is how an operator re-registers the device.
-fn uniq_id(prefix: &str, device_id: &str, object_id: &str) -> String {
+pub(crate) fn uniq_id(prefix: &str, device_id: &str, object_id: &str) -> String {
     format!("{prefix}:{device_id}:{object_id}")
 }
 
@@ -406,12 +415,12 @@ mod tests {
     #[test]
     fn unique_id_honours_the_configured_namespace() {
         assert_eq!(
-            uniq_id("emaldo-local", "HMvTESTDEVICE1", "battery_soc"),
-            "emaldo-local:HMvTESTDEVICE1:battery_soc"
+            uniq_id("remaldo-local", "HMvTESTDEVICE1", "battery_soc"),
+            "remaldo-local:HMvTESTDEVICE1:battery_soc"
         );
         assert_eq!(
-            uniq_id("emaldo-local2", "HMvTESTDEVICE1", "battery_soc"),
-            "emaldo-local2:HMvTESTDEVICE1:battery_soc"
+            uniq_id("remaldo-local2", "HMvTESTDEVICE1", "battery_soc"),
+            "remaldo-local2:HMvTESTDEVICE1:battery_soc"
         );
     }
     fn state_with_policy() -> State {

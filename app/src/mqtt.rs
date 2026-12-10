@@ -599,7 +599,7 @@ mod conn_wire_tests {
             "pass",
             "HMvTESTDEVICE1",
             false,
-            Some(("emaldo/powercore/status", b"offline".as_slice())),
+            Some(("remaldo/powercore/status", b"offline".as_slice())),
         );
         std::thread::sleep(Duration::from_millis(500));
         c.close();
@@ -617,7 +617,7 @@ mod conn_wire_tests {
         assert_eq!(&buf[14..14 + clen], b"HMvTESTDEVICE1", "client id");
         let mut p = 14 + clen;
         let wlen = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
-        assert_eq!(&buf[p + 2..p + 2 + wlen], b"emaldo/powercore/status", "will topic");
+        assert_eq!(&buf[p + 2..p + 2 + wlen], b"remaldo/powercore/status", "will topic");
         p += 2 + wlen;
         let mlen = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
         assert_eq!(&buf[p + 2..p + 2 + mlen], b"offline", "will message");

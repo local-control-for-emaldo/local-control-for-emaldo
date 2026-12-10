@@ -9,7 +9,7 @@
 //     setup form, and refuses everything else;
 //   * session cookie (random 32 bytes, HttpOnly/Secure/SameSite=Strict) with a
 //     configurable lifetime;
-//   * POSTs additionally require the `x-emaldo-local` header, which a
+//   * POSTs additionally require the `x-remaldo-local` header, which a
 //     cross-origin form cannot set — cheap CSRF protection for a LAN service;
 //   * only private/loopback peers are accepted: the service is never reachable
 //     from the LTE interface or the internet, regardless of port forwarding.
@@ -243,8 +243,8 @@ impl Handler for Ui {
         }
 
         // Any state change needs the custom header (CSRF guard for a LAN form).
-        if req.method == "POST" && req.header("x-emaldo-local").is_none() {
-            return Resp::text(403, "missing x-emaldo-local header");
+        if req.method == "POST" && req.header("x-remaldo-local").is_none() {
+            return Resp::text(403, "missing x-remaldo-local header");
         }
 
         match (req.method.as_str(), path) {

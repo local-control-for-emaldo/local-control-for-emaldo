@@ -48,12 +48,12 @@ The UI has no credentials until the operator sets them. Either open
 
 ```sh
 curl -k -X POST https://<battery-ip>:4443/setup \
-     -H 'content-type: application/json' -H 'x-emaldo-local: 1' \
+     -H 'content-type: application/json' -H 'x-remaldo-local: 1' \
      -d '{"user":"<name>","password":"<at least 10 characters>"}'
 ```
 
 Log in with `POST /login {"user":...,"password":...}`; the session comes back as
-a cookie, and every API call also needs the `x-emaldo-local: 1` header (the
+a cookie, and every API call also needs the `x-remaldo-local: 1` header (the
 same-origin guard). Passwords are PBKDF2-HMAC-SHA256, 100 000 iterations, random
 16-byte salt, stored in `config.json` (0600). Get the CA for other clients from
 `https://<battery-ip>:4443/ca.pem`.

@@ -3,7 +3,11 @@
 // the role that can actually serve them. No external assets.
 "use strict";
 
-const H = { "content-type": "application/json", "x-emaldo-local": "1" };
+// `a ?? b` is written as nz(a, b): Safari before 13.1 (old iPads) cannot parse
+// `??`, and one syntax error stops the whole page script, so nothing shows.
+function nz(value, fallback) { return value === undefined || value === null ? fallback : value; }
+
+const H = { "content-type": "application/json", "x-remaldo-local": "1" };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
@@ -479,6 +483,14 @@ function ago(ts, now) {
 
 // ---------------------------------------------------------------- hero
 
+// A flow under 0.3 A per phase (about 207 W total at 690 W per A) is treated
+// as stopped. Below that the meter noise would make the arrows jitter.
+const FLOW_MIN_A = 0.3;
+const FLOW_MIN_W = FLOW_MIN_A * PHASE_W_PER_A;
+function flowMoving(w) {
+  return typeof w === "number" && Math.abs(w) >= FLOW_MIN_W;
+}
+
 function setArc(id, active, rev) {
   const el = document.getElementById(id);
   // The soft glow under each line (g_<name>) lights up with its line.
@@ -539,12 +551,17 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   const bar = $("soc_bar");
   if (bar) bar.style.width = Math.max(0, Math.min(100, soc || 0)) + "%";
 
-  setArc("a_pv", pv > 20);
+  // Every arc is drawn from its node towards the centre, so an animation
+  // running forwards means "into the centre". A flow below FLOW_MIN_W counts
+  // as stopped: no animation, same as an idle line.
+  setArc("a_pv", flowMoving(pv));
   // grid > 0 = import (grid -> centre, as drawn); grid < 0 = export (reverse).
-  setArc("a_grid", Math.abs(grid) > 20, grid < 0);
+  setArc("a_grid", flowMoving(grid), grid < 0);
   // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
-  setArc("a_bat", Math.abs(bat) > 20, bat > 0);
-  setArc("a_load", load > 20);
+  setArc("a_bat", flowMoving(bat), bat > 0);
+  // The house only ever draws power from the centre, so its arc always runs
+  // centre -> house (reversed). Forwards would show power flowing out of the house.
+  setArc("a_load", flowMoving(load), true);
   renderGridPhases(gridPhases);
   heroState = { pv, grid, bat, load, soc, gridPhases };
   renderFlowDetail();
@@ -572,6 +589,9 @@ function describeFlow(key, h) {
       h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), fmtTotal(w)]));
     }
     return { title: "Grid", rows };
+  }
+  if (key === "ev") {
+    return { title: "Car charger", rows: [["Now", fmtTotal(evNow)], ["Status", evReason || "–"]] };
   }
   if (key === "bat") {
     const direction = h.bat > 50 ? "charging" : h.bat < -50 ? "discharging" : "idle";
@@ -1140,7 +1160,7 @@ function renderDriverState(st) {
   const grid = (st.grid && st.grid.net_w) || 0;
   const bat  = st.battery.power_w || 0;
   const load = (st.load && st.load.net_w) || 0;
-  const soc  = st.battery.soc_percent ?? 0;
+  const soc  = nz(st.battery.soc_percent, 0);
 
   $("soc").textContent = soc.toFixed(1) + "%";
   $("soc-sub").innerHTML = kv([
@@ -1285,7 +1305,7 @@ function renderPolicy(o, bridgeSnap) {
   $("c_writes").style.display = ctl.writes_enabled ? "none" : "";
   $("c_writes").textContent = "READ-ONLY (writes disabled)";
   $("c_writes").style.background = "#7a2e2e";
-  $("c_wcount").textContent = ctl.write_count ?? 0;
+  $("c_wcount").textContent = nz(ctl.write_count, 0);
   $("c_modehelp").textContent = MODE_HELP[pol.mode] || "";
   // Keep the option list in sync with the basic/advanced level, but do not
   // override the user's current selection on every status tick. The chart is
@@ -1634,6 +1654,91 @@ function renderBoost(policy) {
   // The summary says what the charge is doing, including a fuse or level limit.
   out.textContent = text ? text + ". " + localPriceText(policy.summary || "") : "Not running.";
   $("boost_stop").hidden = !text;
+}
+
+// ---- car charger over OCPP (driver role) ----
+const EV_POLL_MS = 5000;
+let evNow = null; // car power, W, for the flow diagram and its detail box
+let evReason = "";
+
+/// The car's power in the flow diagram: the arrow runs from the hub to the car.
+function renderEvFlow(w) {
+  evNow = w;
+  setArc("a_ev", flowMoving(w), true);
+  const v = $("v_ev");
+  if (v) v.textContent = w == null ? "–" : fmtkW(w);
+  renderFlowDetail();
+}
+
+function renderEv(ev) {
+  if (!$("ev_card")) return;
+  const car = ev.vehicle || {};
+  const point = ev.charge_point || {};
+  const status = ev.status || {};
+  renderEvFlow(ev.connected && car.power_w != null ? car.power_w : null);
+  evReason = status.reason || "";
+  $("ev_now").textContent = car.power_w != null && ev.connected ? fmtkW(car.power_w) : "–";
+  const name = [point.vendor, point.model].filter(Boolean).join(" ");
+  const state = ev.connected
+    ? (name || "Charge point") + " · " + (point.charging ? "charging" : "not charging")
+      + (point.connector_status ? " · " + point.connector_status : "")
+    : "No charger connected. Point its OCPP server at this device, port " + ev.listening_port + ".";
+  $("ev_state").textContent = ev.restart_needed ? state + " Restart the driver to use port " + ev.ocpp_port + "." : state;
+  $("ev_reason").textContent = status.reason || "";
+  const pause = $("ev_pause");
+  pause.textContent = ev.paused ? "Resume charging" : "Pause charging";
+  pause.dataset.paused = ev.paused ? "1" : "0";
+  pause.disabled = !ev.enabled;
+  $("ev_enabled").checked = !!ev.enabled;
+  const speed = $("ev_speed");
+  if (document.activeElement !== speed) speed.value = ev.max_current_a;
+  $("ev_speed_out").textContent = ev.max_current_a + " A";
+  $("ev_priority").value = ev.priority;
+  $("ev_phases").value = String(ev.phases);
+  $("ev_from_battery").checked = !!ev.charge_from_battery_discharge;
+  $("ev_fuse").textContent = ev.fuse.enabled
+    ? "Main fuse watch: the car is limited to the room under " + ev.fuse.limit_a.toFixed(1) + " A per phase."
+    : "Main fuse watch is off: the car is not limited by the main fuses.";
+  if (document.activeElement !== $("ev_port")) $("ev_port").value = ev.ocpp_port;
+  $("ev_pw").placeholder = ev.password_set ? "set (unchanged)" : "not set";
+}
+
+async function refreshEv() {
+  const r = await call("/api/v1/ev").catch(() => null);
+  if (r && r.ok) renderEv(r.j);
+}
+
+function wireEv() {
+  if (!$("ev_card")) return;
+  const change = async (settings) => {
+    const r = await call("/api/v1/ev", { settings });
+    if (!r.ok) { msg("ev_msg", "failed: " + ((r.j && r.j.error) || ("HTTP " + r.status)), "warn"); refreshEv(); return; }
+    msg("ev_msg", "saved");
+    renderEv(r.j);
+  };
+  $("ev_enabled").addEventListener("change", (e) => change({ enabled: e.target.checked }));
+  $("ev_speed").addEventListener("input", () => { $("ev_speed_out").textContent = $("ev_speed").value + " A"; });
+  $("ev_speed").addEventListener("change", () => change({ max_current_a: +$("ev_speed").value }));
+  $("ev_priority").addEventListener("change", () => change({ priority: $("ev_priority").value }));
+  $("ev_phases").addEventListener("change", () => change({ phases: +$("ev_phases").value }));
+  $("ev_from_battery").addEventListener("change", (e) => change({ charge_from_battery_discharge: e.target.checked }));
+  $("ev_pause").addEventListener("click", async () => {
+    const action = $("ev_pause").dataset.paused === "1" ? "resume" : "pause";
+    const r = await call("/api/v1/ev", { action });
+    if (!r.ok) { msg("ev_msg", "failed: " + ((r.j && r.j.error) || ("HTTP " + r.status)), "warn"); return; }
+    msg("ev_msg", action === "pause" ? "paused: the car stops within a few seconds" : "resumed");
+    renderEv(r.j);
+  });
+  $("ev_conn_save").addEventListener("click", async () => {
+    const settings = { ocpp_port: +$("ev_port").value };
+    if ($("ev_pw_clear").checked) settings.ocpp_password = "";
+    else if ($("ev_pw").value !== "") settings.ocpp_password = $("ev_pw").value;
+    const r = await call("/api/v1/ev", { settings });
+    msg("ev_conn_msg", r.ok ? "saved" : "failed: " + ((r.j && r.j.error) || ("HTTP " + r.status)), r.ok ? undefined : "warn");
+    if (r.ok) { $("ev_pw").value = ""; $("ev_pw_clear").checked = false; renderEv(r.j); }
+  });
+  refreshEv();
+  setInterval(() => { if (!document.hidden && !$("overview").hidden) refreshEv(); }, EV_POLL_MS);
 }
 
 function wirePlanChart() {
@@ -2372,7 +2477,7 @@ function fillSettingsFields(CFG) {
   $("cfg_mqtt_on").checked = !!m.broker_url;
   $("cfg_mqtt_box").hidden = !$("cfg_mqtt_on").checked;
   $("cfg_mqtt_url").value = m.broker_url || "";
-  $("cfg_mqtt_prefix").value = m.topic_prefix || "emaldo/powercore";
+  $("cfg_mqtt_prefix").value = m.topic_prefix || "remaldo/powercore";
   $("cfg_mqtt_disc").value = String(m.ha_discovery !== false);
   $("cfg_mqtt_dprefix").value = m.discovery_prefix || "homeassistant";
   $("cfg_prices_enabled").value = String(!!pr.enabled);
@@ -2381,54 +2486,54 @@ function fillSettingsFields(CFG) {
   const shownCurrency = pr.display_currency || ((pr.area || "").startsWith("SE") ? "SEK" : "EUR");
   $("cfg_prices_display").value = shownCurrency;
   if (FX.currency && FX.currency !== shownCurrency) resetRate(); // changed elsewhere
-  $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
-  $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
+  $("cfg_prices_tz").value = nz(pr.tz_offset_secs, 3600);
+  $("cfg_prices_refresh").value = nz(pr.refresh_secs, 21600);
   $("cfg_solar_enabled").value = String(!!so.enabled);
-  $("cfg_solar_lat").value = so.latitude ?? "";
-  $("cfg_solar_lon").value = so.longitude ?? "";
-  $("cfg_solar_pr").value = so.performance_ratio ?? 0.8;
+  $("cfg_solar_lat").value = nz(so.latitude, "");
+  $("cfg_solar_lon").value = nz(so.longitude, "");
+  $("cfg_solar_pr").value = nz(so.performance_ratio, 0.8);
   renderSolarStrings(so.strings || []);
-  $("cfg_reserve").value = po.reserve_percent ?? 15;
-  $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  $("cfg_reserve").value = nz(po.reserve_percent, 15);
+  $("cfg_absmin").value = nz(po.absolute_min_percent, 10);
   if ($("cfg_emerg")) $("cfg_emerg").checked = !!po.emergency_charge_enabled;
-  if ($("cfg_emerg_margin")) $("cfg_emerg_margin").value = po.emergency_charge_margin_percent ?? 1;
+  if ($("cfg_emerg_margin")) $("cfg_emerg_margin").value = nz(po.emergency_charge_margin_percent, 1);
   if ($("cfg_rr_on")) {
     const rr = po.reserve_recharge || {};
     $("cfg_rr_on").checked = rr.enabled !== false;
-    $("cfg_rr_start").value = rr.start_percent ?? 1;
-    $("cfg_rr_band").value = rr.band_percent ?? 2;
-    setAmpInput("cfg_rr_power", rr.power_w ?? 500);
-    $("cfg_rr_window").value = rr.window_minutes ?? 120;
+    $("cfg_rr_start").value = nz(rr.start_percent, 1);
+    $("cfg_rr_band").value = nz(rr.band_percent, 2);
+    setAmpInput("cfg_rr_power", nz(rr.power_w, 500));
+    $("cfg_rr_window").value = nz(rr.window_minutes, 120);
   }
   const op = po.optimizer || {};
-  $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
+  $("cfg_opt_margin").value = nz(op.reserve_margin_percent, 0);
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
   const ep = CFG.external_pv || {};
   $("cfg_extpv_on").checked = !!ep.enabled;
   $("cfg_extpv_kind").value = ep.kind || "sunspec";
   $("cfg_extpv_host").value = ep.host || "";
-  $("cfg_extpv_port").value = ep.port ?? 1502;
-  $("cfg_extpv_unit").value = ep.unit_id ?? 1;
+  $("cfg_extpv_port").value = nz(ep.port, 1502);
+  $("cfg_extpv_unit").value = nz(ep.unit_id, 1);
   const fg = po.fuse_guard || {};
   $("cfg_fuse_on").checked = fg.enabled !== false;
-  $("cfg_fuse_a").value = fg.main_fuse_a ?? 16;
-  $("cfg_fuse_pct").value = fg.limit_percent ?? 80;
-  $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
-  $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
-  $("cfg_opt_max").value = op.max_soc_percent ?? 100;
+  $("cfg_fuse_a").value = nz(fg.main_fuse_a, 16);
+  $("cfg_fuse_pct").value = nz(fg.limit_percent, 80);
+  $("cfg_opt_spread").value = nz(op.min_spread_eur_kwh, 0.03);
+  $("cfg_opt_eta").value = nz(op.round_trip_eff, 0.9);
+  $("cfg_opt_max").value = nz(op.max_soc_percent, 100);
   const tf = op.tariff || {};
   $("cfg_tariff_enabled").value = String(!!tf.enabled);
   $("cfg_tariff_preset").value = tf.preset || "custom";
-  $("cfg_tariff_markup").value = tf.import_markup_eur_kwh ?? 0;
-  $("cfg_tariff_hourly_extra").value = tf.hourly_extra_eur_kwh ?? 0;
-  $("cfg_tariff_vat").value = tf.vat_rate ?? 0;
+  $("cfg_tariff_markup").value = nz(tf.import_markup_eur_kwh, 0);
+  $("cfg_tariff_hourly_extra").value = nz(tf.hourly_extra_eur_kwh, 0);
+  $("cfg_tariff_vat").value = nz(tf.vat_rate, 0);
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
-  $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
-  $("cfg_tariff_export_floor").value = tf.export_floor_eur_kwh ?? 0;
+  $("cfg_tariff_export_fee").value = nz(tf.export_fee_eur_kwh, 0);
+  $("cfg_tariff_export_floor").value = nz(tf.export_floor_eur_kwh, 0);
   PLANNER_VALUES = JSON.parse(JSON.stringify(op.planner_settings || {}));
   loadPlanners(op.planner || "greedy");
-  $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
-  $("cfg_load_margin").value = op.load_margin_percent ?? 0;
+  $("cfg_wear").value = nz(op.wear_eur_per_kwh, 0);
+  $("cfg_load_margin").value = nz(op.load_margin_percent, 0);
   $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
   const sellSaved = !!op.sell_from_battery;
   $("cfg_sell_from_battery").checked = sellSaved;
@@ -2443,22 +2548,22 @@ function fillSettingsFields(CFG) {
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
   $("cfg_meter").value = String(!!hw.meter_enabled);
-  $("cfg_poll").value = hw.poll_interval_secs ?? 5;
+  $("cfg_poll").value = nz(hw.poll_interval_secs, 5);
   $("cfg_device_name").value = dv.name || "Power Core";
   $("cfg_brand").value = (CFG.web && CFG.web.brand_name) || "nomaldo";
   $("cfg_display").value = String(hw.display_enabled !== false);
   $("cfg_ups").checked = !!hw.display_ups_installed;
-  $("cfg_brightness").value = hw.display_brightness ?? 50;
-  $("cfg_bl_timeout").value = hw.display_backlight_timeout_secs ?? 60;
+  $("cfg_brightness").value = nz(hw.display_brightness, 50);
+  $("cfg_bl_timeout").value = nz(hw.display_backlight_timeout_secs, 60);
   const hist = CFG.history || {};
-  if ($("cfg_hist_raw")) $("cfg_hist_raw").value = hist.raw_days ?? 30;
-  if ($("cfg_hist_rollup")) $("cfg_hist_rollup").value = hist.rollup_days ?? 0;
-  if ($("p_reserve")) $("p_reserve").value = po.reserve_percent ?? 15;
-  if ($("p_absmin")) $("p_absmin").value = po.absolute_min_percent ?? 10;
+  if ($("cfg_hist_raw")) $("cfg_hist_raw").value = nz(hist.raw_days, 30);
+  if ($("cfg_hist_rollup")) $("cfg_hist_rollup").value = nz(hist.rollup_days, 0);
+  if ($("p_reserve")) $("p_reserve").value = nz(po.reserve_percent, 15);
+  if ($("p_absmin")) $("p_absmin").value = nz(po.absolute_min_percent, 10);
   // The Plan page's limits come from the policy too, so a reload shows the
   // applied cap (0 = no cap, shown as an empty "no limit" field).
-  setAmpInput("p_charge", po.charge_limit_w ?? 0);
-  setAmpInput("p_discharge", po.discharge_limit_w ?? 0);
+  setAmpInput("p_charge", nz(po.charge_limit_w, 0));
+  setAmpInput("p_discharge", nz(po.discharge_limit_w, 0));
   updateKrHints();
   lockForViewer();
 }
@@ -2749,6 +2854,7 @@ function wireDriverSettings() {
   document.querySelectorAll("#plan_span button[data-days]").forEach((b) => b.addEventListener("click", () => setPlanDays(+b.dataset.days)));
   wirePlanChart();
   wireBoost();
+  wireEv();
   if ($("geo-go")) $("geo-go").addEventListener("click", async () => {
     const address = $("geo_addr").value.trim();
     if (!address) { msg("geo_msg", "enter an address", "warn"); return; }
@@ -2947,7 +3053,7 @@ async function loadLogs() {
 // ---------------------------------------------------------------- theme
 // The Swedish calendar picks the season palette, so the page follows Christmas,
 // Easter, Midsummer and the rest. Dark and Bright are fixed and ignore the date.
-const THEME_KEY = "emaldo_theme";
+const THEME_KEY = "remaldo_theme";
 const THEME_CHOICES = ["season", "dark", "bright"];
 const SEASON_NAMES = { jul: "Christmas", pask: "Easter", midsommar: "Midsummer", vinter: "Winter", var: "Spring", sommar: "Summer", host: "Autumn" };
 const DAY_MS = 86400000;

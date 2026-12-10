@@ -31,6 +31,7 @@ pub type CmdHandler =
 
 mod accounts_api;
 mod auth;
+mod ev_api;
 mod live_api;
 mod price_api;
 mod safety_api;
@@ -44,6 +45,8 @@ pub struct WebServer {
     started: Instant,
     on_config_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_cmd: Mutex<Option<CmdHandler>>,
+    /// Car charger control, set once the driver has started it.
+    ev: std::sync::OnceLock<Arc<crate::ev_driver::EvHub>>,
     tls: Option<Arc<rustls::ServerConfig>>,
     /// Last external-call time per rate-limit bucket (key = route/host), so the
     /// keyless upstreams (EDS, Nominatim, MET Norway, Open-Meteo) are not
@@ -71,6 +74,7 @@ impl WebServer {
             started: Instant::now(),
             on_config_change: Mutex::new(None),
             on_cmd: Mutex::new(None),
+            ev: std::sync::OnceLock::new(),
             tls,
             ext_calls: Mutex::new(HashMap::new()),
         })
@@ -843,6 +847,12 @@ impl WebServer {
                     },
                     None => { let _ = respond(stream, 409, "application/json", br#"{"error":"command handler not ready"}"#); }
                 }
+            }
+            ("GET", "/api/v1/ev") | ("POST", "/api/v1/ev") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                self.ev_api(stream, &method, &body);
             }
             ("POST", "/api/v1/boost") => {
                 if !self.check_auth(stream, &headers) {

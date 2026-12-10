@@ -24,7 +24,7 @@ pub struct MqttConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
-    /// Default: emaldo/powercore
+    /// Default: remaldo/powercore
     #[serde(default = "default_topic_prefix")]
     pub topic_prefix: String,
     #[serde(default = "default_true")]
@@ -418,6 +418,64 @@ pub struct PolicyConfig {
     /// Protects the facility's main fuses by lowering the charge power.
     #[serde(default)]
     pub fuse_guard: FuseGuardConfig,
+    /// Car charger over OCPP (Zaptec Go / Pro and other OCPP 1.6J chargers).
+    #[serde(default)]
+    pub ev: EvChargerConfig,
+}
+
+/// Car charger over OCPP (see `ocpp.rs`): charge limits and priorities.
+/// The charge point connects to `ocpp_port` on the LAN.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EvChargerConfig {
+    /// The charger is used at all.
+    pub enabled: bool,
+    /// Charging is paused by the user; resumes only when set back to false.
+    pub paused: bool,
+    /// TCP port the central system listens on (ws://, LAN). Change needs a restart.
+    pub ocpp_port: u16,
+    /// HTTP Basic password the charge point must send. Empty: no check (LAN only).
+    pub ocpp_password: String,
+    /// Highest current the car may draw ("charge speed"), A per phase.
+    pub max_current_a: u32,
+    /// Phases the car charges on: 1 or 3.
+    pub phases: u32,
+    /// Which charging gets the grid room first: "battery" or "ev".
+    pub priority: crate::ev_control::Priority,
+    /// Allow the car to charge while the battery is discharging. Off by default.
+    pub charge_from_battery_discharge: bool,
+}
+
+pub const EV_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
+
+impl Default for EvChargerConfig {
+    fn default() -> Self {
+        EvChargerConfig {
+            enabled: false,
+            paused: false,
+            ocpp_port: 8887,
+            ocpp_password: String::new(),
+            max_current_a: 16,
+            phases: 3,
+            priority: crate::ev_control::Priority::Battery,
+            charge_from_battery_discharge: false,
+        }
+    }
+}
+
+impl EvChargerConfig {
+    /// Keep the numbers the charger can take; a value outside is pulled in, not rejected.
+    fn clamp(&mut self) {
+        self.max_current_a = self
+            .max_current_a
+            .clamp(crate::ev_control::MIN_CURRENT_A, crate::ev_control::MAX_CURRENT_A);
+        if self.phases != 1 {
+            self.phases = 3;
+        }
+        if !EV_PORT_RANGE.contains(&self.ocpp_port) {
+            self.ocpp_port = EvChargerConfig::default().ocpp_port;
+        }
+    }
 }
 
 /// Sleep-mode settings. The switches auto-revert ~15-20 s after a single
@@ -709,6 +767,7 @@ impl Default for PolicyConfig {
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
             fuse_guard: FuseGuardConfig::default(),
+            ev: EvChargerConfig::default(),
         }
     }
 }
@@ -977,14 +1036,14 @@ fn default_true() -> bool {
     true
 }
 fn default_topic_prefix() -> String {
-    "emaldo/powercore".into()
+    "remaldo/powercore".into()
 }
 fn default_discovery_prefix() -> String {
     "homeassistant".into()
 }
 
 fn default_unique_prefix() -> String {
-    "emaldo-local".into()
+    "remaldo-local".into()
 }
 /// Present `/dev/ttyCH9344USB*` nodes, numerically ordered.
 fn ch9344_ports() -> Vec<String> {
@@ -1257,6 +1316,7 @@ impl PolicyConfig {
         self.charge_limit_w = self.charge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
         self.discharge_limit_w = self.discharge_limit_w.clamp(0, MAX_BATTERY_POWER_W);
         self.fuse_guard.clamp();
+        self.ev.clamp();
     }
 
     pub fn power_limits_valid(&self) -> bool {
@@ -1814,6 +1874,9 @@ impl Store {
         if !m.mqtt.password.is_empty() {
             m.mqtt.password = "********".into();
         }
+        if !m.policy.ev.ocpp_password.is_empty() {
+            m.policy.ev.ocpp_password = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -1824,6 +1887,9 @@ impl Store {
         let cur = self.inner.read().unwrap();
         if cfg.mqtt.password == "********" {
             cfg.mqtt.password = cur.mqtt.password.clone();
+        }
+        if cfg.policy.ev.ocpp_password == "********" {
+            cfg.policy.ev.ocpp_password = cur.policy.ev.ocpp_password.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }

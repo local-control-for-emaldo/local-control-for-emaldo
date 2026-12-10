@@ -144,7 +144,7 @@ example:
 
     "mqtt": {
       "broker_url": "",                 // mqtt://host:1883, empty = off
-      "topic_prefix": "emaldo/powercore",
+      "topic_prefix": "remaldo/powercore",
       "ha_discovery": true
     },
 
@@ -249,7 +249,7 @@ device id; it is never regenerated or overwritten.
 Both roles serve the same page (`src/web/index.html`) and the same routes;
 a route that needs the hardware the other role owns answers 404/409 there,
 never with a second URL. Session cookie `emaldo_sid`, CSRF header
-`x-emaldo-local` on every POST, LAN gate `web.lan_only`/`web.lan_cidrs`
+`x-remaldo-local` on every POST, LAN gate `web.lan_only`/`web.lan_cidrs`
 (bridge: `lan_only`/`lan_cidrs`).
 
 | route | what | role |

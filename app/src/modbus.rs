@@ -61,7 +61,7 @@ pub fn frame_gap() -> Duration {
     static GAP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
         Duration::from_millis(
-            std::env::var("EMALDO_FRAME_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
+            std::env::var("REMALDO_FRAME_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(25),
         )
     })
 }
@@ -88,10 +88,10 @@ fn idle_for(port: &SerialPort) -> Option<Duration> {
     LAST_FRAME.with(|m| m.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.elapsed()))
 }
 
-/// Append-only frame trace when `EMALDO_FRAME_PROBE` names a file (or
+/// Append-only frame trace when `REMALDO_FRAME_PROBE` names a file (or
 /// `/tmp/fp.log` exists). No-op otherwise.
 pub fn probe(msg: &str) {
-    if let Ok(path) = std::env::var("EMALDO_FRAME_PROBE") {
+    if let Ok(path) = std::env::var("REMALDO_FRAME_PROBE") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{msg}");
@@ -101,7 +101,7 @@ pub fn probe(msg: &str) {
 
 fn probe_on() -> bool {
     // The frame trace is opt-in: it is far too verbose for production.
-    std::env::var_os("EMALDO_FRAME_PROBE").is_some()
+    std::env::var_os("REMALDO_FRAME_PROBE").is_some()
 }
 
 fn total_len(buf: &[u8]) -> Option<usize> {

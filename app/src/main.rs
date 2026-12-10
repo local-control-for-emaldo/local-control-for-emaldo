@@ -34,6 +34,10 @@ mod eds;
 mod extpv;
 mod font;
 mod fuse;
+mod ocpp;
+mod ocpp_server;
+mod ev_control;
+mod ev_driver;
 mod hardlimits;
 mod geo;
 mod hardware;
@@ -45,6 +49,7 @@ mod mcu_proto;
 mod metno;
 mod modbus;
 mod mqtt;
+mod mqtt_snapshot;
 mod optimizer;
 mod panel;
 mod poll;
@@ -77,6 +82,9 @@ use std::sync::{Arc, Mutex};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Shortest gap between two MQTT state publishes.
 const MQTT_STATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// The slow MQTT schedule: every measurable value, sent this often even when
+/// unchanged (see mqtt_snapshot.rs).
+const MQTT_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Which role the argv selects. The bridge keeps its own command words (they
 /// are what the existing systemd unit and the operator docs already use), so
@@ -1295,6 +1303,27 @@ fn main() {
             .expect("spawn mqtt-pub thread");
     }
 
+    // Slow MQTT schedule: the whole state once a minute, for data that
+    // changes slowly or not at all as well as for a fresh reading of everything.
+    {
+        let mqtt_client = mqtt_client.clone();
+        let store = store.clone();
+        let telem = telem.clone();
+        std::thread::Builder::new()
+            .name("mqtt-snapshot".into())
+            .spawn(move || loop {
+                std::thread::sleep(MQTT_SNAPSHOT_INTERVAL);
+                let cfg = store.get();
+                if cfg.mqtt.broker_url.is_empty() {
+                    continue;
+                }
+                if let Some(mc) = mqtt_client.lock().unwrap().as_ref() {
+                    mqtt_snapshot::publish_snapshot(mc, &cfg.mqtt.topic_prefix, &telem.current());
+                }
+            })
+            .expect("spawn mqtt-snapshot thread");
+    }
+
     // ---- Hardware ----
     let cfg0 = store.get();
     let poller = poll::Poller::new(store.clone(), telem.clone(), bus.clone());
@@ -1411,6 +1440,8 @@ fn main() {
         Some(sleep),
     );
     let _ = engine;
+    // Car charger over OCPP: listener and control loop, read by the web UI.
+    let ev_hub = ev_driver::EvHub::start(store.clone(), telem.clone());
 
     // ---- Display ----
     if cfg0.hardware.display_enabled {
@@ -1432,6 +1463,7 @@ fn main() {
         }
     };
     let server = web::WebServer::new(store.clone(), telem.clone(), tls_cfg);
+    server.set_ev(ev_hub);
     server.set_on_config_change(Arc::new({
         let telem = telem.clone();
         let start_mqtt = start_mqtt.clone();
