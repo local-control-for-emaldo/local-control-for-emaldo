@@ -76,7 +76,8 @@ impl WebServer {
             "ocpp_port": ev.ocpp_port,
             "password_set": !ev.ocpp_password.is_empty(),
             "listening_port": hub.map_or(0, |h| h.listen_port),
-            "restart_needed": hub.is_some_and(|h| h.listen_port != ev.ocpp_port),
+            // Only an enabled charger that is not listening on its port needs a restart.
+            "restart_needed": ev.enabled && hub.is_some_and(|h| h.listen_port != ev.ocpp_port),
             "fuse": {
                 "enabled": config.policy.fuse_guard.enabled,
                 "limit_a": config.policy.fuse_guard.limit_a(),

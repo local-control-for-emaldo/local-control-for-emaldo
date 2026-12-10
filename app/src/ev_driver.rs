@@ -62,14 +62,21 @@ impl EvHub {
             password: (!ev.ocpp_password.is_empty()).then(|| ev.ocpp_password.clone()),
         };
         let link: SharedLink = Arc::new(Mutex::new(Link::default()));
-        let listen_port = match ocpp_server::spawn(server, Arc::clone(&link)) {
-            Ok(port) => {
-                telem.add_event("info", "ev", format!("charge point listener on port {port}"));
-                port
-            }
-            Err(e) => {
-                telem.add_event("error", "ev", format!("charge point port {} unavailable: {e}", ev.ocpp_port));
-                0
+        // Not listening while the charger is off: an open port on the LAN would
+        // accept a charge point with nothing to say about it. Turning it on takes
+        // a driver restart, which the web UI reports.
+        let listen_port = if !ev.enabled {
+            0
+        } else {
+            match ocpp_server::spawn(server, Arc::clone(&link)) {
+                Ok(port) => {
+                    telem.add_event("info", "ev", format!("charge point listener on port {port}"));
+                    port
+                }
+                Err(e) => {
+                    telem.add_event("error", "ev", format!("charge point port {} unavailable: {e}", ev.ocpp_port));
+                    0
+                }
             }
         };
         let hub = Arc::new(EvHub {
