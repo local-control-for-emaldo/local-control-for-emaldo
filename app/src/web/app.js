@@ -450,6 +450,7 @@ function kv(pairs) {
 // Power is shown as current per phase, since the main fuses are rated in
 // amps: total watts / (3 phases x 230 V). Energy stays in kWh.
 const PHASE_W_PER_A = 690;
+const PHASE_V = 230;
 function wToA(w) { return Math.round((w / PHASE_W_PER_A) * 100) / 100; }
 // An input shown in A maps back to W; a value the user did not touch keeps
 // the exact W it came from, so rounding never changes a stored limit.
@@ -470,6 +471,14 @@ function ampInputW(id) {
 function fmtA(w) {
   if (w === undefined || w === null) return "–";
   const a = w / PHASE_W_PER_A;
+  return (a >= 0 ? "" : "−") + Math.abs(a).toFixed(1) + " A";
+}
+// One phase's own current: that phase's watts at its 230 V. fmtA divides by
+// all three phases (690 W per A), which is right only for the total of a
+// balanced load; per phase it understates the current by a factor of three.
+function fmtPhaseA(w) {
+  if (w === undefined || w === null) return "–";
+  const a = w / PHASE_V;
   return (a >= 0 ? "" : "−") + Math.abs(a).toFixed(1) + " A";
 }
 const kw = fmtA;
@@ -529,7 +538,7 @@ function renderGridPhases(watts) {
   }
   el.style.display = "";
   const rows = el.querySelectorAll("tspan");
-  watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + fmtA(w); });
+  watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + fmtPhaseA(w); });
 }
 
 function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
@@ -586,7 +595,7 @@ function describeFlow(key, h) {
     const direction = h.grid > 20 ? "importing from the grid" : h.grid < -20 ? "exporting to the grid" : "idle";
     const rows = [["Now", fmtTotal(h.grid)], ["Direction", direction]];
     if (Array.isArray(h.gridPhases) && h.gridPhases.length === 3) {
-      h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), fmtTotal(w)]));
+      h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), fmtPhaseA(w)]));
     }
     return { title: "Grid", rows };
   }
