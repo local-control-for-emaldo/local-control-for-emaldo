@@ -30,6 +30,7 @@ mod discovery;
 mod display;
 mod dns;
 mod dp;
+mod derate;
 mod eds;
 mod extpv;
 mod font;
@@ -513,7 +514,22 @@ fn main() {
         let slave = c.hardware.inverter_slave_id;
         let to = std::time::Duration::from_millis(c.control.inverter_timeout_ms.clamp(200, 10_000));
         let base = 0x0FD8u16;
-        for port in &c.hardware.inverter_ports {
+        // The configured ports are the primary target, but the CH9344
+        // renumbers across replugs (USB0-3 <-> USB4-7) and the port we just
+        // released may now carry a different number. Also try the
+        // numerically-last present nodes (the profile's relative layout puts
+        // the inverters last), skipping ones already listed, so the fail-safe
+        // still lands after a renumbering.
+        let mut ports: Vec<String> = c.hardware.inverter_ports.clone();
+        let present = crate::config::ch9344_ports();
+        let n_inv = c.hardware.inverter_ports.len().max(1);
+        let tail = present.len().saturating_sub(n_inv);
+        for p in present.split_at(tail).1 {
+            if !ports.contains(p) {
+                ports.push(p.clone());
+            }
+        }
+        for port in &ports {
             match serial::SerialPort::open(port, 9600) {
                 Ok(mut p) => {
                     // The port was just released by the driver; give the

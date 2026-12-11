@@ -95,6 +95,20 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("battery/soh_percent", st.battery.soh_percent.into());
     p("battery/remaining_wh", st.battery.remaining_wh.into());
     p("battery/charge_blocked", st.battery.charge_blocked.into());
+    p("battery/temp_min_c", st.battery.temp_min_c.into());
+    p("battery/temp_max_c", st.battery.temp_max_c.into());
+    p("battery/cell_min_mv", st.battery.cell_min_mv.into());
+    p("battery/cell_max_mv", st.battery.cell_max_mv.into());
+    // Battery-protection derating (derate.rs): why power is capped.
+    p("derate/enabled", st.derate.enabled.into());
+    p("derate/level_percent", st.derate.level.into());
+    p("derate/charge_percent", st.derate.charge_percent.into());
+    p("derate/discharge_percent", st.derate.discharge_percent.into());
+    p("derate/charge_blocked", st.derate.charge_blocked.into());
+    p("derate/discharge_blocked", st.derate.discharge_blocked.into());
+    p("derate/requested_w", st.derate.requested_w.into());
+    p("derate/applied_w", st.derate.applied_w.into());
+    p("derate/limit", st.derate.limit.clone().into());
     p("pv/power_w", st.pv.power_w.into());
     p("load/net_w", st.load.net_w.into());
     if st.prices.enabled || !st.prices.today.is_empty() {
@@ -309,6 +323,18 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/battery/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
     add("sensor", "battery_temp", "Battery temperature", serde_json::json!({
         "stat_t": format!("{base}/battery/temp_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
+    add("sensor", "battery_temp_max", "Battery temperature (hottest pack)", serde_json::json!({
+        "stat_t": format!("{base}/battery/temp_max_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
+    add("sensor", "derate_level", "Battery power limit", serde_json::json!({
+        "stat_t": format!("{base}/derate/level_percent"), "unit_of_meas": "%", "icon": "mdi:battery-alert"}));
+    add("sensor", "derate_limit", "Battery limit reason", serde_json::json!({
+        "stat_t": format!("{base}/derate/limit"), "icon": "mdi:shield-alert-outline"}));
+    add("binary_sensor", "derate_charge_blocked", "Charging blocked (protection)", serde_json::json!({
+        "stat_t": format!("{base}/derate/charge_blocked"), "payload_on": true, "payload_off": false,
+        "dev_cla": "problem"}));
+    add("binary_sensor", "derate_discharge_blocked", "Discharging blocked (protection)", serde_json::json!({
+        "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": true, "payload_off": false,
+        "dev_cla": "problem"}));
     add("sensor", "pv_power", "PV power", serde_json::json!({
         "stat_t": format!("{base}/pv/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
     add("sensor", "load_net_power", "Load net power", serde_json::json!({

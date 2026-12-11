@@ -49,6 +49,18 @@ pub struct BatteryState {
     /// Any pack reports its charge MOS open (BAK state block 6): the bank
     /// accepts no charge current until the MOS is re-asserted closed.
     pub charge_blocked: bool,
+    /// Coldest of the six per-pack temperature channels (BAK block 5).
+    #[serde(default)]
+    pub temp_min_c: f64,
+    /// Hottest per-pack channel.
+    #[serde(default)]
+    pub temp_max_c: f64,
+    /// Lowest cell voltage of any pack (mV; 0 = unknown).
+    #[serde(default)]
+    pub cell_min_mv: u16,
+    /// Highest cell voltage of any pack (mV; 0 = unknown).
+    #[serde(default)]
+    pub cell_max_mv: u16,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -116,6 +128,26 @@ pub struct PolicyInfo {
     /// optimize.
     #[serde(default)]
     pub planner: String,
+}
+
+/// Battery-protection derating state (derate.rs): the level actually applied
+/// to the last setpoint and why. `level` is the binding 0..100 factor
+/// (100 = unconstrained), `limit` is the reason summary.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DerateInfo {
+    pub enabled: bool,
+    /// 0..100, the weaker of the charge/discharge factors.
+    pub level: i32,
+    pub charge_percent: i32,
+    pub discharge_percent: i32,
+    pub charge_blocked: bool,
+    pub discharge_blocked: bool,
+    /// Requested setpoint before derating (W, + = charge).
+    pub requested_w: i32,
+    /// Applied setpoint after derating.
+    pub applied_w: i32,
+    /// Human-readable limit reasons (empty = no limit).
+    pub limit: String,
 }
 
 /// Inverter sleep state (sleep.rs), driven by the optimizer's sleep slots.
@@ -287,6 +319,8 @@ pub struct State {
     pub control: ControlInfo,
     #[serde(default)]
     pub sleep: SleepInfo,
+    #[serde(default)]
+    pub derate: DerateInfo,
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,

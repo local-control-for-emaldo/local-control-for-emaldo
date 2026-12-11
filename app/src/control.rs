@@ -125,7 +125,16 @@ pub struct Controller {
     state_dir: PathBuf,
     status: Mutex<WorkerStatus>,
     rate: Mutex<RateState>,
+    /// Liveness clock for the setpoint dead-man: the last time a policy or
+    /// API caller asked for a setpoint. The dead-man thread watches this and
+    /// zeroes a latched setpoint when callers fall silent.
+    heartbeat: Mutex<Instant>,
 }
+
+/// The setpoint register the dead-man zeroes: `0x0FD8` (`SetMaximumPower`,
+/// signed watts, + = charge), the register that actually steers flow. Writing
+/// 0 means "no command — inverter behaves normally".
+const SETPOINT_REG: u16 = crate::regs::hs_control::MAX_POWER;
 
 struct RateState {
     last_write: HashMap<u16, Instant>,
@@ -164,13 +173,76 @@ impl Controller {
                 last_write: HashMap::new(),
                 window: VecDeque::new(),
             }),
+            heartbeat: Mutex::new(Instant::now()),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
             .name("control".into())
             .spawn(move || c2.worker(rx))
             .expect("spawn control thread");
+        let c3 = c.clone();
+        std::thread::Builder::new()
+            .name("deadman".into())
+            .spawn(move || c3.deadman_loop())
+            .expect("spawn dead-man thread");
         c
+    }
+
+    /// Record liveness of setpoint callers (policy/API).
+    fn beat(&self) {
+        if let Ok(mut h) = self.heartbeat.lock() {
+            *h = Instant::now();
+        }
+    }
+
+    /// Setpoint dead-man. A latched setpoint (`0x0FD8`) keeps the inverter
+    /// charging or discharging until something replaces it — the register is
+    /// not reset by a dead host. If the driver's own decisions stop (a wedged
+    /// policy thread while the process is still alive, a caller that holds the
+    /// hardware but has gone silent), zero the setpoint. The systemd
+    /// `ExecStopPost` `--zero-setpoint` covers a process exit; this covers the
+    /// process staying up but no longer deciding.
+    fn deadman_loop(&self) {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let cfg = self.cfg.get();
+            let secs = cfg.control.deadman_secs;
+            if !cfg.control.writes_enabled || secs == 0 {
+                continue;
+            }
+            let silent = self
+                .heartbeat
+                .lock()
+                .map(|h| h.elapsed().as_secs())
+                .unwrap_or(0);
+            if silent < secs {
+                continue;
+            }
+            let latched = self
+                .status
+                .lock()
+                .map(|s| s.verified.get(&SETPOINT_REG).copied().unwrap_or(0))
+                .unwrap_or(0);
+            if latched == 0 {
+                continue;
+            }
+            self.telem.add_event(
+                "error",
+                "control",
+                format!(
+                    "dead-man: no setpoint decision for {silent}s with {latched} W latched — zeroing"
+                ),
+            );
+            // Through the worker so it is journaled and verified like any
+            // other write; the safety source bypasses the rate limit only.
+            let _ = self.tx.send(WriteRequest {
+                register: SETPOINT_REG,
+                value: 0,
+                source: SAFETY_SOURCE.into(),
+                reason: "dead-man: setpoint callers silent".into(),
+                system_watts: true,
+            });
+        }
     }
 
     /// Enqueue a write. Never blocks; returns immediately.
@@ -189,6 +261,7 @@ impl Controller {
     /// 2026-11-30: a "3000 W" charge written to all three inverters pulled
     /// ~8 kW — the register is per-phase, so the bank delivered 3x).
     pub fn request_system(&self, register: u16, watts: i32, source: &str, reason: &str) {
+        self.beat();
         let _ = self.tx.send(WriteRequest {
             register,
             value: watts,
@@ -196,6 +269,38 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
         });
+    }
+
+    /// Derated setpoint for a *user-requested* setpoint (API/manual). The
+    /// policy path derates upstream in policy.rs; a direct MQTT/REST command
+    /// must go through the same protection, so it is clamped here before it
+    /// can reach the worker. Protection-blocked directions become 0.
+    pub fn request_system_derated(&self, watts: i32, source: &str, reason: &str) -> crate::derate::Verdict {
+        let cfg = self.cfg.get();
+        let st = self.telem.current();
+        self.beat();
+        let v = crate::derate::apply(
+            &cfg.policy.derate,
+            watts,
+            st.battery.soc_percent,
+            st.battery.temp_min_c,
+            st.battery.temp_max_c,
+            st.battery.cell_min_mv,
+            st.battery.charge_blocked,
+            &crate::derate::DerateSource::User,
+        );
+        let _ = self.tx.send(WriteRequest {
+            register: SETPOINT_REG,
+            value: v.watts,
+            source: source.into(),
+            reason: if v.clamped {
+                format!("{reason} (derated {} -> {} W: {})", watts, v.watts, v.summary())
+            } else {
+                reason.into()
+            },
+            system_watts: true,
+        });
+        v
     }
 
     pub fn status(&self) -> WorkerStatus {

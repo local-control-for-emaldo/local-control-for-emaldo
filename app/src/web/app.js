@@ -1163,6 +1163,7 @@ function renderDriverState(st) {
   const soc  = nz(st.battery.soc_percent, 0);
 
   $("soc").textContent = soc.toFixed(1) + "%";
+  const dr = st.derate || {};
   $("soc-sub").innerHTML = kv([
     ["power", fmtkW(bat) + (bat > 50 ? " charging" : bat < -50 ? " discharging" : " idle")],
     ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
@@ -1171,6 +1172,11 @@ function renderDriverState(st) {
     ["temperature", (st.battery.temp_c || 0).toFixed(1) + " °C"],
     ["remaining", Math.round(st.battery.remaining_wh || 0) + " / " + Math.round(st.battery.capacity_wh || 0) + " Wh"],
     ["health / cycles", Math.round(st.battery.soh_percent || 0) + " % · " + (st.battery.cycle_count || 0)],
+    ["protection", dr.enabled === false ? "off"
+      : (dr.limit && dr.limit !== "no limit") ? dr.level + "% — " + dr.limit : "no limit"],
+    ["applied power", dr.enabled === false ? undefined
+      : fmtkW(dr.applied_w || 0) + (dr.requested_w !== undefined && dr.requested_w !== dr.applied_w
+        ? " (requested " + fmtkW(dr.requested_w) + ")" : "")],
   ]);
   $("power").innerHTML = kv([
     ["solar", fmtkW(pv)], ["grid", fmtkW(grid) + (grid > 0 ? " import" : grid < 0 ? " export" : "")],

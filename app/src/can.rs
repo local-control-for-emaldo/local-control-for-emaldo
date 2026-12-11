@@ -455,6 +455,21 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     if tmin.is_finite() && tmax.is_finite() && tmax > 0.0 {
         b.temp_c = (tmin + tmax) / 2.0;
     }
+    if tmin.is_finite() {
+        b.temp_min_c = tmin;
+    }
+    if tmax.is_finite() {
+        b.temp_max_c = tmax;
+    }
+    let cells: Vec<u16> = packs
+        .iter()
+        .flat_map(|p| [p.cell_min_mv, p.cell_max_mv])
+        .filter(|v| *v > 0)
+        .collect();
+    if let (Some(mn), Some(mx)) = (cells.iter().min(), cells.iter().max()) {
+        b.cell_min_mv = *mn;
+        b.cell_max_mv = *mx;
+    }
     let soh: f64 = packs.iter().map(|p| p.health_percent as f64).sum::<f64>() / n;
     b.soh_percent = soh;
     b.cycle_count = packs.iter().map(|p| p.discharges as u32).max().unwrap_or(0);

@@ -155,6 +155,45 @@ An unchanged setpoint is re-sent only every `control.keepalive_secs`
 (default 300), and the optimizer plan is recomputed per 15-min slot /
 input change instead of every policy tick.
 
+## Battery protection: derating and the dead-man
+
+Whoever controls the inverter is responsible for not pushing the packs
+outside their safe envelope. The two roles split that differently:
+
+- **Vendor app + bridge:** the vendor app is the hardware controller and
+  does the temperature/cell-voltage/SOC derating itself; our bridge only
+  replaces its cloud path (the E2E override table), so the protection
+  logic stays with the vendor process. The bridge adds nothing to it.
+- **Driver:** the driver is the hardware controller and therefore owns
+  the protection. It applies it in `app/src/derate.rs` as the last step
+  before any setpoint is written (`policy.rs` for the policy/plan path,
+  `Controller::request_system_derated` for a direct MQTT/REST setpoint):
+
+  | input | effect |
+  |---|---|
+  | pack temperature (lowest/highest of the six channels) | charge/discharge derated in a band around the limits; blocked below `charge_temp_min_c` / above `charge_temp_max_c` (and the discharge equivalents) |
+  | SOC | charge taper from `soc_taper_start_percent`, blocked at `soc_hard_stop_percent`; discharge taper to `soc_empty_percent` |
+  | lowest cell voltage | discharge derated below `cell_derate_high_mv`, blocked at `cell_empty_mv` |
+  | charge MOS open | charging blocked (the CAN poller re-closes the MOS) |
+  | rated power | whole-bank `max_charge_w` / `max_discharge_w` ceiling |
+
+  Each derated setpoint is announced in the event log and the applied
+  level/reasons are published on MQTT (`derate/*`) and shown in the web
+  UI, so an operator can see why the battery is capped. The defaults are
+  conservative; they can be tightened in `policy.derate` in the config.
+  The policy floors (`reserve_percent`, `absolute_min_percent`) are a
+  separate, user-facing setting — the derating SOC taper is a protection
+  floor and may sit below them.
+
+The **setpoint dead-man** (`control.deadman_secs`, default 120 s) covers
+the case the telemetry watchdog does not: the process is alive but its
+setpoint decisions have stopped, while a non-zero value is latched in
+`0x0FD8`. With writes enabled it zeroes the setpoint (journaled and
+verified like any write). A process exit is still covered by the
+systemd `ExecStopPost` `lce --zero-setpoint`, which also tries the
+present `ttyCH9344USB*` nodes when the configured inverter ports have
+been renumbered by a replug.
+
 ## Housekeeping bleed
 
 The power electronics (three inverters, BMS, module) draw ~170–210 W

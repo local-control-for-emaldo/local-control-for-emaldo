@@ -157,6 +157,14 @@ the *written* port's DC side — gauge registers on the other two ports barely
 move (only bank voltage rises), so register experiments must sample the same
 port they write.
 
+**Protection derating on top of the setpoint:** the driver does not write
+a raw planner value to `0x0FD8`/`0x0FDD`. Temperature, lowest cell voltage
+and SOC clamp the magnitude first (and block the unsafe direction), and a
+rated-power ceiling bounds it — `app/src/derate.rs`, applied in
+`policy.rs` and `Controller::request_system_derated`. `0x0FDD` still
+mirrors the (already derated) setpoint on every write; the derating is a
+software limit in front of the register, not a second register.
+
 **Export / selling (live-verified):** there is **no anti-reflux
 lock** on this unit. The vendor binary has no HiSolar anti-reflux register
 (`inverterbus.SetAntiRefluxSettings` returns "To be implemented"; the INVT

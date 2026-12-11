@@ -541,6 +541,44 @@ impl Engine {
                 continue;
             }
             let reg = setpoint_w;
+            // Protection derating: temperature/cell-voltage/SOC limits are
+            // applied to every setpoint that would actually be written.
+            // Sleep and auto write nothing and skip this block.
+            let verdict = crate::derate::apply(
+                &cfg.derate,
+                reg,
+                st.battery.soc_percent,
+                st.battery.temp_min_c,
+                st.battery.temp_max_c,
+                st.battery.cell_min_mv,
+                st.battery.charge_blocked,
+                &crate::derate::DerateSource::Policy,
+            );
+            let applied = verdict.watts;
+            self.telem.update(|s| {
+                s.derate.enabled = cfg.derate.enabled;
+                s.derate.level = verdict.level_percent();
+                s.derate.charge_percent = (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.discharge_percent = (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.charge_blocked = verdict.charge_blocked;
+                s.derate.discharge_blocked = verdict.discharge_blocked;
+                s.derate.requested_w = reg;
+                s.derate.applied_w = applied;
+                s.derate.limit = verdict.summary();
+            });
+            if verdict.clamped {
+                self.telem.add_event(
+                    "warn",
+                    "derate",
+                    format!(
+                        "setpoint derated {} -> {} W: {}",
+                        reg,
+                        applied,
+                        verdict.summary()
+                    ),
+                );
+            }
+            let reg = applied;
             // Send on change; refresh every keepalive_secs as a keepalive;
             // and retry every ~10 s while writes are enabled but the last
             // attempt has not been verified (rate-limited, bus reconnect,

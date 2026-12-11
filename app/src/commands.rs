@@ -273,7 +273,20 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "write_register" => {
             let reg = parse_u16(&args["register"])?;
             let value = args["value"].as_i64().ok_or("missing value")? as i32;
-            ctx.ctrl.request(reg, value, "api", "api write_register");
+            // A setpoint write to 0x0FD8 also passes the protection derating
+            // (temperature/cell-voltage/SOC), like any policy setpoint.
+            if reg == crate::regs::hs_control::MAX_POWER {
+                let v = ctx.ctrl.request_system_derated(value, "api", "api write_register");
+                if v.clamped {
+                    return Ok(format!(
+                        "{reg:#06x}={value} derated to {} W ({}) and queued (gated by control)",
+                        v.watts,
+                        v.summary()
+                    ));
+                }
+            } else {
+                ctx.ctrl.request(reg, value, "api", "api write_register");
+            }
             Ok(format!("write {reg:#06x}={value} queued (gated by control)"))
         }
         // Read-only holding-register read (fc 0x03) for window validation.
