@@ -1456,7 +1456,9 @@ fn compute_plan(
             prices: price_triples.clone(),
             pv: pv.clone(),
             load: load_series,
-            load_now_w: load_w,
+            // Scaled like the forecast and like the built-ins' load_w, so
+            // a plugin gets the load margin on the current load too.
+            load_now_w: load_w * load_scale,
             soc: st.battery.soc_percent,
             capacity_wh,
             reserve_percent: floor_percent,
