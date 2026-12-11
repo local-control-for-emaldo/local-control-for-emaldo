@@ -4,6 +4,14 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **Upstream ports, second batch**: outdoor-temperature term in the load forecast
+  (`load_temp`, off by default); grid company list for tariffs; the per-phase split
+  is re-keyed to the attach order after a re-probe; the price download de-chunks on
+  bytes (fixes a possible panic on an invalid byte); optional `mqtt.command_token`
+  (empty = open, as before); plugin planners get the load margin on the current load.
+- Not ported: the "Saved today" card and flow units (they need upstream's Overview
+  and config restructuring), the manual schedule override, and the solar correction.
+
 - **Battery power per phase** (upstream 1068634, opt-in `policy.phase_balance`): the three
   inverters get their own share of the setpoint, moved until the grid meter reads
   the same on all three phases. Off by default; equal split as before without a
