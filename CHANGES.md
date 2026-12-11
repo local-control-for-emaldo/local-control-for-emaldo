@@ -4,6 +4,16 @@ Dated entries, newest first.
 
 ## Unreleased
 
+- **Battery power per phase** (upstream 1068634, opt-in `policy.phase_balance`): the three
+  inverters get their own share of the setpoint, moved until the grid meter reads
+  the same on all three phases. Off by default; equal split as before without a
+  fresh meter. Settings → Battery → Power per phase.
+- **Quarter-hour grid table and balancing** (upstream 8070230, opt-in
+  `policy.slot_balance`): import, export and net per settlement quarter-hour, shown
+  on the History tab and served at `/api/v1/grid/slots`. With balancing on, a
+  setpoint that follows the house is corrected inside each quarter-hour so it ends
+  near zero. Settings → Energy → Quarter-hour balance.
+
 - **Upstream protection ported** (from upstream 454926e and ade300e):
   battery derating (`app/src/derate.rs`): pack temperature, SOC and lowest
   cell voltage limit charge and discharge, and the unsafe direction is

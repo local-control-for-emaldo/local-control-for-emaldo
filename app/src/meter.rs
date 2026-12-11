@@ -175,6 +175,7 @@ pub fn start(
         .name("meter".into())
         .spawn(move || {
             let mut counters = Counters::load(&dir);
+            crate::slotnet::init(&dir);
             let mut misses = 0u32;
             let mut stored_at = 0u64;
             loop {
@@ -191,7 +192,14 @@ pub fn start(
                             counters.store(&dir);
                             stored_at = r.at;
                         }
-                        publish(&telem, &counters, &r);
+                        // Quarter-hour table: the phase-summed net, split
+                        // into import and export inside each slot.
+                        let net = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+                        let (aim, spot) = telem.with_state(|st| {
+                            (st.policy.zero_aim, crate::history::spot_now(st, r.at as i64))
+                        });
+                        let slot = crate::slotnet::note(&dir, r.at, net, aim, spot);
+                        publish(&telem, &counters, &r, slot.as_ref());
                     }
                     None => {
                         misses += 1;
@@ -210,7 +218,12 @@ pub fn start(
         .expect("spawn meter sampler");
 }
 
-fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
+fn publish(
+    telem: &crate::telemetry::Store,
+    c: &Counters,
+    r: &MeterReading,
+    slot: Option<&crate::slotnet::Slot>,
+) {
     telem.update(|st| {
         st.meter = crate::telemetry::MeterState {
             available: true,
@@ -225,6 +238,10 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
             export_kwh: c.export_wh / 1000.0,
+            slot_start: slot.map(|s| s.start).unwrap_or(0),
+            slot_import_wh: slot.map(|s| s.import_wh).unwrap_or(0.0),
+            slot_export_wh: slot.map(|s| s.export_wh).unwrap_or(0.0),
+            slot_net_wh: slot.map(|s| s.net_wh()).unwrap_or(0.0),
         };
         // Mirror the meter into the main grid view while no fresher
         // MCU/inverter power reading exists. This used to be gated on

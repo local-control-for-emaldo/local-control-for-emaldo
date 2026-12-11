@@ -1151,10 +1151,73 @@ function renderBridgeExtras(s) {
 
 // ---------------------------------------------------------------- driver
 
+// Grid energy per quarter-hour (History page): what each settlement slot
+// bought, sold and ended at, and how the slots that aimed at zero came out.
+function gsMoney(v) {
+  const cur = converting() ? FX.currency : marketCurrency();
+  const x = converting() ? v * FX.rate : v;
+  return x.toFixed(2) + " " + cur;
+}
+function gsKwh(wh) { return (wh / 1000).toFixed(2) + " kWh"; }
+async function loadGridSlots() {
+  const table = $("gs_table");
+  if (!table) return;
+  const r = await call("/api/v1/grid/slots");
+  if (!r.ok || !r.j) { $("gs_summary").textContent = "No data from the unit."; return; }
+  const slots = r.j.slots || [];
+  const len = r.j.slot_secs || 900;
+  const nowSlot = Math.floor(Date.now() / 1000 / len) * len;
+  // Finished slots with nearly full meter coverage count in the totals.
+  const done = slots.filter((s) => s.start < nowSlot && s.secs >= 0.9 * len);
+  let netted = 0, aimed = 0, bought = 0, sold = 0, boughtCost = 0, soldValue = 0, priced = true;
+  for (const s of done) {
+    netted += Math.min(s.import_wh, s.export_wh);
+    if (s.aim_secs < 0.5 * s.secs) continue;
+    aimed++;
+    if (s.net_wh > 0) { bought += s.net_wh; boughtCost += s.net_wh / 1000 * s.buy_eur_kwh; }
+    else { sold += -s.net_wh; soldValue += -s.net_wh / 1000 * s.sell_eur_kwh; }
+    if (!s.buy_eur_kwh) priced = false;
+  }
+  let text;
+  if (!done.length) {
+    text = "No finished quarter-hour recorded yet. The table fills from now on.";
+  } else {
+    text = done.length + " finished quarter-hours recorded. Bought and sold inside the same quarter-hour: " + gsKwh(netted) + ". ";
+    text += aimed
+      ? "In " + aimed + " of them the battery followed the house; those ended with " + gsKwh(bought) + " bought"
+        + (priced && bought > 0 ? " (" + gsMoney(boughtCost) + ")" : "") + " and " + gsKwh(sold) + " sold"
+        + (priced && sold > 0 ? " (" + gsMoney(soldValue) + ")" : "") + "."
+      : "In none of them did the battery follow the house.";
+  }
+  $("gs_summary").textContent = text;
+  const rows = ["<tr><th>Quarter-hour</th><th>Bought (Wh)</th><th>Sold (Wh)</th><th>Net (Wh)</th><th>Followed the house</th><th>Measured</th></tr>"];
+  for (const s of slots.slice().reverse()) {
+    const pct = (a, b) => (b > 0 ? Math.round(100 * Math.min(1, a / b)) + " %" : "–");
+    rows.push("<tr><td>" + fmtTime(s.start) + (s.start === nowSlot ? " (running)" : "") + "</td><td>" + Math.round(s.import_wh)
+      + "</td><td>" + Math.round(s.export_wh) + "</td><td>" + (s.net_wh > 0 ? "+" : "") + Math.round(s.net_wh)
+      + "</td><td>" + pct(s.aim_secs, s.secs) + "</td><td>" + pct(s.secs, s.start === nowSlot ? Date.now() / 1000 - s.start : len) + "</td></tr>");
+  }
+  table.innerHTML = rows.join("");
+}
+// The running quarter-hour, from the live status.
+function renderGridSlotNow(st) {
+  const el = $("gs_now");
+  if (!el) return;
+  const m = (st && st.meter) || {}, pol = (st && st.policy) || {};
+  if (!m.slot_start) { el.textContent = ""; return; }
+  const left = Math.max(0, m.slot_start + 900 - Math.floor(Date.now() / 1000));
+  let text = "This quarter-hour so far: " + Math.round(m.slot_import_wh || 0) + " Wh bought, " + Math.round(m.slot_export_wh || 0)
+    + " Wh sold, net " + ((m.slot_net_wh || 0) > 0 ? "+" : "") + Math.round(m.slot_net_wh || 0) + " Wh, " + Math.floor(left / 60) + " min "
+    + (left % 60) + " s left.";
+  if (pol.slot_balance_w) text += " Balancing: " + (pol.slot_balance_w > 0 ? "+" : "") + pol.slot_balance_w + " W on the battery setpoint.";
+  el.textContent = text;
+}
+
 function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
   window.LASTSTATE = st;
+  renderGridSlotNow(st);
   if (!$("batteries").hidden) renderBatteries(st);
   const pv   = (st.pv && st.pv.power_w) || 0;
   const grid = (st.grid && st.grid.net_w) || 0;
@@ -2520,6 +2583,13 @@ function fillSettingsFields(CFG) {
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = nz(op.reserve_margin_percent, 0);
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
+  const sb = po.slot_balance || {};
+  if ($("cfg_slotbal_on")) {
+    $("cfg_slotbal_on").checked = !!sb.enabled;
+    $("cfg_slotbal_start").value = nz(sb.start_after_secs, 300);
+    $("cfg_slotbal_stop").value = nz(sb.stop_before_secs, 30);
+    $("cfg_slotbal_max").value = nz(sb.max_correction_w, 1000);
+  }
   const ep = CFG.external_pv || {};
   $("cfg_extpv_on").checked = !!ep.enabled;
   const pb = po.phase_balance || {};
@@ -2527,7 +2597,6 @@ function fillSettingsFields(CFG) {
     $("cfg_phasebal_on").checked = !!pb.enabled;
     $("cfg_phasebal_map").value = (pb.inverter_phases || [0, 1, 2]).map((p) => p + 1).join(",");
   }
-  $("cfg_extpv_on").checked = !!ep.enabled;
   $("cfg_extpv_kind").value = ep.kind || "sunspec";
   $("cfg_extpv_host").value = ep.host || "";
   $("cfg_extpv_port").value = nz(ep.port, 1502);
@@ -2704,6 +2773,14 @@ async function saveSettings() {
     enabled: $("cfg_phasebal_on") ? $("cfg_phasebal_on").checked : false,
     inverter_phases: phaseMap,
   });
+  if ($("cfg_slotbal_on")) {
+    pol.slot_balance = {
+      enabled: $("cfg_slotbal_on").checked,
+      start_after_secs: Math.min(840, Math.max(0, Math.round(n("cfg_slotbal_start", 300)))),
+      stop_before_secs: Math.min(300, Math.max(10, Math.round(n("cfg_slotbal_stop", 30)))),
+      max_correction_w: Math.min(5000, Math.max(100, Math.round(n("cfg_slotbal_max", 1000)))),
+    };
+  }
   c.policy = pol;
   c.external_pv = {
     enabled: $("cfg_extpv_on").checked,
@@ -3186,6 +3263,7 @@ function openTab(tab, navTab) {
   if (tab === "settings") { if (ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); } else { loadConfig(); loadHardLimits(); loadUpdate(); } }
   if (tab === "system") { if (ROLE === "bridge") loadSystem(); }
   if (tab === "logs") loadLogs();
+  if (tab === "history") loadGridSlots();
   if (tab === "plan") loadStatus();
   if (tab === "batteries") openBatteries();
   if (tab === "settings" && ROLE === "driver" && ACCESS === "admin") loadUsers();
@@ -3193,6 +3271,8 @@ function openTab(tab, navTab) {
   if (TREE_SECTIONS.includes(tab)) showTreePage(tab);
   lockForViewer();
 }
+
+if ($("gs-refresh")) $("gs-refresh").addEventListener("click", loadGridSlots);
 
 document.querySelectorAll("nav button, .views-tree button").forEach((b) => b.addEventListener("click", () => {
   if (b.id === "adv-toggle") { setAdv(!advOn()); TREE_SECTIONS.forEach(showTreePage); return; }

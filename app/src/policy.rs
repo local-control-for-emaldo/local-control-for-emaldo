@@ -322,6 +322,9 @@ impl Engine {
             // slot's intent and price (the reason string alone doesn't say).
             let mut opt_now: Option<(crate::optimizer::Intent, f64)> = None;
             // Sleep mode: the plan's sleep slots switch the inverters off.
+            // Whether this tick follows the house, and the within-slot
+            // balancing offset in its setpoint.
+            let mut balance;
             let mut want_sleep = false;
             if cfg.mode == "optimize" {
                 // Don't act until we have a real SOC (CAN/battery present);
@@ -362,7 +365,8 @@ impl Engine {
                         p
                     }
                 };
-                let (w, r) = current_action(&plan, &cfg, &st);
+                let (w, r, b) = current_action(&plan, &cfg, &st, now);
+                balance = b;
                 let now_i = now as i64;
                 opt_now = plan
                     .slots
@@ -376,7 +380,10 @@ impl Engine {
                 let (w, r) = match schedule_slot(&cfg, now as i64)
                     .and_then(|s| override_setpoint(&cfg, &st, s))
                 {
-                    Some((ow, or)) => (ow, or),
+                    Some((ow, or)) => {
+                        balance = Balance::default();
+                        (ow, or)
+                    }
                     None => (w, r),
                 };
                 // Sleep: only the plan's sleep slots qualify. An active
@@ -426,10 +433,12 @@ impl Engine {
                 self.telem.update(|s| s.policy.plan = plan);
             } else {
                 plan_cache = None;
-                let (w, r) = compute_setpoint(&cfg, &st);
+                let (w, r, b) = compute_setpoint_balanced(&cfg, &st, now);
+                balance = b;
                 setpoint_w = w;
                 reason = r;
             }
+            let followed_w = setpoint_w;
             // Absolute-minimum defence, applied to whatever the mode/plan
             // produced. Mode "auto" is hands-off (no writes at all); the
             // watchdog above still wins with setpoint 0.
@@ -516,7 +525,14 @@ impl Engine {
             };
             let cs = self.act.status();
             let summary = plain_summary(&cfg, &st, setpoint_w, &reason, opt_now);
+            // Anything that replaced the followed setpoint (forced charge,
+            // sleep, fuse or hard limit) ends the zero aim for this tick.
+            if recharging || boosting || reserving || want_sleep || setpoint_w != followed_w {
+                balance = Balance::default();
+            }
             self.telem.update(|s| {
+                s.policy.zero_aim = balance.aim;
+                s.policy.slot_balance_w = balance.offset_w;
                 s.policy.mode = cfg.mode.clone();
                 s.policy.planner = cfg.optimizer.planner.clone();
                 s.policy.setpoint_w = setpoint_w;
@@ -1027,21 +1043,94 @@ fn current_action(
     plan: &crate::optimizer::Plan,
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
-) -> (i32, String) {
-    let now = crate::telemetry::now_unix() as i64;
+    now: u64,
+) -> (i32, String, Balance) {
+    let now_i = now as i64;
     let cur = plan
         .slots
         .iter()
-        .find(|s| s.start <= now && s.start + 900 > now);
+        .find(|s| s.start <= now_i && s.start + 900 > now_i);
     let (w, intent) = match cur {
         Some(s) => (s.power_w as i32, s.intent),
         None => (plan.now_power_w, plan.now_intent),
     };
+    let range = zero_aim_range(intent, w, policy, st);
     let mut w = follow_house(intent, w, policy, st);
+    // Within-slot balancing, only where the slot follows the house.
+    let mut balance = Balance::default();
+    if let Some((lo, hi)) = range {
+        balance.aim = true;
+        let corrected = (w + slot_balance_w(&policy.slot_balance, &st.meter, now)).clamp(lo, hi);
+        balance.offset_w = corrected - w;
+        w = corrected;
+    }
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
+        balance = Balance::default();
     }
-    (w, plan.reason.clone())
+    (w, plan.reason.clone(), balance)
+}
+
+/// What the within-slot balancing did to a setpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Balance {
+    /// The setpoint follows the house (grid steered toward zero).
+    pub aim: bool,
+    /// Offset the balancing added, W (+ = charge more / discharge less).
+    pub offset_w: i32,
+}
+
+/// Within-slot balancing (`SlotBalanceConfig`): the setpoint offset that
+/// spreads the running slot's net grid energy over the time left in it.
+/// A positive net (bought so far) gives a negative offset: discharge more, or store
+/// less, so the slot sells the same amount back before it ends. 0 outside
+/// the window, without a fresh meter, or when the table is not on this slot.
+fn slot_balance_w(cfg: &crate::config::SlotBalanceConfig, meter: &crate::telemetry::MeterState, now: u64) -> i32 {
+    if !cfg.enabled || !meter.available || now.saturating_sub(meter.updated_at) > 30 {
+        return 0;
+    }
+    let start = crate::slotnet::slot_start(now as i64);
+    if meter.slot_start != start {
+        return 0;
+    }
+    let elapsed = now as i64 - start;
+    let left = crate::slotnet::SLOT_SECS - elapsed;
+    if elapsed < cfg.start_after_secs as i64 || left <= cfg.stop_before_secs as i64 || left <= 0 {
+        return 0;
+    }
+    let max = cfg.max_correction_w as f64;
+    let w = -meter.slot_net_wh * 3600.0 / left as f64;
+    w.clamp(-max, max).round() as i32
+}
+
+/// The setpoint range the balancing may use in a slot that follows the house
+/// (`follow_house`), or None where the slot's setpoint is not aimed at zero
+/// grid: planned charging, selling, idle, hold.
+fn zero_aim_range(
+    intent: crate::optimizer::Intent,
+    w: i32,
+    policy: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+) -> Option<(i32, i32)> {
+    use crate::optimizer::Intent;
+    match intent {
+        // Covering the house: more or less discharge, never charging.
+        Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
+            if st.battery.soc_percent <= discharge_floor(policy) {
+                return None;
+            }
+            Some((-policy.discharge_limit_w.max(0), 0))
+        }
+        Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => None,
+        // Storing the surplus: more or less charging, never discharging.
+        Intent::SelfUse => {
+            if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
+                return None;
+            }
+            Some((0, policy.charge_limit_w.max(0)))
+        }
+        _ => None,
+    }
 }
 
 /// Execute the current slot against what the house does now, not only the
@@ -1483,8 +1572,21 @@ fn action_for_slot(p: &crate::config::PolicyConfig, slot: u8, soc: f64) -> Strin
 
 /// Compute the desired battery power setpoint in watts (+ = charge).
 /// Returns (setpoint, human-readable reason).
+#[cfg(test)]
 pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> (i32, String) {
+    let (w, reason, _) = compute_setpoint_balanced(p, st, 0);
+    (w, reason)
+}
+
+/// `compute_setpoint` with the within-slot balancing applied to the
+/// cover-the-house action. `now = 0` leaves the balancing out.
+fn compute_setpoint_balanced(
+    p: &crate::config::PolicyConfig,
+    st: &crate::telemetry::State,
+    now: u64,
+) -> (i32, String, Balance) {
     let soc = st.battery.soc_percent;
+    let mut balance = Balance::default();
 
     // Resolve the effective action: override slot beats the static mode.
     let mut action = p.mode.clone();
@@ -1552,12 +1654,18 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             //   battery_power = −house = battery.power_w − grid.net_w
             let house = st.grid.net_w - st.battery.power_w;
             let want = -house.round() as i32;
-            want.clamp(-p.discharge_limit_w.max(0), p.charge_limit_w.max(0))
+            let (lo, hi) = (-p.discharge_limit_w.max(0), p.charge_limit_w.max(0));
+            let plain = want.clamp(lo, hi);
+            let offset = if now > 0 { slot_balance_w(&p.slot_balance, &st.meter, now) } else { 0 };
+            let w = (plain + offset).clamp(lo, hi);
+            balance = Balance { aim: true, offset_w: w - plain };
+            w
         }
         "idle" => 0,
         _ => 0, // auto handled by caller
     };
 
+    let before_clamps = w;
     // Reserve clamp applies to any discharge.
     if w < 0 && soc <= discharge_floor(p) {
         w = 0;
@@ -1575,7 +1683,10 @@ pub fn compute_setpoint(p: &crate::config::PolicyConfig, st: &crate::telemetry::
             w = (w + excess).min(0);
         }
     }
-    (w, format!("mode={action};{slot_note} soc={soc:.1}%"))
+    if w != before_clamps {
+        balance = Balance::default();
+    }
+    (w, format!("mode={action};{slot_note} soc={soc:.1}%"), balance)
 }
 
 fn local_hour_min() -> (u32, u32) {
@@ -1727,6 +1838,112 @@ mod tests {
         assert_eq!(compute_setpoint(&c, &s).0, -800);
         s.grid.export_w = 200.0;
         assert_eq!(compute_setpoint(&c, &s).0, -1500);
+    }
+
+    fn balance_cfg() -> crate::config::SlotBalanceConfig {
+        crate::config::SlotBalanceConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Meter state `elapsed` seconds into a slot with `net_wh` so far.
+    fn meter_in_slot(elapsed: u64, net_wh: f64) -> (crate::telemetry::MeterState, u64) {
+        // A quarter-hour boundary (divisible by 900).
+        let start = 1_800_000_000u64;
+        let now = start + elapsed;
+        let m = crate::telemetry::MeterState {
+            available: true,
+            updated_at: now,
+            slot_start: start as i64,
+            slot_net_wh: net_wh,
+            ..Default::default()
+        };
+        (m, now)
+    }
+
+    #[test]
+    fn slot_balance_spreads_the_net_over_the_time_left() {
+        let c = balance_cfg();
+        // 50 Wh bought, 7.5 min left: 400 W more discharge.
+        let (m, now) = meter_in_slot(450, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), -400);
+        // 20 Wh sold, 10 min left: 120 W less discharge.
+        let (m, now) = meter_in_slot(300, -20.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 120);
+        // Capped.
+        let (m, now) = meter_in_slot(840, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), -1000);
+        let (m, now) = meter_in_slot(840, -50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 1000);
+    }
+
+    #[test]
+    fn slot_balance_keeps_to_its_window_and_needs_fresh_data() {
+        let c = balance_cfg();
+        // Before 5 min into the slot, and in the last 30 s: nothing.
+        let (m, now) = meter_in_slot(299, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 0);
+        let (m, now) = meter_in_slot(870, 50.0);
+        assert_eq!(slot_balance_w(&c, &m, now), 0);
+        let (m, now) = meter_in_slot(869, 50.0);
+        assert_ne!(slot_balance_w(&c, &m, now), 0);
+        // Off, stale meter, or a table still on the previous slot.
+        let (m, now) = meter_in_slot(450, 50.0);
+        assert_eq!(slot_balance_w(&crate::config::SlotBalanceConfig::default(), &m, now), 0);
+        let mut stale = m.clone();
+        stale.updated_at = now - 31;
+        assert_eq!(slot_balance_w(&c, &stale, now), 0);
+        let mut old = m.clone();
+        old.slot_start -= 900;
+        assert_eq!(slot_balance_w(&c, &old, now), 0);
+        let mut gone = m.clone();
+        gone.available = false;
+        assert_eq!(slot_balance_w(&c, &gone, now), 0);
+    }
+
+    #[test]
+    fn zero_aim_only_where_the_slot_follows_the_house() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.discharge_limit_w = 3000;
+        c.charge_limit_w = 2000;
+        let s = state_with_battery(50.0);
+        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &s), Some((-3000, 0)));
+        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &c, &s), Some((0, 2000)));
+        assert_eq!(zero_aim_range(Intent::Charge, 2000, &c, &s), None);
+        assert_eq!(zero_aim_range(Intent::Idle, 0, &c, &s), None);
+        // Selling keeps the planned power; at the floor nothing discharges.
+        let mut sell = c.clone();
+        sell.optimizer.sell_from_battery = true;
+        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &sell, &s), None);
+        let low = state_with_battery(discharge_floor(&c));
+        assert_eq!(zero_aim_range(Intent::Discharge, -1200, &c, &low), None);
+        let mut routing = c.clone();
+        routing.optimizer.pv_routing = true;
+        assert_eq!(zero_aim_range(Intent::SelfUse, 0, &routing, &s), None);
+    }
+
+    #[test]
+    fn cover_the_house_mode_gets_the_slot_offset() {
+        let mut c = cfg_with("selfuse");
+        c.discharge_limit_w = 3000;
+        c.charge_limit_w = 2000;
+        c.slot_balance = balance_cfg();
+        let mut s = state_with_battery(50.0);
+        let (m, now) = meter_in_slot(450, 50.0);
+        s.meter = m;
+        s.grid.net_w = 800.0; // house 800 W, battery idle
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        assert_eq!(w, -1200);
+        assert_eq!(b, Balance { aim: true, offset_w: -400 });
+        // The discharge limit still holds.
+        s.grid.net_w = 2900.0;
+        let (w, _, b) = compute_setpoint_balanced(&c, &s, now);
+        assert_eq!(w, -3000);
+        assert_eq!(b.offset_w, -100);
+        // Without a time the plain setpoint comes back.
+        assert_eq!(compute_setpoint(&c, &s).0, -2900);
     }
 
     fn state_with_battery(soc: f64) -> State {

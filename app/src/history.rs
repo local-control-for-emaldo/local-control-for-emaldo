@@ -535,6 +535,17 @@ pub fn start(dir: PathBuf, telem: Arc<TelemStore>, retention: impl Fn() -> Reten
         .expect("spawn history sampler");
 }
 
+/// Spot price of the quarter-hour that contains `t`, EUR/kWh (0 when the
+/// price list does not cover it).
+pub fn spot_now(st: &crate::telemetry::State, t: i64) -> f64 {
+    st.prices
+        .next_slots
+        .iter()
+        .find(|s| s.start as i64 <= t && t < s.start as i64 + 900)
+        .map(|s| s.eur_kwh)
+        .unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

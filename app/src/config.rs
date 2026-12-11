@@ -431,6 +431,45 @@ pub struct PolicyConfig {
     /// `PhaseBalanceConfig`, phasebal.rs).
     #[serde(default)]
     pub phase_balance: PhaseBalanceConfig,
+    /// End each settlement slot near zero at the grid meter (see
+    /// `SlotBalanceConfig`).
+    #[serde(default)]
+    pub slot_balance: SlotBalanceConfig,
+}
+
+/// Within-slot balancing. Where import and export inside one settlement
+/// period (quarter-hour) are netted on the bill, only the net of the slot
+/// costs anything. While the policy steers the grid toward zero (covering the
+/// house, or storing the PV surplus), a load step is imported for the few
+/// seconds the battery needs to follow, and that import stays on the bill
+/// unless the same slot exports as much. With this on, the setpoint gets a
+/// small offset that spreads the slot's net energy so far over the time left
+/// in it: `-net_wh / hours_left`, limited to `max_correction_w`. It acts
+/// from `start_after_secs` into the slot (early errors often cancel by
+/// themselves) until `stop_before_secs` before its end (the grid company's
+/// meter clock is not ours, and the divisor gets small). Off by default:
+/// it only pays where the settlement nets per quarter-hour.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SlotBalanceConfig {
+    pub enabled: bool,
+    /// Seconds into the slot before the correction starts.
+    pub start_after_secs: u32,
+    /// Seconds before the end of the slot at which it stops.
+    pub stop_before_secs: u32,
+    /// Largest offset added to the setpoint, W (either direction).
+    pub max_correction_w: u32,
+}
+
+impl Default for SlotBalanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_after_secs: 300,
+            stop_before_secs: 30,
+            max_correction_w: 1000,
+        }
+    }
 }
 
 /// Per-phase split of the setpoint (phasebal.rs). Off by default: the three
@@ -892,6 +931,7 @@ impl Default for PolicyConfig {
             ev: EvChargerConfig::default(),
             derate: DerateConfig::default(),
             phase_balance: PhaseBalanceConfig::default(),
+            slot_balance: SlotBalanceConfig::default(),
         }
     }
 }

@@ -610,6 +610,21 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <!-- ------------------------------------------------------------ history -->
 <section id="history" hidden>
   <div class="card">
+    <h2>Grid per quarter-hour · last 48 hours</h2>
+    <p class="small" id="gs_now"></p>
+    <p class="small" id="gs_summary">Loading…</p>
+    <p class="muted small">Energy bought and sold inside each quarter-hour, measured at the grid meter
+      with the three phases added up. Where the bill nets bought against sold inside the
+      quarter-hour, only “Net” costs or earns anything. “Followed the house” is the share of the
+      quarter-hour in which the battery was covering the house or storing the solar surplus,
+      so the aim was zero at the meter; what such a quarter-hour still ends with is what
+      Settings → “End each quarter-hour at zero” works on.</p>
+    <button id="gs-refresh" class="ghost">Refresh</button>
+    <div style="max-height:420px; overflow:auto; margin-top:8px">
+      <table id="gs_table"></table>
+    </div>
+  </div>
+  <div class="card">
     <h2>History · recorded data</h2>
     <div class="legend small">
       <span><i style="background:var(--battery)"></i>SOC</span>
@@ -942,6 +957,16 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label>Meter phase of inverter 1 / 2 / 3</label><input id="cfg_phasebal_map" type="text" value="1,2,3" title="Which grid-meter phase (1 = L1, 2 = L2, 3 = L3) each inverter feeds, in the order of the inverter ports. If the phases drift apart instead of levelling out after switching this on, the order is wrong."></div>
     </div>
     <p class="muted small" id="phasebal_status"></p>
+    </div>
+    <div data-node="Energy|Quarter-hour balance">
+    <h3>End each quarter-hour at zero</h3>
+    <div class="row">
+      <div><label><input id="cfg_slotbal_on" type="checkbox"> Balance the grid inside each quarter-hour</label>
+        <span class="muted small">— while the battery covers the house or stores the solar surplus, what was bought earlier in the quarter-hour is sold back before it ends (and the other way round), so the quarter-hour ends near zero at the meter. Only useful where the bill nets bought against sold per quarter-hour. Needs the grid meter. History shows the result.</span></div>
+      <div><label>Start after (s into the quarter-hour)</label><input id="cfg_slotbal_start" type="number" min="0" max="840" step="10" value="300" title="Nothing is corrected before this point: early differences often cancel by themselves."></div>
+      <div><label>Stop before the end (s)</label><input id="cfg_slotbal_stop" type="number" min="10" max="300" step="5" value="30" title="The grid company's meter clock is not exactly the unit's clock, so the last seconds are left alone."></div>
+      <div><label>Largest correction (W)</label><input id="cfg_slotbal_max" type="number" min="100" max="5000" step="100" value="1000" title="The most the battery power is moved away from what the house needs right now."></div>
+    </div>
     </div>
     <div data-node="Connections|MQTT / Home Assistant">
     <h3>MQTT / Home Assistant</h3>

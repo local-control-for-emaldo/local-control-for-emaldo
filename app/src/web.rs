@@ -291,6 +291,36 @@ impl WebServer {
             }
             ("POST", "/api/v1/login") => self.handle_login(stream, &body, secure),
             ("POST", "/api/v1/setup") => self.handle_setup(stream, &body),
+            ("GET", "/api/v1/grid/slots") => {
+                // Grid energy per settlement slot (quarter-hour), last 48 h,
+                // with the buying and selling price of each slot so the page
+                // can put a value on what a slot ended away from zero.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let tariff = self.cfg.get().policy.optimizer.tariff;
+                let slots: Vec<_> = crate::slotnet::snapshot()
+                    .into_iter()
+                    .map(|s| {
+                        let hour = crate::policy::local_hour(s.start);
+                        serde_json::json!({
+                            "start": s.start,
+                            "import_wh": s.import_wh,
+                            "export_wh": s.export_wh,
+                            "net_wh": s.net_wh(),
+                            "secs": s.secs,
+                            "aim_secs": s.aim_secs,
+                            "buy_eur_kwh": if s.spot != 0.0 { tariff.import_price_at(s.spot, Some(hour)) } else { 0.0 },
+                            "sell_eur_kwh": if s.spot != 0.0 { tariff.export_price(s.spot) } else { 0.0 },
+                        })
+                    })
+                    .collect();
+                let _ = respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({ "slot_secs": crate::slotnet::SLOT_SECS, "slots": slots }),
+                );
+            }
             ("GET", "/api/v1/schedule") => {
                 if !self.check_auth(stream, &headers) {
                     return;

@@ -56,6 +56,7 @@ mod panel;
 mod phasebal;
 mod poll;
 mod prices;
+mod slotnet;
 mod solar;
 mod solarcal;
 mod timectl;

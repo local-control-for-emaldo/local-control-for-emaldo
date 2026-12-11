@@ -113,6 +113,14 @@ pub struct PolicyInfo {
     /// (they sum to `setpoint_w`). Empty with the equal split.
     #[serde(default)]
     pub phase_setpoints_w: Vec<i32>,
+    /// The policy is steering the grid toward zero right now (covering the
+    /// house or storing the PV surplus). The slot table counts these seconds.
+    #[serde(default)]
+    pub zero_aim: bool,
+    /// Within-slot balancing offset in the current setpoint, W (+ = charge
+    /// more / discharge less). 0 when off or outside its window.
+    #[serde(default)]
+    pub slot_balance_w: i32,
     pub mode: String,
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,
@@ -278,6 +286,17 @@ pub struct MeterState {
     pub current_a: [f64; 3],
     /// Active power per phase, W (+ = import).
     pub power_w: [i32; 3],
+    /// The running settlement slot (quarter-hour): start (unix seconds, 0
+    /// while unknown) and the energy so far.
+    #[serde(default)]
+    pub slot_start: i64,
+    #[serde(default)]
+    pub slot_import_wh: f64,
+    #[serde(default)]
+    pub slot_export_wh: f64,
+    /// import - export of the running slot: what it would settle as now.
+    #[serde(default)]
+    pub slot_net_wh: f64,
     /// Grid import/export at the meter, W.
     pub import_w: f64,
     pub export_w: f64,
@@ -441,6 +460,12 @@ impl Store {
 
     pub fn current(&self) -> State {
         self.inner.lock().unwrap().state.clone()
+    }
+
+    /// Read the state in place. Callers on the meter's sample path use this
+    /// instead of `current()`, which clones the whole state every sample.
+    pub fn with_state<T>(&self, f: impl FnOnce(&State) -> T) -> T {
+        f(&self.inner.lock().unwrap().state)
     }
 
     /// Buffered(1) subscription; the channel disconnects when the receiver
