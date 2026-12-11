@@ -2,6 +2,15 @@
 
 Dated entries, newest first.
 
+## v0.16.2 — 2026-12-12
+
+- **Simple sells against what the stored energy cost.** The sell price is the
+  average cost per kWh stored (grid price and wear per kWh taken in; PV surplus
+  free), divided by the one-way efficiency, plus wear and the minimum spread.
+  Before, it was set from the day's cheapest charge level, so an expensive day
+  never discharged. Energy already in the battery at the start is priced at the
+  plan's cheapest level. Charging is unchanged.
+
 ## v0.16.1 — 2026-12-11
 
 - **Grid current on the overview is the meter's measured current.** The phase

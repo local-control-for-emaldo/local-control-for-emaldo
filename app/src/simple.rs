@@ -5,9 +5,10 @@
 // for those who want the battery charged, for example as backup power, more
 // than they want the last cent of arbitrage.
 //
-//   low      = price of the dearest of the cheapest quarter-hours needed to
-//              fill the battery, within a day (never above the cheapest 30 %)
-//   use from = (low + wear) / round-trip efficiency + wear + minimum spread
+//   low      = per day: price of the dearest of the cheapest quarter-hours needed
+//              to fill the battery (never above that day's cheapest 30 %)
+//   use from = from the lowest "low" in the whole horizon:
+//              (low + wear) / round-trip efficiency + wear + minimum spread
 //
 // Charging does not depend on a profitable use being in sight. The floor, the
 // fuse guard and the hard limits apply as for every planner.
@@ -38,18 +39,41 @@ struct Levels {
     high: f64,
 }
 
-/// The price levels for one day's `prices`, with `slots_to_fill` quarter-hours
-/// needed to charge from the floor to full.
-fn levels(prices: &[f64], slots_to_fill: usize, input: &api::PlannerInput) -> Levels {
+/// The charge level for one day's `prices`: the price of the last quarter-hour
+/// needed to charge from the floor to full, never above the day's cheapest 30 %.
+fn low_level(prices: &[f64], slots_to_fill: usize) -> f64 {
     let mut sorted = prices.to_vec();
     sorted.sort_by(f64::total_cmp);
     let last = sorted.len() - 1;
     let cheap_share = sorted[last * LOW_SHARE_PERCENT / 100];
-    let low = sorted[slots_to_fill.clamp(1, sorted.len()) - 1].min(cheap_share);
+    sorted[slots_to_fill.clamp(1, sorted.len()) - 1].min(cheap_share)
+}
+
+/// Buying price from which to discharge, when the battery was charged at `low`.
+/// Round-trip losses and wear are paid on the charge, so they are added to the
+/// price that has to be beaten, together with the minimum spread.
+fn use_from(low: f64, input: &api::PlannerInput) -> f64 {
     let wear = input.wear_eur_per_kwh.max(0.0);
     let efficiency = input.round_trip_eff.clamp(0.5, 1.0);
-    let high = (low + wear) / efficiency + wear + input.min_spread.max(0.0);
-    Levels { low, high }
+    (low + wear) / efficiency + wear + input.min_spread.max(0.0)
+}
+
+/// Price a sale must beat when the stored energy has cost `average` per kWh stored.
+/// That average already holds the charging loss and wear; the discharge loss and
+/// the discharge wear and minimum spread are added here.
+fn sell_from(average: f64, input: &api::PlannerInput) -> f64 {
+    let wear = input.wear_eur_per_kwh.max(0.0);
+    let one_way = input.round_trip_eff.clamp(0.5, 1.0).sqrt();
+    average / one_way + wear + input.min_spread.max(0.0)
+}
+
+/// The cost left after removing `removed_wh` from a battery holding `stored_wh`,
+/// worth `cost` EUR. Energy leaves at the average price, so the average stays put.
+fn withdraw(stored_wh: f64, cost: f64, removed_wh: f64) -> f64 {
+    if stored_wh <= 0.0 || removed_wh <= 0.0 {
+        return cost;
+    }
+    cost * (1.0 - (removed_wh / stored_wh).clamp(0.0, 1.0))
 }
 
 /// Highest buying price at which to charge with `stored` Wh in the battery.
@@ -113,30 +137,57 @@ impl api::Planner for SimplePlanner {
         let slots_to_fill =
             ((full_wh - floor_wh) / one_way / (input.charge_limit_w * slot_h)).ceil() as usize;
 
-        // One set of levels per day ahead, so tomorrow is judged on its own.
+        // Charging is judged per day ahead: tomorrow is charged in tomorrow's cheap hours.
+        // The use price is not per day. If it were, an expensive day's own cheap hours
+        // would set the bar, and its peak could never clear it (12 Dec: the cheapest
+        // 30 % were 0.285 EUR/kWh, the peak 0.358, so nothing was discharged).
         let first = future[0].0;
         let day_of = |start: i64| (start - first) / DAY_SECS;
-        let mut by_day: Vec<Levels> = Vec::new();
+        let mut lows: Vec<f64> = Vec::new();
         for day in future.chunk_by(|a, b| day_of(a.0) == day_of(b.0)) {
             let prices: Vec<f64> = day.iter().map(|&(_, p)| p).collect();
             // A few hours at the end of the horizon say nothing about "low".
             let short = day.len() < (DAY_SECS / input.slot_secs / 2) as usize;
-            let level = match by_day.last() {
+            let low = match lows.last() {
                 Some(&previous) if short => previous,
-                _ => levels(&prices, slots_to_fill, input),
+                _ => low_level(&prices, slots_to_fill),
             };
-            by_day.resize(day_of(day[0].0) as usize + 1, level);
+            lows.resize(day_of(day[0].0) as usize + 1, low);
         }
+        // Each day's charge level, with the use price that goes with it (used for
+        // the charge tolerance only; selling is decided from the stored energy's cost).
+        let by_day: Vec<Levels> = lows
+            .iter()
+            .map(|&low| Levels { low, high: use_from(low, input).max(low) })
+            .collect();
+        // Energy already in the battery is assumed to have cost the cheapest charge
+        // level of the plan: its real price is not known.
+        let horizon_low = lows.iter().copied().fold(f64::INFINITY, f64::min);
+        let wear = input.wear_eur_per_kwh.max(0.0);
+        let one_way = input.round_trip_eff.clamp(0.5, 1.0).sqrt();
 
         let mut stored = (input.capacity_wh * input.soc / 100.0).max(0.0);
+        // EUR paid for the stored energy, grid price plus wear per kWh taken in. Its
+        // average per kWh stored is the price a sale has to beat. PV surplus is free.
+        let mut stored_cost = stored / 1000.0 * (horizon_low + wear) / one_way;
         let mut slots = Vec::with_capacity(future.len());
+        let mut now_average = horizon_low;
+        let mut now_breakeven = 0.0;
         for &(start, price) in &future {
             let level = by_day[day_of(start) as usize];
             let pv = value_at(&input.pv, start, 0.0).max(0.0);
             let load = value_at(&input.load, start, input.load_now_w).max(0.0);
+            let before_drain = stored;
             stored = (stored - input.self_consumption_w.max(0.0) * slot_h).max(stored.min(floor_wh));
+            stored_cost = withdraw(before_drain, stored_cost, before_drain - stored);
             let room_w = (full_wh - stored).max(0.0) / one_way / slot_h;
             let available_w = (stored - floor_wh).max(0.0) * one_way / slot_h;
+            let average = if stored > 0.0 { stored_cost / (stored / 1000.0) } else { horizon_low };
+            let breakeven = sell_from(average, input);
+            if slots.is_empty() {
+                now_average = average;
+                now_breakeven = breakeven;
+            }
 
             let mut intent = Intent::Idle;
             let mut power = 0.0;
@@ -150,7 +201,7 @@ impl api::Planner for SimplePlanner {
             } else if pv > load && room_w >= MIN_ACTION_W {
                 intent = Intent::SelfUse;
                 power = (pv - load).min(input.charge_limit_w).min(room_w);
-            } else if price >= level.high && !input.ev_slots.contains(&start) {
+            } else if price >= breakeven && !input.ev_slots.contains(&start) {
                 let wanted = if input.sell_from_battery {
                     input.discharge_limit_w
                 } else {
@@ -162,11 +213,17 @@ impl api::Planner for SimplePlanner {
                     power = -out;
                 }
             }
+            let before_flow = stored;
             stored += if power > 0.0 {
                 power * slot_h * one_way
             } else {
                 power * slot_h / one_way
             };
+            if intent == Intent::Charge {
+                stored_cost += power * slot_h / 1000.0 * (price + wear);
+            } else if power < 0.0 {
+                stored_cost = withdraw(before_flow, stored_cost, before_flow - stored);
+            }
             slots.push(PlanSlot {
                 start,
                 price,
@@ -184,8 +241,8 @@ impl api::Planner for SimplePlanner {
             now_power_w: now.power_w as i32,
             now_intent: now.intent,
             reason: format!(
-                "simple: charge at or below {:.3} EUR/kWh, use from {:.3} EUR/kWh; now {:.3} EUR/kWh, soc={:.0}%",
-                today.low, today.high, now.price, input.soc
+                "simple: charge at or below {:.3} EUR/kWh; stored energy averages {:.3}, sells from {:.3} EUR/kWh; now {:.3} EUR/kWh, soc={:.0}%",
+                today.low, now_average, now_breakeven, now.price, input.soc
             ),
             est_saving_eur: 0.0,
             slots,
@@ -229,6 +286,37 @@ mod tests {
         assert_eq!(plan.now_power_w, 2000);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Idle), "0.31 is neither low nor high");
         assert_eq!(intents(&plan, 2)[0], Intent::Discharge);
+    }
+
+    #[test]
+    fn an_expensive_day_discharges_at_its_peak_when_charged_on_the_cheaper_day() {
+        // Day 0 is cheap, day 1 is expensive all day. Day 1's own use price would be
+        // about 0.372, above its 0.358 peak; from day 0's level (0.23) it is about 0.31.
+        let mut two_days = input([0.23, 0.26, 0.27], 80.0);
+        two_days.prices.extend((96..192i64).map(|k| {
+            let price = [0.285, 0.31, 0.358][(k as usize - 96) / 32];
+            (k * 900, price, price)
+        }));
+        let plan = SimplePlanner.plan(&two_days).unwrap();
+        let peak_day_one = &plan.slots[96 + 64..192];
+        assert!(
+            peak_day_one.iter().any(|s| s.intent == Intent::Discharge),
+            "the 0.358 peak must be used when the battery was filled on day 0"
+        );
+    }
+
+    #[test]
+    fn stored_energy_is_sold_only_above_what_it_cost() {
+        // Charged at 0.30 on day 0, so selling needs about 0.377 (not the 0.30 low).
+        let mut two_days = input([0.30, 0.30, 0.30], 15.0);
+        two_days.prices.extend((96..192i64).map(|k| {
+            let price = [0.31, 0.33, 0.40][(k as usize - 96) / 32];
+            (k * 900, price, price)
+        }));
+        let plan = SimplePlanner.plan(&two_days).unwrap();
+        let day_one = &plan.slots[96..192];
+        assert!(!day_one[..64].iter().any(|s| s.intent == Intent::Discharge), "0.31 and 0.33 lose money");
+        assert!(day_one[64..].iter().any(|s| s.intent == Intent::Discharge), "0.40 clears the cost");
     }
 
     #[test]
