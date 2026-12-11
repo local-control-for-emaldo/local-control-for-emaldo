@@ -42,6 +42,14 @@ impl Bus {
         *self.ports.lock().unwrap() = ports.into_iter().map(Some).collect();
     }
 
+    /// Add one more port after the others (a port that was silent when the
+    /// bus was attached and answers now). Returns the number of ports held.
+    pub fn attach_more(&self, port: SerialPort) -> usize {
+        let mut guard = self.ports.lock().unwrap();
+        guard.push(Some(port));
+        guard.len()
+    }
+
     pub fn detach(&self) {
         self.ports.lock().unwrap().clear();
     }

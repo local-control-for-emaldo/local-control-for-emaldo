@@ -46,6 +46,9 @@ pub struct Poller {
     mcu_started: std::sync::atomic::AtomicBool,
 }
 
+/// How often a port that was silent at connect time is probed again.
+const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+
 impl Poller {
     pub fn new(cfg: Arc<ConfigStore>, telem: Arc<TelemStore>, bus: Arc<Bus>) -> Arc<Poller> {
         let (tx, rx) = channel();
@@ -134,55 +137,14 @@ impl Poller {
             let mut opened: Vec<SerialPort> = Vec::new();
             let mut dead: Vec<String> = Vec::new();
             for path in &port_list {
-                match SerialPort::open(path, cfg.hardware.serial_baud) {
-                    Ok(mut port) => {
-                        let probe = crate::modbus::read_registers(
-                            &mut port,
-                            crate::modbus::FC_READ_HOLDING,
-                            cfg.hardware.inverter_slave_id,
-                            0x0FD8,
-                            6,
-                            Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
-                        );
-                        let alive = match &probe {
-                            Ok(_) => true,
-                            Err(crate::modbus::ModbusError::Exception(_)) => {
-                                me.telem.add_event(
-                                    "info",
-                                    "hermes",
-                                    format!("probe {path}: slave answered with an exception"),
-                                );
-                                true
-                            }
-                            _ => false,
-                        };
-                        if alive {
-                            opened.push(port);
-                        } else {
-                            // Say why: open failure and a silent read look the
-                            // same in the summary line.
-                            let why = probe
-                                .err()
-                                .map(|e| e.to_string())
-                                .unwrap_or_else(|| "no Modbus answer".into());
-                            me.telem.add_event(
-                                "warn",
-                                "hermes",
-                                format!("probe {path}: opened, {why}"),
-                            );
-                            dead.push(path.clone());
-                        }
-                    }
-                    Err(e) => {
-                        me.telem.add_event("warn", "hermes", format!("probe {path}: {e}"));
+                match me.probe_port(path, &cfg) {
+                    Ok(port) => opened.push(port),
+                    Err(why) => {
+                        // Say why: open failure and a silent read look the
+                        // same in the summary line.
+                        me.telem
+                            .add_event("warn", "hermes", format!("probe {path}: {why}"));
                         dead.push(path.clone());
-                        if opened.is_empty() {
-                            me.telem.add_event(
-                                "warn",
-                                "hermes",
-                                format!("serial open {path}: {e} (retrying in 30s)"),
-                            );
-                        }
                     }
                 }
             }
@@ -217,7 +179,7 @@ impl Poller {
             if cfg.hardware.mcu_protocol {
                 me.poll_mcu_tick(&rx);
             }
-            if let Err(e) = me.poll_loop(&rx) {
+            if let Err(e) = me.poll_loop(&rx, dead) {
                 me.telem
                     .add_event("warn", "hermes", format!("serial lost: {e} (reconnecting)"));
             }
@@ -624,9 +586,58 @@ impl Poller {
         });
     }
 
-    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>) -> Result<(), String> {
+    /// Open one inverter port and check that a Modbus slave answers on it.
+    /// The handle that was probed is the one returned (see the note on the
+    /// CH9344 in `run`); a port that stays silent is closed again.
+    fn probe_port(&self, path: &str, cfg: &crate::config::Config) -> Result<SerialPort, String> {
+        let mut port =
+            SerialPort::open(path, cfg.hardware.serial_baud).map_err(|e| e.to_string())?;
+        match crate::modbus::read_registers(
+            &mut port,
+            crate::modbus::FC_READ_HOLDING,
+            cfg.hardware.inverter_slave_id,
+            0x0FD8,
+            6,
+            Duration::from_millis(cfg.control.inverter_timeout_ms.max(400)),
+        ) {
+            Ok(_) => Ok(port),
+            Err(crate::modbus::ModbusError::Exception(_)) => {
+                self.telem.add_event(
+                    "info",
+                    "hermes",
+                    format!("probe {path}: slave answered with an exception"),
+                );
+                Ok(port)
+            }
+            Err(e) => Err(format!("opened, {e}")),
+        }
+    }
+
+    /// Ports that were silent when the bus was attached are tried again here.
+    /// An inverter that is switched off (sleep) does not answer Modbus, so a
+    /// driver started while the unit sleeps may find only some of the ports;
+    /// without this the missing inverters stayed off the bus until the next
+    /// restart and every setpoint reached only the ones found at start.
+    fn poll_loop(&self, rx: &std::sync::mpsc::Receiver<Cmd>, mut silent: Vec<String>) -> Result<(), String> {
         let interval = Duration::from_secs(self.cfg.get().hardware.poll_interval_secs.max(1));
+        let mut next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
         loop {
+            if !silent.is_empty() && std::time::Instant::now() >= next_reprobe {
+                next_reprobe = std::time::Instant::now() + REPROBE_INTERVAL;
+                let cfg = self.cfg.get();
+                silent.retain(|path| match self.probe_port(path, &cfg) {
+                    Ok(port) => {
+                        let n = self.bus.attach_more(port);
+                        self.telem.add_event(
+                            "info",
+                            "hermes",
+                            format!("serial {path} answers now: attached, {n} port(s)"),
+                        );
+                        false
+                    }
+                    Err(_) => true,
+                });
+            }
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Cmd::WalkSlaves(ids) => self.do_walk(&ids),
