@@ -24,6 +24,8 @@ static APP_JS: &str = include_str!("web/app.js");
 static MANIFEST: &[u8] = include_bytes!("../static/manifest.webmanifest");
 static SW_JS: &[u8] = include_bytes!("../static/sw.js");
 static ICON_SVG: &[u8] = include_bytes!("../static/icon.svg");
+/// Swedish and Finnish grid companies (scripts/grid_companies.py).
+static GRID_COMPANIES: &[u8] = include_bytes!("../static/grid_companies.json");
 
 /// Command handler shared by the REST API and MQTT cmd topics.
 pub type CmdHandler =
@@ -256,6 +258,9 @@ impl WebServer {
             }
             ("GET", "/app.js") => {
                 let _ = respond(stream, 200, "application/javascript", APP_JS.as_bytes());
+            }
+            ("GET", "/grid_companies.json") => {
+                let _ = respond(stream, 200, "application/json", GRID_COMPANIES);
             }
             ("GET", "/manifest.webmanifest") | ("GET", "/manifest.json") => {
                 let _ = respond(stream, 200, "application/manifest+json", MANIFEST);
@@ -678,6 +683,37 @@ impl WebServer {
                     }
                 }
             }
+            ("GET", "/api/v1/tariff/dk/owners") => {
+                // The netselskab names the tariff fetch needs exactly, for a
+                // pick list. One upstream request, kept for a day.
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                static OWNERS: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+                let now = crate::telemetry::now_unix();
+                let cached = OWNERS.lock().unwrap().clone().filter(|(at, _)| now < at + 86_400);
+                let list = match cached {
+                    Some((_, v)) => Ok(v),
+                    None => {
+                        if let Err(wait) = self.allow_ext_call("eds_list", Duration::from_secs(60)) {
+                            let _ = respond(stream, 429, "application/json",
+                                format!(r#"{{"ok":false,"error":"rate limited","retry_after":{wait}}}"#).as_bytes());
+                            return;
+                        }
+                        let since = crate::timectl::date_string(now as i64 - 730 * 86_400, 0);
+                        crate::eds::owners(&since)
+                    }
+                };
+                match list {
+                    Ok(v) => {
+                        *OWNERS.lock().unwrap() = Some((now, v.clone()));
+                        let _ = respond_json(stream, 200, &serde_json::json!({ "ok": true, "owners": v }));
+                    }
+                    Err(e) => {
+                        let _ = respond_json(stream, 502, &serde_json::json!({ "ok": false, "error": e }));
+                    }
+                }
+            }
             ("POST", "/api/v1/tariff/dk") => {
                 // Fetch the DK grid tariff (Energi Data Service, keyless) for
                 // a netselskab and store its hourly profile in the tariff
@@ -711,6 +747,7 @@ impl WebServer {
                     Ok(Some(t)) => {
                         let mut cfg = self.cfg.get();
                         cfg.policy.optimizer.tariff.hourly_grid_eur = t.eur_kwh.to_vec();
+                        cfg.policy.optimizer.tariff.grid_company = t.owner.clone();
                         cfg.policy.optimizer.tariff.enabled = true;
                         if let Err(e) = self.cfg.save(&cfg) {
                             let _ = respond(stream, 500, "application/json",

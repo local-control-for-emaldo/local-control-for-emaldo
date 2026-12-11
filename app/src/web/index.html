@@ -226,6 +226,13 @@ header nav button.on { background:var(--acc); color:var(--on-acc); font-weight:7
 .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:var(--glass3); }
 .badge.ok { background:var(--ok-bg); color:var(--acc2); }
 .badge.warn { background:var(--bad-bg); color:var(--bad-fg); }
+/* Our own pick list under a field (the browser's datalist popup is easy to miss). */
+.picklist { position:absolute; z-index:50; max-height:260px; overflow-y:auto; background:#0d1117; border:1px solid #30363d;
+  border-radius:6px; box-shadow:0 8px 24px #0009; font-size:13px; }
+.picklist div { padding:6px 10px; cursor:pointer; white-space:nowrap; }
+.picklist div.on, .picklist div:hover { background:#1f6feb33; }
+.picklist .none { color:var(--mut); cursor:default; }
+.advice { border-left:4px solid #f0b429; background:#f0b42914; padding:10px 14px; border-radius:6px; margin:8px 0 12px; font-size:13px; line-height:1.5; }
 
 /* Advanced mode: technical panes stay hidden until the operator opts in. */
 body:not(.adv) [data-adv] { display:none !important; }
@@ -847,8 +854,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
     <div data-node="Energy|Tariffs">
     <h3>Tariffs (buy / sell prices)</h3>
-    <p class="muted small">Denmark: fetch your netselskab's real hourly grid tariff below.
-      Sweden / Finland: there is no open national grid-tariff feed — enter your flat values by hand (rough presets only pre-fill).</p>
+    <p class="muted small">Denmark: pick your grid company (netselskab) below and fetch its real hourly tariff.
+      Sweden / Finland: there is no open grid-tariff feed. Pick your grid company from the regulator's list (for Sweden
+      it shows the company's transfer fee) and enter the flat values by hand (presets only pre-fill).</p>
     <div class="row">
       <div><label>Tariff model</label><select id="cfg_tariff_enabled"><option value="true">on</option><option value="false">off</option></select></div>
       <div><label>Preset</label><select id="cfg_tariff_preset">
@@ -860,9 +868,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label>Export fee (EUR/kWh)</label><input id="cfg_tariff_export_fee" type="number" step="0.001"></div>
       <div><label>Export floor (EUR/kWh)</label><input id="cfg_tariff_export_floor" type="number" step="0.001"></div>
     </div>
-    <div class="row" id="eds_row" data-dk data-admin>
-      <div><label>DK netselskab (exact name)</label><input id="eds_owner" placeholder="TREFOR El-net Øst A/S"></div>
-      <button id="eds-fetch" class="ghost">Fetch DK grid tariff</button>
+    <div class="row" id="eds_row" data-admin>
+      <div><label>Grid company</label><input id="cfg_grid_company" autocomplete="off" placeholder="as on your bill — click to pick"></div>
+      <button id="eds-fetch" class="ghost">Fetch hourly tariff</button>
     </div>
     <p class="muted small" id="eds_msg"></p>
     </div>

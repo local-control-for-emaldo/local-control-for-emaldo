@@ -2635,6 +2635,7 @@ function fillSettingsFields(CFG) {
   $("cfg_tariff_hourly_extra").value = nz(tf.hourly_extra_eur_kwh, 0);
   $("cfg_tariff_vat").value = nz(tf.vat_rate, 0);
   $("cfg_tariff_vat_import").checked = tf.vat_on_import !== false;
+  if ($("cfg_grid_company")) $("cfg_grid_company").value = tf.grid_company || "";
   $("cfg_tariff_export_fee").value = nz(tf.export_fee_eur_kwh, 0);
   $("cfg_tariff_export_floor").value = nz(tf.export_floor_eur_kwh, 0);
   PLANNER_VALUES = JSON.parse(JSON.stringify(op.planner_settings || {}));
@@ -2677,6 +2678,124 @@ function fillSettingsFields(CFG) {
   setAmpInput("p_discharge", nz(po.discharge_limit_w, 0));
   updateKrHints();
   lockForViewer();
+}
+
+// Grid companies offered as suggestions for the area's country; any other
+// name may be typed. Denmark: the owners in Energi Data Service (fetched
+// once). Sweden and Finland: the regulators' lists built into the app
+// (Ei with each area's transfer fee; Energiavirasto names only).
+let OWNERS = null;
+let NORDIC = null;
+let OWNER_NAMES = [];
+async function loadOwners(area) {
+  const country = (area || "").slice(0, 2).toUpperCase();
+  let names = [];
+  if (country === "DK") {
+    if (!OWNERS) {
+      const r = await call("/api/v1/tariff/dk/owners");
+      if (r.ok && r.j && Array.isArray(r.j.owners)) OWNERS = r.j.owners;
+      else return null;
+    }
+    names = OWNERS;
+  } else if (country === "SE" || country === "FI") {
+    if (!NORDIC) {
+      try { NORDIC = await (await fetch("/grid_companies.json")).json(); } catch (e) { return null; }
+    }
+    names = (NORDIC[country.toLowerCase()] || { companies: [] }).companies.map((c) => c.name);
+  }
+  OWNER_NAMES = names;
+  return names;
+}
+
+// Sweden: Ei's per-kWh transfer fee for a listed area, and the markup it
+// makes with the energy tax (36 öre in 2026) and a typical retailer margin
+// (5 öre), all excl. VAT, as in the Swedish preset.
+const SE_TAX_AND_RETAIL_ORE = 41;
+function seCompany(name) {
+  return NORDIC && NORDIC.se ? NORDIC.se.companies.find((c) => c.name === (name || "").trim()) : null;
+}
+function seMarkupText(c) {
+  const total = c.ore_kwh + SE_TAX_AND_RETAIL_ORE;
+  return "transfer fee " + c.ore_kwh + " öre/kWh (" + c.year + ", Ei) + energy tax 36 + retailer about 5 = "
+    + total.toFixed(1) + " öre/kWh excl. VAT";
+}
+// A drop-down of names under a text field: all of them on click, narrowed
+// while typing; any other name may still be typed.
+function attachPickList(input, names) {
+  let box = null, on = -1;
+  const close = () => { if (box) box.remove(); box = null; on = -1; };
+  const choose = (name) => {
+    input.value = name;
+    close();
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const open = () => {
+    const all = names();
+    const q = input.value.trim().toLowerCase();
+    const exact = all.some((n) => n.toLowerCase() === q);
+    const shown = !q || exact ? all : all.filter((n) => n.toLowerCase().includes(q));
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "picklist";
+      document.body.appendChild(box);
+    }
+    const r = input.getBoundingClientRect();
+    box.style.left = (r.left + window.scrollX) + "px";
+    box.style.top = (r.bottom + window.scrollY + 2) + "px";
+    box.style.minWidth = r.width + "px";
+    box.textContent = "";
+    if (!all.length) {
+      const d = document.createElement("div");
+      d.className = "none";
+      d.textContent = "No list here (yet): type the name as on your bill.";
+      box.appendChild(d);
+    }
+    for (const n of shown) {
+      const d = document.createElement("div");
+      d.textContent = n;
+      if (n.toLowerCase() === q) d.className = "on";
+      d.addEventListener("mousedown", (e) => { e.preventDefault(); choose(n); });
+      box.appendChild(d);
+    }
+    on = -1;
+    const cur = box.querySelector(".on");
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  };
+  input.addEventListener("focus", open);
+  input.addEventListener("click", () => { if (!box) open(); });
+  input.addEventListener("input", (e) => { if (e.isTrusted) open(); });
+  input.addEventListener("blur", close);
+  input.addEventListener("keydown", (e) => {
+    if (!box) { if (e.key === "ArrowDown") open(); return; }
+    const items = [...box.querySelectorAll("div:not(.none)")];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      on = Math.max(0, Math.min(items.length - 1, on + (e.key === "ArrowDown" ? 1 : -1)));
+      items.forEach((d, i) => d.classList.toggle("on", i === on));
+      if (items[on]) items[on].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && items[on]) {
+      e.preventDefault();
+      choose(items[on].textContent);
+    } else if (e.key === "Escape") {
+      close();
+    }
+  });
+}
+
+const SEK_PER_EUR_GUESS = 11.0;
+function sekPerEur() { return FX.currency === "SEK" && FX.rate ? FX.rate : SEK_PER_EUR_GUESS; }
+function showSeFee() {
+  if (!($("cfg_prices_area").value || "").toUpperCase().startsWith("SE")) return;
+  const c = seCompany($("cfg_grid_company").value);
+  if (!c) return;
+  if (c.ore_kwh == null) { msg("eds_msg", "Ei lists no per-kWh fee for this area (it may charge by power instead); use your bill."); return; }
+  $("eds_msg").innerHTML = "Ei: " + esc(seMarkupText(c)) + '. <a id="use_se_fee">Put it in Import markup</a>';
+  $("use_se_fee").addEventListener("click", () => {
+    $("cfg_tariff_markup").value = +((c.ore_kwh + SE_TAX_AND_RETAIL_ORE) / 100 / sekPerEur()).toFixed(4);
+    updateKrHints();
+    msg("eds_msg", "Import markup set from Ei's figures; check it against your bill and press Save settings.");
+  });
 }
 
 function renderSolarStrings(list) {
@@ -2790,6 +2909,7 @@ async function saveSettings() {
       hourly_extra_eur_kwh: n("cfg_tariff_hourly_extra", 0),
       vat_rate: n("cfg_tariff_vat", 0),
       vat_on_import: $("cfg_tariff_vat_import").checked,
+      grid_company: $("cfg_grid_company") ? $("cfg_grid_company").value.trim() : "",
       export_fee_eur_kwh: n("cfg_tariff_export_fee", 0),
       export_floor_eur_kwh: n("cfg_tariff_export_floor", 0),
     }),
@@ -2956,8 +3076,16 @@ function renderPlannerSettings() {
 function updateDkRow() {
   const area = ($("cfg_prices_area").value || "").toUpperCase();
   const dk = area.startsWith("DK");
-  const row = $("eds_row");
-  if (row) row.style.display = dk ? "" : "none";
+  if ($("eds-fetch")) $("eds-fetch").hidden = !dk;
+  if ($("eds_msg") && !$("eds_msg").classList.contains("warn")) $("eds_msg").textContent = dk
+    ? "Pick it from the list or type the name on your bill. Fetch stores its hourly tariff from Energi Data Service."
+    : area.startsWith("SE") ? "Pick it from the list (Ei's list, with each area's transfer fee) or type the name on your bill."
+    : area.startsWith("FI") ? "Pick it from the list (Energiavirasto's) or type the name on your bill. Its transfer fee goes in Import markup."
+    : "Type the name on your bill. Its per-kWh transfer fee goes in Import markup.";
+  loadOwners(area).then((l) => {
+    if (l === null) msg("eds_msg", "The list of grid companies could not be loaded now; type the name.", "warn");
+    else showSeFee();
+  });
   const extra = $("tariff_extra_row");
   if (extra) extra.style.display = dk ? "" : "none";
 }
@@ -3022,8 +3150,8 @@ function wireDriverSettings() {
     else { msg("geo_msg", "failed: " + (j.error || r.status), "warn"); }
   });
   if ($("eds-fetch")) $("eds-fetch").addEventListener("click", async () => {
-    const owner = $("eds_owner").value.trim();
-    if (!owner) { msg("eds_msg", "enter your exact netselskab name", "warn"); return; }
+    const owner = $("cfg_grid_company").value.trim();
+    if (!owner) { msg("eds_msg", "pick or type your grid company", "warn"); return; }
     msg("eds_msg", "fetching tariff…");
     const r = await call("/api/v1/tariff/dk", { owner });
     const j = r.j || {};
@@ -3031,8 +3159,13 @@ function wireDriverSettings() {
       msg("eds_msg", "stored tariff for " + j.result.owner + " (mean " + fmtPrice(j.result.mean_eur_kwh || 0) + ")");
       await loadConfig();
     } else if (r.status === 429) { msg("eds_msg", "rate limited — try again in a minute", "warn"); }
+    else if (OWNERS && !OWNERS.includes(owner)) { msg("eds_msg", "“" + owner + "” has no tariff in Energi Data Service (the names must match exactly). It is kept as typed; put its tariff in Import markup by hand.", "warn"); }
     else { msg("eds_msg", "failed: " + (j.error || r.status), "warn"); }
   });
+  if ($("cfg_grid_company")) {
+    $("cfg_grid_company").addEventListener("change", showSeFee);
+    attachPickList($("cfg_grid_company"), () => OWNER_NAMES);
+  }
   if ($("backtest-run")) $("backtest-run").addEventListener("click", async () => {
     msg("backtest_msg", "running…");
     const r = await call("/api/v1/backtest");
