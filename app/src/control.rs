@@ -195,6 +195,13 @@ impl Controller {
         }
     }
 
+    /// Public liveness poke for callers that hold a setpoint steady: the
+    /// dead-man watches *decisions*, not writes, so an unchanged setpoint
+    /// must still beat the heart (keepalive_secs can exceed deadman_secs).
+    pub fn poke(&self) {
+        self.beat();
+    }
+
     /// Setpoint dead-man. A latched setpoint (`0x0FD8`) keeps the inverter
     /// charging or discharging until something replaces it — the register is
     /// not reset by a dead host. If the driver's own decisions stop (a wedged
@@ -822,6 +829,12 @@ pub trait Actuator: Send + Sync {
     /// the pre-write snapshot; the E2E path honours the same flag.
     fn apply(&self, watts: i32, reason: &str);
 
+    /// Record that the caller is alive and holding its current setpoint, even
+    /// when no `apply` is needed because the value is unchanged. The setpoint
+    /// dead-man watches decisions, not writes: a steady setpoint is not a
+    /// wedged caller.
+    fn poke(&self);
+
     /// A reduction demanded by a safety limit: it must not be dropped by the
     /// write rate limits.
     fn apply_safety(&self, watts: i32, reason: &str) {
@@ -880,6 +893,10 @@ impl RegisterActuator {
 }
 
 impl Actuator for RegisterActuator {
+    fn poke(&self) {
+        self.ctrl.poke();
+    }
+
     fn apply(&self, watts: i32, reason: &str) {
         self.send(watts, "policy", reason);
     }

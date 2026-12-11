@@ -207,6 +207,11 @@ impl E2eActuator {
 }
 
 impl Actuator for E2eActuator {
+    fn poke(&self) {
+        // The E2E table is re-sent on change and refreshed by the engine's
+        // keepalive; there is no register dead-man watching this path.
+    }
+
     fn apply(&self, watts: i32, reason: &str) {
         let cfg = self.bridge.cfg.get();
         let st = self.bridge.telem.current();

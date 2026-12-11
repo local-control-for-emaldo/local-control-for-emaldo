@@ -579,6 +579,10 @@ impl Engine {
                 );
             }
             let reg = applied;
+            // The decision itself is the liveness signal: a steady setpoint
+            // sends no writes, but the caller is alive and the dead-man
+            // must not zero it (keepalive_secs can exceed deadman_secs).
+            self.act.poke();
             // Send on change; refresh every keepalive_secs as a keepalive;
             // and retry every ~10 s while writes are enabled but the last
             // attempt has not been verified (rate-limited, bus reconnect,
