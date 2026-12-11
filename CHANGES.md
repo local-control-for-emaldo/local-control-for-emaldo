@@ -2,6 +2,20 @@
 
 Dated entries, newest first.
 
+## Unreleased
+
+- **Upstream protection ported** (from upstream 454926e and ade300e):
+  battery derating (`app/src/derate.rs`): pack temperature, SOC and lowest
+  cell voltage limit charge and discharge, and the unsafe direction is
+  blocked; whole-bank `max_charge_w` / `max_discharge_w` bound a bad request
+  (`policy.derate`, on by default). The setpoint dead-man (`control.deadman_secs`,
+  120 s) zeroes a latched setpoint when decisions stop; the policy pokes the
+  heart each tick, so a steady constant-power setpoint is no longer cut
+  every ~2 minutes. Its write uses the existing safety source.
+- **Startup setpoint zero-verify** (issue #23) from upstream 79845af.
+- **Re-probe of silent inverter ports** (upstream c6f1bea): an inverter that
+  sleeps is probed again every 30 s and added to the bus when it answers.
+
 ## v0.14.0 — 2026-12-07
 
 The history view, finished: 48 hours by default, older periods on request, axes
