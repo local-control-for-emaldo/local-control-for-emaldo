@@ -53,6 +53,7 @@ mod mqtt;
 mod mqtt_snapshot;
 mod optimizer;
 mod panel;
+mod phasebal;
 mod poll;
 mod prices;
 mod solar;

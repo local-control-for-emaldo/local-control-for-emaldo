@@ -1237,6 +1237,12 @@ function renderDriverState(st) {
   const ext = extPvText(st.external_pv);
   if (ext) src += treeRow("External PV", esc(ext));
   if ($("extpv_status")) $("extpv_status").textContent = ext ? "Status: " + ext : "Status: not in use.";
+  if ($("phasebal_status")) {
+    const ps = (st.policy || {}).phase_setpoints_w || [], mp = ((st.meter || {}).power_w) || [];
+    $("phasebal_status").textContent = ps.length === 3
+      ? "Now: inverters " + ps.join(" / ") + " W, grid phases " + mp.join(" / ") + " W."
+      : (mp.length === 3 ? "Now: equal thirds, grid phases " + mp.join(" / ") + " W." : "");
+  }
   tree += treeGroup("Sources", src);
   const stEl = $("s_tree");
   if (stEl) stEl.innerHTML = tree;
@@ -2516,6 +2522,12 @@ function fillSettingsFields(CFG) {
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
   const ep = CFG.external_pv || {};
   $("cfg_extpv_on").checked = !!ep.enabled;
+  const pb = po.phase_balance || {};
+  if ($("cfg_phasebal_on")) {
+    $("cfg_phasebal_on").checked = !!pb.enabled;
+    $("cfg_phasebal_map").value = (pb.inverter_phases || [0, 1, 2]).map((p) => p + 1).join(",");
+  }
+  $("cfg_extpv_on").checked = !!ep.enabled;
   $("cfg_extpv_kind").value = ep.kind || "sunspec";
   $("cfg_extpv_host").value = ep.host || "";
   $("cfg_extpv_port").value = nz(ep.port, 1502);
@@ -2683,6 +2695,14 @@ async function saveSettings() {
       export_fee_eur_kwh: n("cfg_tariff_export_fee", 0),
       export_floor_eur_kwh: n("cfg_tariff_export_floor", 0),
     }),
+  });
+  // "1,2,3" -> [0,1,2]; anything that is not a permutation keeps 1,2,3.
+  let phaseMap = ($("cfg_phasebal_map") ? $("cfg_phasebal_map").value : "1,2,3")
+    .split(/[\s,;\/]+/).filter(Boolean).map((v) => parseInt(v, 10) - 1);
+  if (phaseMap.length !== 3 || [0, 1, 2].some((p) => !phaseMap.includes(p))) phaseMap = [0, 1, 2];
+  pol.phase_balance = Object.assign({}, (CFG.policy || {}).phase_balance || {}, {
+    enabled: $("cfg_phasebal_on") ? $("cfg_phasebal_on").checked : false,
+    inverter_phases: phaseMap,
   });
   c.policy = pol;
   c.external_pv = {

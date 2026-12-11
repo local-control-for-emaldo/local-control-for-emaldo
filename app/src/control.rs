@@ -66,6 +66,9 @@ pub struct WriteRequest {
     /// every inverter; three phases therefore deliver 3x the register
     /// value). False = raw register semantics (api write_register).
     pub system_watts: bool,
+    /// Per-phase split of a system-wide setpoint: the offset from the equal
+    /// third for each inverter port, W (phasebal.rs). None = equal split.
+    pub phase_offsets: Option<[i32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +255,7 @@ impl Controller {
                 source: SAFETY_SOURCE.into(),
                 reason: "dead-man: setpoint callers silent".into(),
                 system_watts: true,
+                phase_offsets: None,
             });
         }
     }
@@ -264,6 +268,7 @@ impl Controller {
             source: source.into(),
             reason: reason.into(),
             system_watts: false,
+            phase_offsets: None,
         });
     }
 
@@ -279,6 +284,21 @@ impl Controller {
             source: source.into(),
             reason: reason.into(),
             system_watts: true,
+            phase_offsets: None,
+        });
+    }
+
+    /// `request_system` with a per-phase split: `offsets` is added to the
+    /// equal third on each inverter port (phasebal.rs).
+    pub fn request_system_split(&self, register: u16, watts: i32, offsets: [i32; 3], source: &str, reason: &str) {
+        self.beat();
+        let _ = self.tx.send(WriteRequest {
+            register,
+            value: watts,
+            source: source.into(),
+            reason: reason.into(),
+            system_watts: true,
+            phase_offsets: Some(offsets),
         });
     }
 
@@ -310,6 +330,7 @@ impl Controller {
                 reason.into()
             },
             system_watts: true,
+            phase_offsets: None,
         });
         v
     }
@@ -452,10 +473,26 @@ impl Controller {
             // delivers phases x register value otherwise.
             let per = if req.system_watts { value / phases } else { value };
             let per_raw = (per as i64 & 0xFFFF) as u16;
+            // Per-phase split: only for the setpoint itself, with all three
+            // phase inverters attached, and when no gate changed the value
+            // the split was made for.
+            let split = req
+                .phase_offsets
+                .filter(|_| req.system_watts && req.register == SETPOINT_REG && phases == 3 && value == req.value)
+                .map(|off| split_setpoints(per, off, spec.min, spec.max));
+            let split_raw = split.map(|sp| sp.map(|w| (w as i64 & 0xFFFF) as u16));
             let results = {
                 crate::modbus::probe(&format!("write_setpoint_all enter ports={:?}", self.bus.port_indices()));
                 self.bus.write_setpoint_all(
-                slave, BLK_START, BLK_LEN, req.register, per_raw, timeout, cfg.control.skip_noop_writes)
+                    slave,
+                    BLK_START,
+                    BLK_LEN,
+                    req.register,
+                    per_raw,
+                    split_raw.as_ref().map(|v| v.as_slice()),
+                    timeout,
+                    cfg.control.skip_noop_writes,
+                )
             };
             let mut ok = 0;
             let mut fails = Vec::new();
@@ -472,10 +509,10 @@ impl Controller {
             }
             if fails.is_empty() {
                 rec.result = "written+verified".into();
-                let split = if req.system_watts {
-                    format!(" ({} W/phase x {phases})", per)
-                } else {
-                    String::new()
+                let split = match split {
+                    Some(sp) => format!(" ({} / {} / {} W on the phases)", sp[0], sp[1], sp[2]),
+                    None if req.system_watts => format!(" ({} W/phase x {phases})", per),
+                    None => String::new(),
                 };
                 self.telem.add_event("info", "control", format!(
                     "write {}={}{} ({}, {}) verified on {ok} inverter(s)", spec.name, req.value, split, req.source, req.reason));
@@ -563,6 +600,7 @@ impl Controller {
             6,
             SETPOINT_REG,
             0,
+            None,
             timeout,
             cfg.control.skip_noop_writes,
         );
@@ -900,6 +938,12 @@ pub trait Actuator: Send + Sync {
     /// the pre-write snapshot; the E2E path honours the same flag.
     fn apply(&self, watts: i32, reason: &str);
 
+    /// `apply` with a per-phase split (the offset from the equal third per
+    /// inverter port). Actuators without phases apply the total.
+    fn apply_split(&self, watts: i32, _offsets: [i32; 3], reason: &str) {
+        self.apply(watts, reason);
+    }
+
     /// Record that the caller is alive and holding its current setpoint, even
     /// when no `apply` is needed because the value is unchanged. The setpoint
     /// dead-man watches decisions, not writes: a steady setpoint is not a
@@ -942,6 +986,14 @@ impl RegisterActuator {
     }
 }
 
+/// The per-port setpoints of a split: the equal share plus each offset, kept
+/// inside the register range and on the side of zero the share is on — an
+/// inverter never runs against the direction of the total.
+fn split_setpoints(per: i32, offsets: [i32; 3], min: i32, max: i32) -> [i32; 3] {
+    let (lo, hi) = if per < 0 { (min, 0) } else { (0, max) };
+    offsets.map(|o| per.saturating_add(o).clamp(lo, hi))
+}
+
 /// Write source that bypasses the rate limits (never the other gates).
 const SAFETY_SOURCE: &str = "safety";
 
@@ -972,6 +1024,16 @@ impl Actuator for RegisterActuator {
         self.send(watts, "policy", reason);
     }
 
+    fn apply_split(&self, watts: i32, offsets: [i32; 3], reason: &str) {
+        let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+        let reg = watts.clamp(-sys_max, sys_max);
+        if reg != watts {
+            return self.apply(watts, reason);
+        }
+        self.ctrl
+            .request_system_split(crate::regs::hs_control::MAX_POWER, reg, offsets, "policy", reason);
+    }
+
     fn apply_safety(&self, watts: i32, reason: &str) {
         self.send(watts, SAFETY_SOURCE, reason);
     }
@@ -997,6 +1059,14 @@ impl Actuator for RegisterActuator {
 mod tests {
     use super::*;
     use crate::telemetry::Store as TelemStore;
+
+    #[test]
+    fn split_keeps_every_phase_on_the_side_of_the_total() {
+        assert_eq!(split_setpoints(-850, [-1140, 460, 680], -3600, 3600), [-1990, -390, -170]);
+        // An offset past zero or past the per-phase limit is cut off.
+        assert_eq!(split_setpoints(-400, [-3500, 500, 3000], -3600, 3600), [-3600, 0, 0]);
+        assert_eq!(split_setpoints(1000, [-1200, 600, 3000], -3600, 3600), [0, 1600, 3600]);
+    }
 
     /// The watts -> register translation and the write gate, through the seam
     /// the policy engine now uses.

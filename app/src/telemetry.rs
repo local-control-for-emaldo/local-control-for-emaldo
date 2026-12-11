@@ -109,6 +109,10 @@ pub struct PolicyInfo {
     /// End of a running manual charge (unix seconds), 0 when none.
     #[serde(default)]
     pub boost_until: u64,
+    /// Setpoint per inverter port while the per-phase split is in use, W
+    /// (they sum to `setpoint_w`). Empty with the equal split.
+    #[serde(default)]
+    pub phase_setpoints_w: Vec<i32>,
     pub mode: String,
     /// Current computed setpoint in watts (+ = charge).
     pub setpoint_w: i32,

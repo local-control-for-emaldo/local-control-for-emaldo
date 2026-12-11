@@ -29,6 +29,9 @@ use crate::telemetry::Store as TelemStore;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A per-phase split is rewritten when a phase moved at least this far, W.
+const SPLIT_STEP_W: i32 = 25;
+
 /// The two config sections the policy loop reads, so both roles can run the
 /// same engine: the driver takes them from its TOML store, the bridge role from
 /// the `policy` / `control` sections of its `config.json`.
@@ -169,6 +172,10 @@ impl Engine {
         let mut recharging = false;
         let mut boosting = false;
         let mut reserve_recharge = crate::reserve::ReserveRecharge::default();
+        // Per-phase split of the setpoint (phasebal.rs) and the split last
+        // written.
+        let mut phases = crate::phasebal::PhaseBalancer::default();
+        let mut last_split: Option<[i32; 3]> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
             ticks_since_send = ticks_since_send.saturating_add(1);
@@ -590,14 +597,37 @@ impl Engine {
             let verified = cs.confirmed_w == Some(reg);
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
-            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry {
+            // How the total is shared over the phases; None = equal thirds.
+            let split = phases.step(&cfg.phase_balance, &st.meter, reg, now);
+            let split_moved = match (split, last_split) {
+                (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
+                (None, None) => false,
+                _ => true,
+            };
+            self.telem.update(|s| {
+                s.policy.phase_setpoints_w = match split {
+                    Some(o) => o.iter().map(|o| reg / 3 + o).collect(),
+                    None => Vec::new(),
+                };
+            });
+            if last_sent != Some(reg) || ticks_since_send >= keepalive_ticks || retry || split_moved {
                 last_sent = Some(reg);
                 ticks_since_send = 0;
-                // Only a reduction is urgent; the ramp back up is not.
+                // Only a reduction is urgent; the ramp back up is not. An
+                // urgent write goes out at the equal split (the safety path
+                // does not carry offsets), and the split follows on the next tick.
                 if reg.abs() < wanted_w.abs() && cs.confirmed_w.is_none_or(|current| reg.abs() < current.abs()) {
+                    last_split = None;
                     self.act.apply_safety(reg, &reason);
                 } else {
-                    self.act.apply(reg, &reason);
+                    last_split = split;
+                    match split {
+                        Some(offsets) => {
+                            self.act.apply_split(reg, offsets, &reason);
+                            phases.wrote(now);
+                        }
+                        None => self.act.apply(reg, &reason),
+                    }
                 }
             }
         }
