@@ -500,7 +500,7 @@ impl Default for PhaseBalanceConfig {
         Self {
             enabled: false,
             inverter_phases: [0, 1, 2],
-            gain: 0.5,
+            gain: 0.7,
         }
     }
 }

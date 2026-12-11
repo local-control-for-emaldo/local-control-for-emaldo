@@ -655,7 +655,12 @@ impl Engine {
                     match split {
                         Some(offsets) => {
                             self.act.apply_split(reg, offsets, &reason);
-                            phases.wrote(now);
+                            // Only a changed share needs time to show at the
+                            // meter: a new total moves all phases alike, which
+                            // the balancer does not look at.
+                            if split_moved {
+                                phases.wrote(now);
+                            }
                         }
                         None => self.act.apply(reg, &reason),
                     }

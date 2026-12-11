@@ -630,6 +630,22 @@ output, 0 when only the grid meter sees it (the app's "additional load"):
 | meter `0x0067`-`0x0069` | reg 4017 + `(1 - LINE) x LOAD`, + = import |
 | battery (`bak_power`) | sum of `S + PV`, W into the packs |
 
+**Phases.** The app regulates each phase by itself: it writes every inverter
+the setpoint that zeroes the meter phase it believes that inverter is on, and
+its order is `USB3`, `USB0`, `USB2` = meter phases 1, 2, 3 (`0x0067`-`0x0069`).
+With the model wired in another order an even load still works, but an uneven
+one makes the three setpoints chase each other. `phase_test.py` checks this
+case for whatever controls the inverters (the app, or `lce driver`):
+
+```
+python3 /sandbox/phase_test.py             # 2000 / 400 / 170 W on the phases
+python3 /sandbox/phase_test.py 3000 0 500  # PASS when every meter phase ends near 0
+```
+
+The app settles in about 10 s at `-2000 / -400 / -170`. A controller that
+writes the same third to all three inverters fails with the phases at about
+`+1140 / -460 / -690`: the sum is zero, the single phases are not.
+
 So the line output is treated as passed through from the grid side, and S as
 the power the inverter converts between AC and its battery/PV side. That is
 what the app's reactions fit: with the load on the line output it writes S =

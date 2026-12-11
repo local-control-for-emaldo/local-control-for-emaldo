@@ -29,7 +29,8 @@ use crate::telemetry::MeterState;
 const PHASE_MAX_W: f64 = crate::regs::hs_control::POWER_LIMIT_ABS_MAX as f64;
 /// A meter sample older than this is not steered on, s.
 const METER_FRESH_SECS: u64 = 15;
-/// Time the inverters get to act on a write before the next correction, s.
+/// Time the inverters get to act on a changed split before the meter is
+/// read for the next correction, s.
 const SETTLE_SECS: u64 = 3;
 /// Imbalance below this is left alone, W.
 const DEADBAND_W: f64 = 30.0;
