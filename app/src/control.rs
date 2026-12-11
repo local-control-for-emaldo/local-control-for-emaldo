@@ -129,6 +129,9 @@ pub struct Controller {
     /// API caller asked for a setpoint. The dead-man thread watches this and
     /// zeroes a latched setpoint when callers fall silent.
     heartbeat: Mutex<Instant>,
+    /// Set once the startup zero-verify (issue #23) has zeroed 0x0FD8 on
+    /// every inverter before the first non-zero setpoint of this process.
+    startup_zeroed: Mutex<bool>,
 }
 
 /// The setpoint register the dead-man zeroes: `0x0FD8` (`SetMaximumPower`,
@@ -174,6 +177,7 @@ impl Controller {
                 window: VecDeque::new(),
             }),
             heartbeat: Mutex::new(Instant::now()),
+            startup_zeroed: Mutex::new(false),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -429,6 +433,14 @@ impl Controller {
         // the UART (modbus::read_frame). Defaults to 1500 ms: the real
         // inverters answer slower than the bench fakes.
         let timeout = Duration::from_millis(cfg.control.inverter_timeout_ms.clamp(200, 10_000));
+        // Startup gate (issue #23): 0x0FD8 stays latched in the inverters
+        // across a driver restart, and a cold boot can expose a latched
+        // value before any host has spoken Modbus. Before the first
+        // non-zero setpoint of this process reaches the hardware, zero the
+        // register on every inverter and verify it reads back 0.
+        if req.register == SETPOINT_REG && value != 0 {
+            self.ensure_startup_zero(&cfg, slave, timeout);
+        }
         let raw = (value as i64 & 0xFFFF) as u16;
         // Use read-modify-write on the 6-register setpoint block for any
         // register inside it, FC06 for everything else.
@@ -526,6 +538,65 @@ impl Controller {
             }
         }
         rec
+    }
+
+    /// Issue #23: zero the latched setpoint on every inverter once per
+    /// process start, before the first non-zero setpoint, and verify the
+    /// block reads back 0. The write itself uses FC16 block writes (the
+    /// inverters reject FC06 on the 0x0FD8 block), and the read-back uses
+    /// the 6-register block shape: single-register FC03 frames badly on
+    /// this device. A failure is logged loudly but does not stop the
+    /// requested write, which replaces the latched value anyway.
+    fn ensure_startup_zero(
+        &self,
+        cfg: &crate::config::Config,
+        slave: u8,
+        timeout: Duration,
+    ) {
+        let mut done = self.startup_zeroed.lock().unwrap();
+        if *done {
+            return;
+        }
+        let results = self.bus.write_setpoint_all(
+            slave,
+            0x0FD8,
+            6,
+            SETPOINT_REG,
+            0,
+            timeout,
+            cfg.control.skip_noop_writes,
+        );
+        let mut ok = 0;
+        let mut fails = Vec::new();
+        for (i, r) in &results {
+            match r {
+                Ok(()) => match self.bus.read_holding_at(*i, slave, 0x0FD8, 6, timeout) {
+                    Ok(b) if b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == 0 => ok += 1,
+                    Ok(_) => fails.push(format!("inv{i}: setpoint not 0 after zeroing")),
+                    Err(e) => fails.push(format!("inv{i}: zero read-back failed: {e}")),
+                },
+                Err(e) => fails.push(format!("inv{i}: {e}")),
+            }
+        }
+        if results.is_empty() {
+            fails.push("no inverter ports attached".into());
+        }
+        if fails.is_empty() {
+            self.telem.add_event(
+                "info",
+                "control",
+                format!("startup: zeroed and verified the setpoint on {ok} inverter(s)"),
+            );
+        } else {
+            self.telem.add_event(
+                "error",
+                "control",
+                format!(
+                    "startup: setpoint zeroing incomplete ({ok} verified): {fails:?} — applying the requested setpoint anyway"
+                ),
+            );
+        }
+        *done = true;
     }
 
     /// The register value the hard limits allow for this request, and why it
