@@ -16,6 +16,7 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
         "pv_w": st.pv.power_w,
         "grid_w": st.grid.net_w,
         "grid_phase_w": grid_phase_w(st),
+        "grid_phase_a": grid_phase_a(st),
         "battery_w": st.battery.power_w,
         "load_w": st.load.net_w,
         "soc_percent": st.battery.soc_percent,
@@ -28,6 +29,15 @@ pub fn live_json(cfg: &Config, st: &State) -> Option<serde_json::Value> {
 /// None while the meter is absent, so the page hides the phase figures.
 fn grid_phase_w(st: &State) -> Option<[i32; 3]> {
     st.meter.available.then_some(st.meter.power_w)
+}
+
+/// Per-phase current as the meter measures it, A (apparent: it includes the
+/// reactive current that the active power alone does not show). None while the
+/// meter is absent.
+fn grid_phase_a(st: &State) -> Option<[f64; 3]> {
+    st.meter
+        .available
+        .then(|| st.meter.current_a.map(|a| (a * 100.0).round() / 100.0))
 }
 
 #[cfg(test)]
@@ -48,7 +58,7 @@ mod tests {
         keys.sort();
         assert_eq!(
             keys,
-            ["battery_w", "grid_phase_w", "grid_w", "load_w", "pv_w", "soc_percent", "updated_at"]
+            ["battery_w", "grid_phase_a", "grid_phase_w", "grid_w", "load_w", "pv_w", "soc_percent", "updated_at"]
         );
     }
 

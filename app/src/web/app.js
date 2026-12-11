@@ -529,6 +529,22 @@ function renderHubState(bat, grid) {
 /// v_pv / v_grid / v_bat / v_load / v_soc, bat_fill, soc_bar, s_meta.
 /// Per-phase lines under the grid figure. `watts` is three phase values, or
 /// null when there is no meter; the lines are hidden then, not shown as "–".
+// Measured per-phase current from the meter, A (null when not sent). Preferred
+// over W / 230 V, which ignores reactive current and reads low on a house with
+// inductive loads.
+let gridAmps = null;
+function phaseText(i, w) {
+  const a = gridAmps && gridAmps[i];
+  if (a === undefined || a === null) return fmtPhaseA(w);
+  return a.toFixed(1) + " A";
+}
+// The grid total in A: the average of the measured phase currents, with the
+// sign of the power (export is negative).
+function gridTotalText(grid) {
+  if (!gridAmps || gridAmps.length !== 3) return fmtA(grid);
+  const avg = (gridAmps[0] + gridAmps[1] + gridAmps[2]) / 3;
+  return (grid < 0 ? "−" : "") + avg.toFixed(1) + " A";
+}
 function renderGridPhases(watts) {
   const el = $("p_grid");
   if (!el) return;
@@ -538,14 +554,14 @@ function renderGridPhases(watts) {
   }
   el.style.display = "";
   const rows = el.querySelectorAll("tspan");
-  watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + fmtPhaseA(w); });
+  watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + phaseText(i, w); });
 }
 
 function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   if (!$("v_pv")) return;
   const f = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
   $("v_pv").textContent = f(pv);
-  $("v_grid").textContent = f(grid);
+  $("v_grid").textContent = grid === undefined || grid === null ? "–" : gridTotalText(grid);
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " %";
@@ -595,7 +611,7 @@ function describeFlow(key, h) {
     const direction = h.grid > 20 ? "importing from the grid" : h.grid < -20 ? "exporting to the grid" : "idle";
     const rows = [["Now", fmtTotal(h.grid)], ["Direction", direction]];
     if (Array.isArray(h.gridPhases) && h.gridPhases.length === 3) {
-      h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), fmtPhaseA(w)]));
+      h.gridPhases.forEach((w, i) => rows.push(["Phase L" + (i + 1), phaseText(i, w)]));
     }
     return { title: "Grid", rows };
   }
@@ -732,6 +748,7 @@ async function refreshLive() {
   const live = r.ok && r.j;
   $("hero").hidden = !live;
   if (!live) return;
+  gridAmps = live.grid_phase_a || null;
   renderHero(live.pv_w, live.grid_w, live.battery_w, live.load_w, live.soc_percent,
     "updated " + new Date(live.updated_at * 1000).toLocaleTimeString(), live.grid_phase_w);
 }
@@ -1089,6 +1106,7 @@ function renderBridge(s) {
 
   // Hero: the vendor module's own numbers.
   const ev = pf ? (pf.ev_w || 0) : 0;
+  gridAmps = null;
   renderHero(
     pf ? pf.solar_w : null,
     pf ? pf.grid_w : null,
@@ -1276,6 +1294,7 @@ function renderDriverState(st) {
     ["inverters", (st.inverters || []).map((i) => i.index + (i.running ? "✓" : "✗")).join(" ") || "–"],
   ]);
 
+  gridAmps = st.meter && st.meter.available ? st.meter.current_a : null;
   renderHero(pv, grid, bat, load, soc,
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
