@@ -345,7 +345,16 @@ impl Engine {
                         let forecast = self
                             .src
                             .history_dir()
-                            .map(|d| crate::loadforecast::from_dir(&d));
+                            .map(|d| crate::loadforecast::from_dir_with(&d, &cfg.optimizer.load_temp));
+                        if let Some(f) = &forecast {
+                            let info = crate::loadforecast::summarize(
+                                f,
+                                now as i64,
+                                planning_load_w(&st),
+                                1.0 + cfg.optimizer.load_margin_percent.max(0.0) / 100.0,
+                            );
+                            self.telem.update(|s| s.policy.load_forecast = info);
+                        }
                         let solar_cal = self
                             .src
                             .history_dir()
@@ -680,6 +689,9 @@ struct PlanKey {
     balancing: bool,
     /// The planner and its settings, so that changing them takes effect now.
     choices: u64,
+    /// Outdoor-temperature term of the load forecast: its settings and the
+    /// age of the temperature forecast.
+    load_temp: (bool, i64, i64, u64),
 }
 
 impl PlanKey {
@@ -702,6 +714,15 @@ impl PlanKey {
                 st.battery.soc_percent,
             )
             .0,
+            load_temp: {
+                let t = &cfg.optimizer.load_temp;
+                (
+                    t.enabled,
+                    (t.w_per_degree * 10.0) as i64,
+                    (t.below_c * 10.0) as i64,
+                    if t.enabled { crate::outtemp::updated_at() } else { 0 },
+                )
+            },
         }
     }
 }
@@ -1291,6 +1312,18 @@ fn planning_charge_limit_w(policy: &crate::config::PolicyConfig, st: &crate::tel
     }
 }
 
+/// The house load right now, which planners hold flat until a profile has
+/// been learned from the history.
+fn planning_load_w(st: &crate::telemetry::State) -> f64 {
+    if st.load.net_w > 0.0 {
+        st.load.net_w
+    } else if st.meter.available {
+        st.meter.import_w
+    } else {
+        0.0
+    }
+}
+
 fn compute_plan(
     policy: &crate::config::PolicyConfig,
     st: &crate::telemetry::State,
@@ -1350,13 +1383,7 @@ fn compute_plan(
         .iter()
         .map(|&(t, w)| (t, solar_cal.map(|c| c.apply(t, w)).unwrap_or(w)))
         .collect();
-    let load_w = if st.load.net_w > 0.0 {
-        st.load.net_w
-    } else if st.meter.available {
-        st.meter.import_w
-    } else {
-        0.0
-    };
+    let load_w = planning_load_w(st);
     // Plan for more load than forecast (`load_margin_percent`).
     let load_scale = 1.0 + o.load_margin_percent.max(0.0) / 100.0;
     let capacity_wh = if o.capacity_wh > 0.0 {

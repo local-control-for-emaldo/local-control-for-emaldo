@@ -1361,6 +1361,25 @@ function suggestExtPvPort() {
   if (!port.value || Object.values(EXTPV_PORTS).includes(+port.value)) port.value = EXTPV_PORTS[$("cfg_extpv_kind").value];
 }
 
+// The house consumption the plan counts on: the rest of today and tomorrow,
+// with the forecast outdoor temperature when the heating term is in use.
+function renderLoadForecast(pol) {
+  const el = $("c_loadfc");
+  if (!el) return;
+  const lf = pol.load_forecast;
+  const planning = Array.isArray((pol.plan || {}).slots) && pol.plan.slots.length > 0;
+  if (!lf || !planning || !(lf.tomorrow_kwh > 0 || lf.today_rest_kwh > 0)) { el.hidden = true; return; }
+  const kwh = (v) => (v >= 100 ? Math.round(v) : v.toFixed(1)) + " kWh";
+  const deg = (v) => (v === null || v === undefined) ? "" : " at about " + v.toFixed(0) + " °C outdoors";
+  let text = "Expected house consumption: " + kwh(lf.today_rest_kwh) + " for the rest of today" + deg(lf.today_rest_temp_c)
+    + ", " + kwh(lf.tomorrow_kwh) + " tomorrow" + deg(lf.tomorrow_temp_c) + ".";
+  if (!lf.learned) text += " Not enough recorded history yet, so this is the current load held flat; it becomes a learned day profile after a few days.";
+  else if (lf.temp_adjusted) text += " Learned from your history, plus " + Math.round(lf.w_per_degree) + " W per degree below " + lf.below_c + " °C.";
+  else text += " Learned from your recorded history.";
+  el.textContent = text;
+  el.hidden = false;
+}
+
 function renderPolicy(o, bridgeSnap) {
   const pol = o.policy || {}, ctl = o.actuator || {};
   $("c_mode").textContent = MODE_NAME[appliedMode()] || appliedMode() || "Auto";
@@ -1370,6 +1389,7 @@ function renderPolicy(o, bridgeSnap) {
   $("c_reason").textContent = localPriceText(pol.summary || pol.reason || "");
   $("c_fuse").textContent = fuseText(pol.fuse);
   $("c_last").textContent = ctl.last_plain || (ctl.last_result ? "last: " + ctl.last_result : "");
+  renderLoadForecast(pol);
   const rr = $("c_reason_raw");
   if (rr) rr.textContent = localPriceText(pol.reason ? "reason: " + pol.reason : "");
   const lr = $("c_last_raw");
@@ -2621,6 +2641,10 @@ function fillSettingsFields(CFG) {
   loadPlanners(op.planner || "greedy");
   $("cfg_wear").value = nz(op.wear_eur_per_kwh, 0);
   $("cfg_load_margin").value = nz(op.load_margin_percent, 0);
+  const lt = op.load_temp || {};
+  $("cfg_load_temp_on").checked = !!lt.enabled;
+  $("cfg_load_temp_w").value = nz(lt.w_per_degree, 0);
+  $("cfg_load_temp_below").value = nz(lt.below_c, 15);
   $("cfg_ev_no_discharge").checked = op.ev_no_discharge !== false;
   const sellSaved = !!op.sell_from_battery;
   $("cfg_sell_from_battery").checked = sellSaved;
@@ -2750,6 +2774,11 @@ async function saveSettings() {
     planner: $("cfg_planner").value,
     wear_eur_per_kwh: n("cfg_wear", 0),
     load_margin_percent: n("cfg_load_margin", 0),
+    load_temp: {
+      enabled: $("cfg_load_temp_on").checked,
+      w_per_degree: Math.max(0, n("cfg_load_temp_w", 0)),
+      below_c: n("cfg_load_temp_below", 15),
+    },
     planner_settings: PLANNER_VALUES,
     reserve_margin_percent: n("cfg_opt_margin", 0),
     ev_no_discharge: $("cfg_ev_no_discharge").checked,

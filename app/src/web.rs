@@ -600,7 +600,8 @@ impl WebServer {
                 let st = self.telem.current();
                 // Learned inputs, same as the live engine (rebuilt here per
                 // request; the preview is user-initiated, not per tick).
-                let forecast = crate::loadforecast::from_dir(&self.history_dir());
+                let forecast =
+                    crate::loadforecast::from_dir_with(&self.history_dir(), &cfg.policy.optimizer.load_temp);
                 let solar_cal = crate::solarcal::learn_dir(&self.history_dir());
                 let ctx = crate::policy::PlannerContext {
                     history_dir: Some(self.history_dir()),

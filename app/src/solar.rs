@@ -129,7 +129,7 @@ pub fn parse(body: &str) -> Result<Hourly, String> {
     Ok(out)
 }
 
-fn parse_hour(s: &str) -> Option<i64> {
+pub(crate) fn parse_hour(s: &str) -> Option<i64> {
     // "YYYY-MM-DDTHH:MM"
     let b = s.as_bytes();
     if b.len() < 13 {

@@ -52,6 +52,7 @@ mod modbus;
 mod mqtt;
 mod mqtt_snapshot;
 mod optimizer;
+mod outtemp;
 mod panel;
 mod phasebal;
 mod poll;
@@ -1429,6 +1430,9 @@ fn main() {
             telem.clone(),
         );
     }
+    // Outdoor temperature for the load forecast, kept next to the history it
+    // is matched against; idle until `policy.optimizer.load_temp` is on.
+    outtemp::start(store.dir(), store.clone(), telem.clone());
     if cfg0.hardware.simulate {
         telem.add_event(
             "warn",

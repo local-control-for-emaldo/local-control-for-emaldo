@@ -164,6 +164,29 @@ or, below the protected minimum:
 > The battery is at its protected minimum (20%). It is held there with
 > 176 W from the grid so it cannot drain any further.
 
+**Expected house consumption.** While a cost plan is running, a line under
+the status says how much consumption the plan counts on: the rest of today
+and the whole of tomorrow, in kWh. It comes from the day profile learned from
+your recorded history (the median per weekday and quarter-hour); until a few
+days are recorded it is the current load held flat, and the line says so.
+
+**Heating and the outdoor temperature.** A house with electric heating or a
+heat pump uses more the colder it is, and a weekday profile cannot know that
+tomorrow is ten degrees colder than the weeks it learned from. Under
+*Settings → Planner*, switch on **House load follows the outdoor temperature**
+and give two numbers: the **extra load per °C** (watts, as a whole-day
+average) and the outdoor temperature **below** which it applies. The driver
+then fetches hourly temperatures for the location under *PV array* (past and
+forecast, from Open-Meteo; the PV forecast itself need not be enabled), takes
+the heating share out of the recorded load before learning the profile, and
+adds the heating share of the forecast temperature to each planned
+quarter-hour. The consumption line then also shows the forecast temperature.
+To find your numbers, compare daily consumption with daily mean outdoor
+temperature over a winter: the slope of the cold days is the watts per degree
+(kWh per day per degree × 1000 / 24), and the temperature where the line
+flattens is the limit. Config: `policy.optimizer.load_temp`
+(`enabled`, `w_per_degree`, `below_c`).
+
 The last command sent to the hardware is translated the same way ("Battery
 power target set to 0 W (idle) — confirmed by the inverter"). With the
 **Advanced** toggle on, a *Technical details* fold under the status line

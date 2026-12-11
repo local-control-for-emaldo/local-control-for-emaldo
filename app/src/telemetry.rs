@@ -101,8 +101,32 @@ pub struct FuseStatus {
     pub planning_charge_w: Option<i32>,
 }
 
+/// The house consumption the current plan counts on.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LoadForecastInfo {
+    /// False until the recorded history is long enough for a profile; the
+    /// figures are then the current load held flat.
+    pub learned: bool,
+    /// The outdoor-temperature term is part of the figures.
+    pub temp_adjusted: bool,
+    /// Forecast consumption from now to local midnight (kWh).
+    pub today_rest_kwh: f64,
+    /// Forecast consumption of the next local day (kWh).
+    pub tomorrow_kwh: f64,
+    /// Mean forecast outdoor temperature of the same two periods (°C), when
+    /// the temperature term is in use.
+    pub today_rest_temp_c: Option<f64>,
+    pub tomorrow_temp_c: Option<f64>,
+    pub w_per_degree: f64,
+    pub below_c: f64,
+}
+
+/// Phase-2 policy engine state (updated each policy tick).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PolicyInfo {
+    /// House consumption the plan counts on (optimize mode).
+    #[serde(default)]
+    pub load_forecast: LoadForecastInfo,
     /// What the main fuse guard sees and does.
     #[serde(default)]
     pub fuse: FuseStatus,

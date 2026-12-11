@@ -771,10 +771,47 @@ pub struct OptimizerConfig {
     /// energy left over, which keeps its value for the next day.
     #[serde(default)]
     pub load_margin_percent: f64,
+    /// Outdoor-temperature term of the house-load forecast (heating).
+    #[serde(default)]
+    pub load_temp: LoadTempConfig,
     /// Values of the settings planners declare (`Planner::settings`), per
     /// planner id. The planner gets them checked against its declaration.
     #[serde(default)]
     pub planner_settings: std::collections::BTreeMap<String, lce_planner_api::Settings>,
+}
+
+/// How the house load follows the outdoor temperature: `w_per_degree` watts
+/// more for every degree the outdoor air is below `below_c`, nothing above it.
+/// With it on, the learned weekday profile is built from the recorded load
+/// with that heating share taken out, and the forecast temperature of each
+/// planned quarter-hour puts it back in — so a cold snap raises tomorrow's
+/// planned load and a mild spell lowers it. Off by default: a house without
+/// electric heating has nothing to gain. The location is `solar.latitude` /
+/// `solar.longitude` (used whether or not the PV forecast is enabled).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LoadTempConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Extra house load per degree below `below_c` (W/°C, whole-day average).
+    #[serde(default)]
+    pub w_per_degree: f64,
+    /// Outdoor temperature above which the load no longer depends on it (°C).
+    #[serde(default = "default_load_temp_below")]
+    pub below_c: f64,
+}
+
+fn default_load_temp_below() -> f64 {
+    15.0
+}
+
+impl Default for LoadTempConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            w_per_degree: 0.0,
+            below_c: default_load_temp_below(),
+        }
+    }
 }
 
 fn default_planner() -> String {
@@ -800,6 +837,7 @@ impl Default for OptimizerConfig {
             pv_routing: false,
             wear_eur_per_kwh: 0.013,
             load_margin_percent: 0.0,
+            load_temp: LoadTempConfig::default(),
             planner_settings: Default::default(),
         }
     }

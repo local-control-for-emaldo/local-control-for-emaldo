@@ -667,6 +667,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <p class="small" id="c_reason"></p>
     <p class="muted small" id="c_fuse"></p>
     <p class="muted small" id="c_last"></p>
+    <p class="small" id="c_loadfc" hidden></p>
     <p class="muted small" id="c_modehelp"></p>
     <details data-adv><summary class="muted small">Technical details</summary>
       <p class="muted small mono" id="c_reason_raw"></p>
@@ -873,6 +874,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div><label>Load margin (%)</label><input id="cfg_load_margin" type="number" step="1" min="0" title="Plan for this much more house load than forecast"></div>
       <div><label><input id="cfg_ev_no_discharge" type="checkbox"> Don't discharge into the car</label></div>
       <div><label><input id="cfg_sell_from_battery" type="checkbox"> Allow battery→grid sale</label></div>
+    </div>
+    <div class="row">
+      <div><label><input id="cfg_load_temp_on" type="checkbox"> House load follows the outdoor temperature (heating)</label><span class="muted small"> — the plan counts on more consumption on cold days and less on mild ones, from the weather forecast for the location under PV array</span></div>
+      <div><label>Extra load per °C (W)</label><input id="cfg_load_temp_w" type="number" step="1" min="0" title="How many watts more the house uses, as a whole-day average, for every degree the outdoor temperature is below the limit on the right. 0 switches the term off."></div>
+      <div><label>Below outdoor temperature (°C)</label><input id="cfg_load_temp_below" type="number" step="0.5" title="Above this outdoor temperature the house load no longer depends on it (no heating)."></div>
     </div>
     <div class="row" id="cfg_planner_settings" style="display:none"></div>
     <button id="backtest-run" class="ghost" data-admin>Run backtest (no battery vs greedy vs DP)</button>
