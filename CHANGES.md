@@ -2,7 +2,7 @@
 
 Dated entries, newest first.
 
-## Unreleased
+## v0.16.0 — 2026-12-11
 
 - **Upstream ports, second batch**: outdoor-temperature term in the load forecast
   (`load_temp`, off by default); grid company list for tariffs; the per-phase split
