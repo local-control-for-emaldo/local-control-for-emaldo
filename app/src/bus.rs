@@ -72,6 +72,19 @@ impl Bus {
             .collect()
     }
 
+    /// Device paths of the attached ports, in attach order ("" for a closed
+    /// slot). The controller re-keys the phase map (phasebal.rs) with these:
+    /// a port re-attached by the re-probe lands at the end of this list, not
+    /// at its `hardware.inverter_ports` position.
+    pub fn port_paths(&self) -> Vec<String> {
+        self.ports
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_ref().map(|p| p.path.clone()).unwrap_or_default())
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.ports.lock().unwrap().iter().filter(|p| p.is_some()).count()
     }
@@ -453,5 +466,24 @@ mod tests {
         let (reads, errs) = b.read_all_inverters(1, (0x0FA0, 1), (0x0FAF, 1), Duration::from_millis(10));
         assert!(reads.is_empty() && errs.is_empty());
         assert!(b.write_setpoint_all(1, 0x0FD8, 6, 0x0FDD, 300, None, Duration::from_millis(10), true).is_empty());
+    }
+
+    /// The phase map is re-keyed by these paths (phasebal.rs): a port
+    /// re-attached later lands at the end, so the order must survive.
+    #[test]
+    fn port_paths_follow_the_attach_order() {
+        let (master_a, path_a) = crate::ptytest::open_pty();
+        let (master_b, path_b) = crate::ptytest::open_pty();
+        let a = SerialPort::open(&path_a, 9600).expect("open pty a");
+        let b = Bus::new();
+        b.attach_all(vec![a]);
+        assert_eq!(b.port_paths(), vec![path_a.clone()]);
+        let b_port = SerialPort::open(&path_b, 9600).expect("open pty b");
+        assert_eq!(b.attach_more(b_port), 2);
+        assert_eq!(b.port_paths(), vec![path_a, path_b]);
+        b.detach();
+        assert!(b.port_paths().is_empty());
+        drop(master_a);
+        drop(master_b);
     }
 }

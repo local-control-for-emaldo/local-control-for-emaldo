@@ -376,13 +376,23 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<String, String> {
     let mut resp = Vec::new();
     tls.read_to_end(&mut resp)
         .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8_lossy(&resp);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    // Split on bytes and de-chunk on bytes: the chunk framing's offsets are
+    // byte counts, so the text must be decoded only after the chunks are cut.
+    // A lossy conversion first would turn an invalid byte into the 3-byte
+    // U+FFFD and shift every later offset — a slice could then land
+    // mid-character and panic (seen on a live Energi Data Service payload).
+    let sep = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed http response".to_string())?;
+    let head = String::from_utf8_lossy(&resp[..sep]);
+    let body_bytes = &resp[sep + 4..];
     let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let body = if chunked { dechunk(body) } else { body.to_string() };
-    let body = body.as_str();
+    let body = if chunked {
+        String::from_utf8_lossy(&dechunk(body_bytes)).into_owned()
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
     let status = head.lines().next().unwrap_or("");
     if status.contains(" 204") || body.trim().is_empty() {
         // Nordpool answers 204 (empty body) for a day not yet published.
@@ -391,26 +401,32 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<String, String> {
     if !status.contains(" 200") {
         return Err(format!("http: {status}"));
     }
-    Ok(body.to_string())
+    Ok(body)
 }
 
 /// Decode a chunked HTTP body if it uses `<hexlen>\r\n<data>\r\n` framing;
-/// pass through otherwise.
-fn dechunk(body: &str) -> String {
+/// pass through otherwise. Runs on the raw bytes — see the caller.
+fn dechunk(body: &[u8]) -> Vec<u8> {
     let mut rest = body;
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut first = true;
     loop {
-        let Some(nl) = rest.find("\r\n") else {
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
             if first {
-                return body.to_string();
+                return body.to_vec();
             }
             break;
         };
-        let size_s = rest[..nl].split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_s, 16) else {
+        let size_s = std::str::from_utf8(&rest[..nl])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let Ok(size) = usize::from_str_radix(&size_s, 16) else {
             // Not chunked: return original.
-            return body.to_string();
+            return body.to_vec();
         };
         first = false;
         if size == 0 {
@@ -418,8 +434,8 @@ fn dechunk(body: &str) -> String {
         }
         let start = nl + 2;
         let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
-        rest = rest.get(end + 2..).unwrap_or("");
+        out.extend_from_slice(&rest[start..end]);
+        rest = rest.get(end + 2..).unwrap_or(&[]);
     }
     out
 }
@@ -693,9 +709,22 @@ mod tests {
 
     #[test]
     fn dechunk_decodes() {
-        let raw = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(dechunk(raw), "hello world");
-        assert_eq!(dechunk("plain body"), "plain body");
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".as_slice();
+        assert_eq!(dechunk(raw), b"hello world".to_vec());
+        assert_eq!(dechunk(b"plain body".as_slice()), b"plain body".to_vec());
+    }
+
+    /// The old str version converted the whole response with
+    /// `from_utf8_lossy` first: an invalid byte became the 3-byte U+FFFD and
+    /// every later offset shifted, so a chunk slice could land mid-character
+    /// and panic. Framing offsets are byte counts — cut on bytes, decode
+    /// once, after.
+    #[test]
+    fn dechunk_runs_on_bytes_so_invalid_utf8_cannot_shift_the_offsets() {
+        let body: &[u8] = b"4\r\na\xffbc\r\n3\r\ndef\r\n0\r\n\r\n";
+        assert_eq!(dechunk(body), b"a\xffbcdef".to_vec());
+        // Truncated body: whatever arrived is returned, no panic.
+        assert_eq!(dechunk(b"5\r\nabc".as_slice()), b"abc".to_vec());
     }
 
     #[test]

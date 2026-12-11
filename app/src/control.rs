@@ -302,6 +302,20 @@ impl Controller {
         });
     }
 
+    /// The phase map is configured in `hardware.inverter_ports` order, but
+    /// the bus's attach order can differ: a port re-attached by the re-probe
+    /// lands at the end of the list. Re-key the map by port path before the
+    /// balancer uses it, so a late-attached inverter does not take another
+    /// phase's share until a restart.
+    pub fn phase_map(&self, phases: &[u8; 3]) -> [u8; 3] {
+        let cfg = self.cfg.get();
+        crate::phasebal::resolve_phase_map(
+            &cfg.hardware.inverter_ports,
+            &self.bus.port_paths(),
+            phases,
+        )
+    }
+
     /// Derated setpoint for a *user-requested* setpoint (API/manual). The
     /// policy path derates upstream in policy.rs; a direct MQTT/REST command
     /// must go through the same protection, so it is clamped here before it
@@ -944,6 +958,14 @@ pub trait Actuator: Send + Sync {
         self.apply(watts, reason);
     }
 
+    /// Re-key the phase map (`policy.phase_balance.inverter_phases`, defined
+    /// in the order of `hardware.inverter_ports`) onto the bus's current
+    /// attach order — a port re-attached by the re-probe lands at the end of
+    /// the bus list. Actuators without hardware phases return it unchanged.
+    fn resolve_phase_map(&self, phases: &[u8; 3]) -> [u8; 3] {
+        *phases
+    }
+
     /// Record that the caller is alive and holding its current setpoint, even
     /// when no `apply` is needed because the value is unchanged. The setpoint
     /// dead-man watches decisions, not writes: a steady setpoint is not a
@@ -1018,6 +1040,10 @@ impl RegisterActuator {
 impl Actuator for RegisterActuator {
     fn poke(&self) {
         self.ctrl.poke();
+    }
+
+    fn resolve_phase_map(&self, phases: &[u8; 3]) -> [u8; 3] {
+        self.ctrl.phase_map(phases)
     }
 
     fn apply(&self, watts: i32, reason: &str) {

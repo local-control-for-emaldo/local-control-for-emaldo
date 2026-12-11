@@ -310,7 +310,11 @@ the REST API (`set_mode`, `set_reserve`, `set_charge_limit`,
 the command's JSON object (or the bare scalar for the number/select
 entities). Every command answers on **`<prefix>/resp/<command>`** (QoS 1,
 not retained) with `{"ok": true, "result": ...}` or `{"ok": false,
-"error": ...}`. For safe external steering:
+"error": ...}`. With `mqtt.command_token` set (empty by default), every
+command must also carry `"token": "<secret>"` in its payload or it is
+refused — an app-level gate for brokers without ACLs; with an open broker
+and no token, anyone who can publish can steer the battery. For safe
+external steering:
 
 - `<prefix>/role` (retained) says which role is publishing (`driver` /
   `bridge`); the discovery device carries `sw_version`. The availability

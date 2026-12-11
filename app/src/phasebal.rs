@@ -74,6 +74,27 @@ fn project(total: f64, offsets: [f64; 3], lo: f64, hi: f64) -> [f64; 3] {
     sp
 }
 
+/// Re-key the configured inverter→phase assignment from
+/// `hardware.inverter_ports` order onto the bus's current attach order.
+/// `phases[p]` is the meter phase the p-th configured port feeds; a bus
+/// port keeps the phase of its own device path's position in that list.
+/// A port the list does not name (renamed, removed, extra) keeps its
+/// attach index — the behaviour before the re-probe could reorder ports.
+/// Without the re-key, a port re-attached by the 30 s re-probe (it lands
+/// at the end of the bus list) would take another phase's share and the
+/// balancer would drive the phases apart until a restart.
+pub fn resolve_phase_map(hw_ports: &[String], bus_paths: &[String], phases: &[u8; 3]) -> [u8; 3] {
+    let mut out = *phases;
+    for (i, path) in bus_paths.iter().enumerate().take(3) {
+        if let Some(p) = hw_ports.iter().position(|h| h == path) {
+            if p < 3 {
+                out[i] = phases[p];
+            }
+        }
+    }
+    out
+}
+
 impl PhaseBalancer {
     /// The split for a whole-bank setpoint of `total_w`: the offset from
     /// `total_w / 3` for each inverter port, in whole watts summing to zero.
@@ -149,6 +170,33 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    fn paths(ps: &[&str]) -> Vec<String> {
+        ps.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn a_reattached_port_keeps_its_configured_phase() {
+        // B was silent at boot; the 30 s re-probe attaches it last, so the
+        // bus order is A, C, B while the config names A, B, C.
+        let hw = paths(&["/dev/ttyA", "/dev/ttyB", "/dev/ttyC"]);
+        let bus = paths(&["/dev/ttyA", "/dev/ttyC", "/dev/ttyB"]);
+        assert_eq!(resolve_phase_map(&hw, &bus, &[0, 1, 2]), [0, 2, 1]);
+    }
+
+    #[test]
+    fn an_unlisted_port_keeps_its_attach_index() {
+        let hw = paths(&["/dev/ttyA", "/dev/ttyB"]);
+        let bus = paths(&["/dev/ttyA", "/dev/ttyB", "/dev/ttyD"]);
+        assert_eq!(resolve_phase_map(&hw, &bus, &[0, 1, 2]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_in_order_bus_needs_no_rekeying() {
+        let hw = paths(&["/dev/ttyA", "/dev/ttyB", "/dev/ttyC"]);
+        let bus = hw.clone();
+        assert_eq!(resolve_phase_map(&hw, &bus, &[2, 0, 1]), [2, 0, 1]);
     }
 
     fn meter(at: u64, p: [i32; 3]) -> MeterState {

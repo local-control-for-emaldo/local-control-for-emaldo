@@ -40,6 +40,14 @@ pub struct MqttConfig {
     /// Skip TLS certificate verification for mqtts (LAN brokers).
     #[serde(default)]
     pub tls_insecure: bool,
+    /// Optional shared secret for the `cmd/#` topics: when set, every command
+    /// must carry `"token": "<secret>"` in its JSON payload or it is refused
+    /// (the refusal is answered on `resp/<cmd>` and logged to Events). Empty
+    /// = accept, in which case the broker's ACLs are the only gate — on an
+    /// open broker anyone who can publish can steer the battery (`set_mode`,
+    /// limits, overrides).
+    #[serde(default)]
+    pub command_token: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1287,6 +1295,7 @@ impl Default for MqttConfig {
             discovery_prefix: default_discovery_prefix(),
             unique_prefix: default_unique_prefix(),
             tls_insecure: false,
+            command_token: String::new(),
         }
     }
 }

@@ -1214,7 +1214,16 @@ fn main() {
                         // Every command answers on <prefix>/resp/<cmd> so an
                         // external controller can confirm the write. Not
                         // retained: a stale answer must not confirm a new write.
-                        let mut reply = match commands::dispatch(cmd, &args, &ctx) {
+                        //
+                        // App-level gate on top of the broker's ACLs: with
+                        // mqtt.command_token set, a command must carry it as
+                        // its "token" field or it is refused (and logged)
+                        // without reaching the command handlers.
+                        let token = store.get().mqtt.command_token.clone();
+                        let mut reply =
+                            match commands::authorize_mqtt_command(&args, &token)
+                                .and_then(|_| commands::dispatch(cmd, &args, &ctx))
+                            {
                             Ok(msg) => {
                                 telem.add_event("info", "mqtt", format!("cmd {cmd}: {msg}"));
                                 serde_json::json!({"ok": true, "result": msg})

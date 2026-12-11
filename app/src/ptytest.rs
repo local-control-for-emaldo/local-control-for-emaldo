@@ -12,7 +12,7 @@ use crate::poll::parse_inverter_block;
 use crate::serial::SerialPort;
 use std::time::Duration;
 
-fn open_pty() -> (std::fs::File, String) {
+pub(crate) fn open_pty() -> (std::fs::File, String) {
     unsafe {
         let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(master >= 0, "posix_openpt");

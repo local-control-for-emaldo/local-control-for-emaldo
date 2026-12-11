@@ -359,7 +359,11 @@ for example `remaldo/powercore/battery/soc_percent`, `…/plan/reason`, and
   for 24 h by default, add `"repeat": true` to make it repeat daily). Each
   command is answered on `remaldo/powercore/resp/<name>`; include an `"id"`
   in the command and it is echoed in the reply so you can match request and
-  answer.
+  answer. Whoever can publish to the broker can steer the battery, so lock
+  the broker down with ACLs; if that is not possible, set
+  `mqtt.command_token` (in the config file or via
+  `lce config mqtt.command_token=…`) and add `"token": "<secret>"` to every
+  command payload — commands without it are refused on the resp topic.
 - A repeated `set_override` that only extends the deadline of the same table
   is applied in memory and does not rewrite the config file, so renewing a
   short one-shot table every few minutes is cheap.

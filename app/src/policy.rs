@@ -614,7 +614,13 @@ impl Engine {
             let retry = control.writes_enabled && !verified && ticks_since_send >= 2;
             let keepalive_ticks = (control.keepalive_secs / 5).max(1) as u32;
             // How the total is shared over the phases; None = equal thirds.
-            let split = phases.step(&cfg.phase_balance, &st.meter, reg, now);
+            // The map is configured in hardware.inverter_ports order; re-key
+            // it onto the bus's attach order first — a port re-attached by
+            // the re-probe lands last, and an unre-keyed map would drive the
+            // phases apart until a restart.
+            let mut split_cfg = cfg.phase_balance;
+            split_cfg.inverter_phases = self.act.resolve_phase_map(&cfg.phase_balance.inverter_phases);
+            let split = phases.step(&split_cfg, &st.meter, reg, now);
             let split_moved = match (split, last_split) {
                 (Some(a), Some(b)) => (0..3).any(|i| (a[i] - b[i]).abs() >= SPLIT_STEP_W),
                 (None, None) => false,

@@ -91,6 +91,23 @@ fn override_deadline(
     }
 }
 
+/// MQTT command gate (app-level hardening on top of the broker's ACLs):
+/// when a `command_token` is configured, a command must present it as its
+/// `"token"` field. With no token configured every command is accepted —
+/// that is the historical behaviour and keeps existing automations working.
+pub fn authorize_mqtt_command(args: &serde_json::Value, secret: &str) -> Result<(), String> {
+    if secret.is_empty() {
+        return Ok(());
+    }
+    match args.get("token").and_then(|t| t.as_str()) {
+        Some(t) if t == secret => Ok(()),
+        _ => Err(
+            "unauthorized: mqtt.command_token is set and the command does not carry it as \"token\""
+                .into(),
+        ),
+    }
+}
+
 pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<String, String> {
     let args = &scalar_arg(cmd, args);
     ctx.telem
@@ -430,5 +447,29 @@ mod mode_mapping {
         assert_eq!(mode_and_planner("auto"), Ok(("auto", None)));
         assert_eq!(mode_and_planner("optimize"), Ok(("optimize", None)));
         assert!(mode_and_planner("bogus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mqtt_token {
+    use super::authorize_mqtt_command;
+
+    #[test]
+    fn without_a_configured_token_every_command_is_accepted() {
+        assert!(authorize_mqtt_command(&serde_json::json!({"mode": "auto"}), "").is_ok());
+        assert!(authorize_mqtt_command(&serde_json::Value::Null, "").is_ok());
+    }
+
+    #[test]
+    fn with_a_configured_token_the_command_must_carry_it() {
+        let good = serde_json::json!({"mode": "auto", "token": "s3cret"});
+        assert!(authorize_mqtt_command(&good, "s3cret").is_ok());
+        let missing = authorize_mqtt_command(&serde_json::json!({"mode": "auto"}), "s3cret");
+        let wrong = authorize_mqtt_command(&serde_json::json!({"token": "nope"}), "s3cret");
+        let non_string = authorize_mqtt_command(&serde_json::json!({"token": 5}), "s3cret");
+        assert!(missing.is_err() && wrong.is_err() && non_string.is_err());
+        // The refusal must not quote the configured secret.
+        assert!(!missing.unwrap_err().contains("s3cret"));
+        assert!(!wrong.unwrap_err().contains("s3cret"));
     }
 }
