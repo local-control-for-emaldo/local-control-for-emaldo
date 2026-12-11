@@ -2,6 +2,15 @@
 
 Dated entries, newest first.
 
+## v0.16.1 — 2026-12-11
+
+- **Grid current on the overview is the meter's measured current.** The phase
+  and total amps were power / 230 V (phase) and power / 690 W (total), which
+  ignore reactive current and read about a third low with inductive load. The
+  grid now shows the meter's own per-phase current; the total is their average.
+  Falls back to power / 230 V when no measured current is there. The sign-in
+  endpoint `/api/v1/live` also carries `grid_phase_a`.
+
 ## v0.16.0 — 2026-12-11
 
 - **Upstream ports, second batch**: outdoor-temperature term in the load forecast
