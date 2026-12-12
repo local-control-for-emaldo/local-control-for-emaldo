@@ -1,3 +1,10 @@
+## Unreleased
+
+- **Plan chart readable in the light theme** — the battery-level (SoC) line,
+  its 0/50/100 % labels and the hour gridlines were drawn in the dark
+  theme's fixed near-white and vanished on the light background; they now
+  use the theme's text colour (`--fg`).
+
 ## v0.24.0 — 2026-12-11
 
 - **Grouped navigation, icons and flow detail popups** — the nav is grouped
