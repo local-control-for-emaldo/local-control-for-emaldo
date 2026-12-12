@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
+use crate::discovery::{mode_payload, MODE_TOPIC};
 use crate::mqtt::Client;
 use crate::telemetry::State;
 
@@ -68,6 +69,15 @@ fn is_splittable(items: &[Value]) -> bool {
 pub fn publish_snapshot(c: &Client, base: &str, state: &State) {
     let base = base.trim_end_matches('/');
     for (path, value) in leaves(state) {
+        // The mode topic is a bare label for the HA select (see
+        // discovery::MODE_TOPIC). The raw state value ("optimize") is not a
+        // valid option, so it is replaced by the label, sent unquoted.
+        if path == MODE_TOPIC {
+            if let Some(label) = mode_payload(state) {
+                c.publish(&format!("{base}/{path}"), label.as_bytes(), 0);
+            }
+            continue;
+        }
         if let Ok(payload) = serde_json::to_vec(&value) {
             c.publish(&format!("{base}/{path}"), &payload, 0);
         }

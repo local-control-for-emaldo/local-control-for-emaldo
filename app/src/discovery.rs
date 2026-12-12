@@ -28,11 +28,27 @@ pub fn mode_label(st: &State) -> String {
 /// update is sent only on change (not on every telemetry tick).
 static LAST_MODE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-fn publish_mode_retained(c: &Client, base: &str, st: &State) {
+/// The topic the Home Assistant mode select reads. Its payload is the bare
+/// label ("simple", not "\"simple\""), because the select matches the text
+/// against its options. Only this module writes it: any other writer (the JSON
+/// telemetry or the minute snapshot) would replace the label with a different
+/// encoding or value and HA would reject it.
+pub const MODE_TOPIC: &str = "policy/mode";
+
+/// The bare mode label for `MODE_TOPIC`, or None while the engine has never
+/// ticked (nothing to report yet).
+pub fn mode_payload(st: &State) -> Option<String> {
     if st.policy.mode.is_empty() {
-        return;
+        None
+    } else {
+        Some(mode_label(st))
     }
-    let label = mode_label(st);
+}
+
+fn publish_mode_retained(c: &Client, base: &str, st: &State) {
+    let Some(label) = mode_payload(st) else {
+        return;
+    };
     let changed = {
         let mut g = LAST_MODE.lock().unwrap();
         match g.iter_mut().find(|(b, _)| b == base) {
@@ -48,7 +64,7 @@ fn publish_mode_retained(c: &Client, base: &str, st: &State) {
         }
     };
     if changed {
-        c.publish_retained(&format!("{base}/policy/mode"), label.as_bytes());
+        c.publish_retained(&format!("{base}/{MODE_TOPIC}"), label.as_bytes());
     }
 }
 
@@ -186,8 +202,9 @@ pub fn optimizer_values(st: &State) -> Option<Vec<(String, serde_json::Value)>> 
     if st.policy.mode.is_empty() {
         return None;
     }
+    // policy/mode is deliberately not here: it is published raw by
+    // publish_mode_retained, and a JSON copy would be quoted.
     Some(vec![
-        ("policy/mode".into(), mode_label(st).into()),
         ("policy/setpoint_w".into(), st.policy.setpoint_w.into()),
         ("policy/reason".into(), st.policy.reason.clone().into()),
         (
@@ -421,7 +438,7 @@ pub(crate) fn uniq_id(prefix: &str, device_id: &str, object_id: &str) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{mode_label, optimizer_values, uniq_id};
+    use super::{mode_label, mode_payload, optimizer_values, uniq_id, MODE_TOPIC};
     use crate::telemetry::State;
 
     #[test]
@@ -469,6 +486,18 @@ mod tests {
     }
 
     #[test]
+    fn mode_payload_is_the_bare_option_text_for_the_select() {
+        // HA matches the payload against the select's options as plain text,
+        // so a JSON-quoted "simple" is an invalid option.
+        let mut stp = state_with_policy();
+        stp.policy.planner = "simple".into();
+        let payload = mode_payload(&stp).expect("policy is on");
+        assert_eq!(payload, "simple");
+        assert!(!payload.contains('"'));
+        assert_eq!(mode_payload(&State::default()), None);
+    }
+
+    #[test]
     fn the_optimizer_topics_carry_the_decision_and_the_write_result() {
         let mut stp = state_with_policy();
         stp.policy.planner = "dp".into();
@@ -481,7 +510,11 @@ mod tests {
         };
         // optimize + dp → "optimal" (quick = greedy). This is the mode a
         // controller reads to know the box is planning for itself.
-        assert_eq!(get("policy/mode"), serde_json::json!("optimal"));
+        assert!(
+            vals.iter().all(|(k, _)| k != MODE_TOPIC),
+            "the mode topic must come only from the raw label writer"
+        );
+        assert_eq!(mode_payload(&stp).as_deref(), Some("optimal"));
         assert_eq!(get("policy/setpoint_w"), serde_json::json!(-1200));
         assert_eq!(
             get("control/writes_enabled"),
