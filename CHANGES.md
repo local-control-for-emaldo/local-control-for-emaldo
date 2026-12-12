@@ -1,3 +1,14 @@
+## Unreleased
+
+- **Finnish tariff preset: import markup 0.04 EUR/kWh, not 0.40** — the
+  `fi` preset (and the UI's copy of it) added 0.40 EUR/kWh to every kWh
+  bought, ten times the electricity tax plus a typical transfer fee. As a
+  flat per-kWh cost it inflated each round-trip loss tenfold, so the
+  planners saw no profit in ordinary arbitrage (e.g. 5 c at night against
+  14 c the next evening) and planned no charging at all. Installs that
+  picked the preset keep their stored value: check *Import markup* under
+  Setup → Tariff.
+
 ## v0.24.0 — 2026-12-11
 
 - **Grouped navigation, icons and flow detail popups** — the nav is grouped
