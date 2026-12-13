@@ -2394,6 +2394,16 @@ mod opt_tests {
     }
 
     #[test]
+    fn tomorrows_prices_replan_at_once() {
+        // The day-ahead prices appear around 13:00; a new price fetch must
+        // change the key so the plan is rebuilt with them, not at the next slot.
+        let (mut st, c) = (st_with(50.0), cfg_opt());
+        let before = PlanKey::new(&c, &st, 1000);
+        st.prices.updated_at += 1;
+        assert!(PlanKey::new(&c, &st, 1000) != before);
+    }
+
+    #[test]
     fn a_plan_counts_on_no_more_than_the_fuses_leave() {
         let ctx = PlannerContext::default();
         let mut c = cfg_opt();
