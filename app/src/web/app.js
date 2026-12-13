@@ -513,16 +513,31 @@ function setArc(id, active, rev) {
   }
 }
 
+// The battery counts as idle while its measured current is within this many
+// amps of zero, either way. Current is used rather than power because the
+// pack voltage scales watts, so a fixed watt limit would mean a different
+// current at every state of charge.
+const BATTERY_IDLE_A = 0.2;
+
+/// Direction of the battery flow: "charging", "discharging" or "idle". `amps`
+/// is the measured battery current (+ charging); without it (the bridge and
+/// the sign-in page have none) a small power band stands in.
+function batteryDirection(watts, amps) {
+  if (typeof amps === "number") {
+    return amps > BATTERY_IDLE_A ? "charging" : amps < -BATTERY_IDLE_A ? "discharging" : "idle";
+  }
+  return watts > 50 ? "charging" : watts < -50 ? "discharging" : "idle";
+}
+
 /// The words in the middle of the diagram: what the battery is doing now.
-function renderHubState(bat, grid) {
+function renderHubState(direction) {
   const st = $("s_state");
   if (!st) return;
-  const charging = bat > 50, discharging = bat < -50;
-  st.textContent = charging ? "CHARGING" : discharging ? "DISCHARGING" : "HOLDING";
+  st.textContent = direction === "idle" ? "IDLE" : direction.toUpperCase();
   const sub = $("s_sub");
-  if (sub) sub.textContent = charging ? "Battery is charging"
-    : discharging ? "Battery is supplying the house"
-    : "Battery is holding steady";
+  if (sub) sub.textContent = direction === "charging" ? "Battery is charging"
+    : direction === "discharging" ? "Battery is supplying the house"
+    : "Battery is idle";
 }
 
 /// Drive the flow diagram. Same element ids as the original driver page:
@@ -557,7 +572,9 @@ function renderGridPhases(watts) {
   watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + phaseText(i, w); });
 }
 
-function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
+// `extra` is optional and holds what only some sources have: `batA` (battery
+// current, A) and `priceText` (the electricity price now, already formatted).
+function renderHero(pv, grid, bat, load, soc, meta, gridPhases, extra) {
   if (!$("v_pv")) return;
   const f = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
   $("v_pv").textContent = f(pv);
@@ -565,8 +582,12 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " %";
-  renderHubState(bat, grid);
-  $("v_bat").setAttribute("class", "node-val " + (bat > 50 ? "charge" : bat < -50 ? "draw" : "node-val"));
+  const batA = extra && typeof extra.batA === "number" ? extra.batA : null;
+  const direction = batteryDirection(bat, batA);
+  renderHubState(direction);
+  $("v_bat").setAttribute("class", "node-val " + (direction === "charging" ? "charge" : direction === "discharging" ? "draw" : "node-val"));
+  const price = $("s_price");
+  if (price) price.textContent = extra && extra.priceText ? extra.priceText : "";
 
   // The battery's liquid fills the cylinder between its top and bottom rims.
   const top = 270, bot = 420, h = bot - top;
@@ -583,12 +604,12 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases) {
   // grid > 0 = import (grid -> centre, as drawn); grid < 0 = export (reverse).
   setArc("a_grid", flowMoving(grid), grid < 0);
   // bat > 0 = charging (centre -> battery, reversed); bat < 0 = discharging.
-  setArc("a_bat", flowMoving(bat), bat > 0);
+  setArc("a_bat", direction !== "idle" && flowMoving(bat), bat > 0);
   // The house only ever draws power from the centre, so its arc always runs
   // centre -> house (reversed). Forwards would show power flowing out of the house.
   setArc("a_load", flowMoving(load), true);
   renderGridPhases(gridPhases);
-  heroState = { pv, grid, bat, load, soc, gridPhases };
+  heroState = { pv, grid, bat, batA, load, soc, gridPhases };
   renderFlowDetail();
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
@@ -619,10 +640,9 @@ function describeFlow(key, h) {
     return { title: "Car charger", rows: [["Now", fmtTotal(evNow)], ["Status", evReason || "–"]] };
   }
   if (key === "bat") {
-    const direction = h.bat > 50 ? "charging" : h.bat < -50 ? "discharging" : "idle";
     return { title: "Battery", rows: [
       ["Now", fmtTotal(h.bat)],
-      ["Direction", direction],
+      ["Direction", batteryDirection(h.bat, h.batA)],
       ["Charged", h.soc == null ? "–" : Math.round(h.soc) + " %"],
     ] };
   }
@@ -1240,6 +1260,13 @@ function renderGridSlotNow(st) {
   el.textContent = text;
 }
 
+/// "Electricity price now: 0.85 kr/kWh" from the driver's price slots, or ""
+/// while there are none. The first slot is the quarter-hour under way.
+function priceNowText(prices) {
+  const slot = prices && prices.next_slots && prices.next_slots[0];
+  return slot ? "Electricity price now: " + fmtPrice(slot.eur_kwh) : "";
+}
+
 function renderDriverState(st) {
   if (!st || !st.battery) return;
   snap = st;
@@ -1255,7 +1282,7 @@ function renderDriverState(st) {
   $("soc").textContent = soc.toFixed(1) + "%";
   const dr = st.derate || {};
   $("soc-sub").innerHTML = kv([
-    ["power", fmtkW(bat) + (bat > 50 ? " charging" : bat < -50 ? " discharging" : " idle")],
+    ["power", fmtkW(bat) + " " + batteryDirection(bat, st.battery.current_a)],
     ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
     ["voltage", (st.battery.voltage_v || 0).toFixed(2) + " V"],
     ["current", (st.battery.current_a || 0).toFixed(1) + " A"],
@@ -1299,7 +1326,8 @@ function renderDriverState(st) {
     "updated " + new Date((st.updated_at || 0) * 1000).toLocaleTimeString() +
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
     (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""),
-    st.meter && st.meter.available ? st.meter.power_w : null);
+    st.meter && st.meter.available ? st.meter.power_w : null,
+    { batA: st.battery.current_a, priceText: priceNowText(st.prices) });
 
   // Device tree, the same grouping the original page had.
   let tree = "";

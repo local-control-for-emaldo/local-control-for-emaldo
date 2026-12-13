@@ -520,7 +520,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 <circle cx="560" cy="400" r="46" fill="url(#gHub)" stroke="#ff7d8a" stroke-width="2.5"/>
 <path d="M564 374 l-16 26 h12 l-4 20 l18 -28 h-12 z" fill="#ff8f9a"/>
 <rect x="490" y="470" width="140" height="26" rx="13" fill="#1b1a2c" stroke="#ff7d8a" stroke-opacity=".6"/>
-<text id="s_state" x="560" y="488" class="hub-state" text-anchor="middle">HOLDING</text>
+<text id="s_state" x="560" y="488" class="hub-state" text-anchor="middle">IDLE</text>
 <text id="s_sub" x="560" y="514" class="hub-sub" text-anchor="middle"></text>
 </svg>
 
@@ -536,6 +536,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     </div>
     <!-- Filled by app.js when a symbol above is clicked (or activated by keyboard). -->
     <div id="flow_detail" class="flow-detail small" aria-live="polite">Tap Solar, Grid, Battery or Load for details.</div>
+    <p class="small" id="s_price" style="text-align:center;margin:8px 0 0"></p>
     <p class="mut small" id="s_meta" style="text-align:center;margin:8px 0 0"></p>
   </section>
   <div class="grid">
