@@ -2,7 +2,7 @@
 
 Dated entries, newest first.
 
-## Unreleased
+## v0.16.4 — 2026-12-13
 
 - **Overview shows "IDLE" while the battery current is within ±0.2 A**, instead of
   "HOLDING". The current is the figure the overview shows (W / 690 W per A, so about
