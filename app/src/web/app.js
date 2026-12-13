@@ -1583,7 +1583,9 @@ function onPolicyApplied() {
 }
 
 function planLabel(planner) {
-  return planner === "dp" ? "Optimal plan" : "Quick plan";
+  // Every planner gets its own name; "Quick plan" is only the greedy one.
+  const names = { dp: "Optimal plan", simple: "Simple plan", simple_forecast: "History based predict plan" };
+  return names[planner] || "Quick plan";
 }
 function setPlanNote(text) {
   const note = $("planner_note");
