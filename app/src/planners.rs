@@ -62,7 +62,7 @@ pub fn registry() -> Vec<Entry> {
         },
         Entry {
             id: "simple_forecast",
-            label: "History based AI predict",
+            label: "History based predict",
             order: 3,
             make: || Arc::new(crate::simple::SimplePlanner { hold_for_later: true }),
         },

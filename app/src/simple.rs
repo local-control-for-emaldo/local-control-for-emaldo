@@ -151,7 +151,7 @@ impl api::Planner for SimplePlanner {
     }
 
     fn label(&self) -> &'static str {
-        if self.hold_for_later { "History based AI predict" } else { "Simple" }
+        if self.hold_for_later { "History based predict" } else { "Simple" }
     }
 
     fn plan(&self, input: &api::PlannerInput) -> Result<Plan, api::PlannerError> {

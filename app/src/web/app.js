@@ -1031,7 +1031,7 @@ const PLAN_OPTIONS_BASIC = [
   ["optimize:greedy", "Quick"],
   ["optimize:dp", "Optimal"],
   ["optimize:simple", "Simple"],
-  ["optimize:simple_forecast", "History based AI predict"],
+  ["optimize:simple_forecast", "History based predict"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
   ["idle", "Idle"],
