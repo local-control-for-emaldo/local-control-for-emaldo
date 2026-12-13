@@ -107,6 +107,10 @@ pub struct LoadForecastInfo {
     /// False until the recorded history is long enough for a profile; the
     /// figures are then the current load held flat.
     pub learned: bool,
+    /// Distinct days of recorded history behind the profile (0 until learned).
+    /// Tells how much the weekday pattern can be trusted.
+    #[serde(default)]
+    pub profile_days: u32,
     /// The outdoor-temperature term is part of the figures.
     pub temp_adjusted: bool,
     /// Forecast consumption from now to local midnight (kWh).

@@ -103,7 +103,10 @@ pub fn classify(path: &str) -> Option<Meta> {
     let total = "total_increasing";
     let meta = |unit, device_class, state_class| Meta { unit, device_class, state_class };
     // Checked from the most specific suffix, so `_mv` is not read as `_v`.
-    Some(if name.ends_with("_eur_kwh") {
+    Some(if name == "profile_days" {
+        // A count of days of history, not a physical quantity: unit only.
+        meta("days", "", measured)
+    } else if name.ends_with("_eur_kwh") {
         meta("EUR/kWh", "monetary", measured)
     } else if name.ends_with("_eur") {
         meta("EUR", "monetary", measured)
@@ -249,6 +252,8 @@ mod tests {
         assert_eq!(classify("meter/power_w/0").unwrap().unit, "W", "array index is skipped");
         assert_eq!(classify("prices/today_mean_eur_kwh").unwrap().unit, "EUR/kWh");
         assert_eq!(classify("battery/cycle_count"), None);
+        let days = classify("policy/load_forecast/profile_days").unwrap();
+        assert_eq!((days.unit, days.state_class), ("days", "measurement"));
     }
 
     #[test]

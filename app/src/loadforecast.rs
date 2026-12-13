@@ -41,6 +41,8 @@ pub struct LoadForecast {
     pub weekday_quarter: Vec<f64>,
     /// True once any bucket had enough samples to be trusted.
     pub learned: bool,
+    /// Distinct local days the profile was learned from (0 when not learned).
+    pub days: u32,
     /// Outdoor-temperature term added on top of the profile, when in use.
     pub temp: Option<TempTerm>,
 }
@@ -133,6 +135,7 @@ pub fn summarize(f: &LoadForecast, now: i64, fallback_load_w: f64, scale: f64) -
     let temp = f.temp.as_ref().filter(|_| f.learned);
     crate::telemetry::LoadForecastInfo {
         learned: f.learned,
+        profile_days: f.days,
         temp_adjusted: temp.is_some(),
         today_rest_kwh: kwh(now, tomorrow),
         tomorrow_kwh: kwh(tomorrow, after),
@@ -141,6 +144,12 @@ pub fn summarize(f: &LoadForecast, now: i64, fallback_load_w: f64, scale: f64) -
         w_per_degree: temp.map(|t| t.w_per_degree).unwrap_or(0.0),
         below_c: temp.map(|t| t.below_c).unwrap_or(0.0),
     }
+}
+
+/// Day class used for pooling: 0 = Monday–Friday, 1 = Saturday and Sunday.
+/// Weekday numbers follow `tm_wday` (0 = Sunday).
+pub fn day_class(dow: usize) -> usize {
+    if dow == 0 || dow == 6 { 1 } else { 0 }
 }
 
 /// Day-of-week (0 = Sunday) and quarter (0..95) of a UNIX timestamp in local
@@ -184,7 +193,9 @@ pub fn build(samples: &[Sample]) -> LoadForecast {
 pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
     let mut temp = temp.filter(|t| t.w_per_degree > 0.0 && !t.series.is_empty());
     let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); 7 * QUARTERS];
+    let mut class_buckets: Vec<Vec<f64>> = vec![Vec::new(); 2 * QUARTERS];
     let mut by_quarter: Vec<Vec<f64>> = vec![Vec::new(); QUARTERS];
+    let mut local_days: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let (mut extra_sum, mut extra_n) = (0.0, 0usize);
     for s in samples {
         if s.load <= 0.0 {
@@ -202,11 +213,13 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
             None => s.load,
         };
         let (dow, q) = local_dow_quarter(s.t);
+        local_days.insert(local_day_starts(s.t).0);
         buckets[dow * QUARTERS + q].push(load);
+        class_buckets[day_class(dow) * QUARTERS + q].push(load);
         by_quarter[q].push(load);
     }
     if temp.is_some() {
-        let enough = buckets.iter().any(|b| b.len() >= MIN_BUCKET);
+        let enough = buckets.iter().chain(class_buckets.iter()).any(|b| b.len() >= MIN_BUCKET);
         if !enough {
             return build_with(samples, None);
         }
@@ -226,7 +239,22 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
             }
         }
     }
-    // Fill gaps: any-weekday median for that quarter, then neighbour smoothing.
+    // A weekday with too few days yet borrows from its day class (Mon–Fri or
+    // Sat–Sun pooled). Households repeat the same routine on every workday, so
+    // this learns in days where a single-weekday bucket needs weeks.
+    for d in 0..7 {
+        for q in 0..QUARTERS {
+            let idx = d * QUARTERS + q;
+            if weekday_quarter[idx].is_nan() {
+                let class_bucket = &class_buckets[day_class(d) * QUARTERS + q];
+                if class_bucket.len() >= MIN_BUCKET {
+                    weekday_quarter[idx] = median(class_bucket.clone());
+                    learned = true;
+                }
+            }
+        }
+    }
+    // Fill remaining gaps: any-weekday median for that quarter, then neighbour smoothing.
     for d in 0..7 {
         for (q, qv) in by_quarter.iter().enumerate() {
             let idx = d * QUARTERS + q;
@@ -253,6 +281,7 @@ pub fn build_with(samples: &[Sample], temp: Option<TempTerm>) -> LoadForecast {
     LoadForecast {
         weekday_quarter,
         learned,
+        days: if learned { local_days.len() as u32 } else { 0 },
         temp: temp.filter(|_| learned),
     }
 }
@@ -421,6 +450,37 @@ mod tests {
         let night = f.weekday_quarter[3 * QUARTERS + 8];
         assert!(midday > 700.0, "midday {midday}");
         assert!(night < 400.0, "night {night}");
+    }
+
+    #[test]
+    fn one_week_learns_workdays_and_weekends_separately() {
+        // One week is too little for any single weekday (three raw samples per
+        // quarter per day, one day), but the pooled workday and weekend classes
+        // clear the bar: five days for workdays, two for weekends. Workdays run
+        // at 1200 W midday, weekends at 600 W.
+        let base = 1_700_000_000i64 - (1_700_000_000 % 3600);
+        let mut samples = Vec::new();
+        for q in 0..(7 * QUARTERS) {
+            let t = base + q as i64 * SECS_PER_QUARTER;
+            let (dow, qq) = local_dow_quarter(t);
+            let midday = (44..=52).contains(&qq);
+            let load = match (day_class(dow), midday) {
+                (0, true) => 1200.0,
+                (0, false) => 300.0,
+                (_, true) => 600.0,
+                (_, false) => 200.0,
+            };
+            for k in 0..3 {
+                samples.push(sample(t + k * 300, load));
+            }
+        }
+        let f = build(&samples);
+        assert!(f.learned);
+        // Tuesday (workday) and Saturday (weekend) midday come from their class.
+        let tue_mid = f.weekday_quarter[2 * QUARTERS + 48];
+        let sat_mid = f.weekday_quarter[6 * QUARTERS + 48];
+        assert!((tue_mid - 1200.0).abs() < 1.0, "workday {tue_mid}");
+        assert!((sat_mid - 600.0).abs() < 1.0, "weekend {sat_mid}");
     }
 
     #[test]
