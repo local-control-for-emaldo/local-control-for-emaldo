@@ -132,12 +132,14 @@ fn value_at(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
         .map_or(default, |(_, v)| *v)
 }
 
-/// Long quiet runs become sleep, as the user's sleep setting asks.
-fn mark_sleep(slots: &mut [PlanSlot], min_slots: usize) {
+/// Long quiet runs become sleep, as the user's sleep setting asks. A sleeping
+/// inverter leaves the house on the grid and the battery idle, so slots that are
+/// dear enough to use the battery (`awake`) are never put to sleep.
+fn mark_sleep(slots: &mut [PlanSlot], min_slots: usize, awake: impl Fn(&PlanSlot) -> bool) {
     if min_slots == 0 {
         return;
     }
-    let quiet = |s: &PlanSlot| s.intent == Intent::Idle && s.pv_w < 50.0;
+    let quiet = |s: &PlanSlot| s.intent == Intent::Idle && s.pv_w < 50.0 && !awake(s);
     for run in slots.chunk_by_mut(|a, b| quiet(a) == quiet(b)) {
         if run.len() >= min_slots && quiet(&run[0]) {
             run.iter_mut().for_each(|s| s.intent = Intent::Sleep);
@@ -326,7 +328,9 @@ impl api::Planner for SimplePlanner {
             }
         }
         let Pass { mut slots, now_average, now_breakeven, .. } = best;
-        mark_sleep(&mut slots, input.sleep_min_slots as usize);
+        mark_sleep(&mut slots, input.sleep_min_slots as usize, |s| {
+            s.price >= by_day[day_of(s.start) as usize].high
+        });
 
         let now = &slots[0];
         let today = by_day[0];
@@ -406,6 +410,17 @@ mod tests {
         let plan = FORECAST.plan(&day).unwrap();
         let peak = intents(&plan, 2).iter().filter(|i| **i == Intent::Discharge).count();
         assert!(peak >= 28, "{peak} of 32 peak slots run from the battery");
+    }
+
+    #[test]
+    fn dear_slots_are_never_put_to_sleep() {
+        // Sleep is on, the house draws nothing and the battery is full: the cheap
+        // band may sleep, but the top price must keep the inverters awake.
+        let mut day = input([0.26, 0.45, 0.60], 100.0);
+        day.sleep_min_slots = 4;
+        let plan = PLAIN.plan(&day).unwrap();
+        assert!(intents(&plan, 2).iter().all(|i| *i != Intent::Sleep), "top price slept");
+        assert!(intents(&plan, 0).contains(&Intent::Sleep), "cheap band should sleep");
     }
 
     #[test]

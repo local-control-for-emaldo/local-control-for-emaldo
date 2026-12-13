@@ -490,8 +490,13 @@ pub fn plan(inp: &Inputs) -> Plan {
     // each wake costs an inverter boot (~25 s at full draw), so single-slot
     // naps are not worth it.
     if inp.sleep_min_slots > 0 {
+        // Dear slots keep the inverters on: asleep, the house runs from the grid and the
+        // battery cannot serve the peak. Above the horizon median counts as dear.
         let eligible = |s: &PlanSlot| {
-            matches!(s.intent, Intent::Idle | Intent::Hold) && s.pv_w < 50.0 && !forced(s.start)
+            matches!(s.intent, Intent::Idle | Intent::Hold)
+                && s.pv_w < 50.0
+                && !forced(s.start)
+                && s.price < median
         };
         let mut i = 0;
         while i < slots.len() {
@@ -598,7 +603,11 @@ mod tests {
         // No PV in this fixture: every idle slot belongs to a long run and
         // must convert; no hold slots exist (bleed 0).
         assert!(p.slots.iter().any(|s| s.intent == Intent::Sleep), "no sleep slots: {}", p.reason);
-        assert!(!p.slots.iter().any(|s| s.intent == Intent::Idle), "idle left over: {}", p.reason);
+        // Idle slots that stay awake are the dear ones (at or above the median); every
+        // sleep slot is cheaper than every idle slot.
+        let sleep_max = p.slots.iter().filter(|s| s.intent == Intent::Sleep).map(|s| s.price).fold(f64::MIN, f64::max);
+        let idle_min = p.slots.iter().filter(|s| s.intent == Intent::Idle).map(|s| s.price).fold(f64::MAX, f64::min);
+        assert!(idle_min >= sleep_max, "a cheap idle slot was left awake: {}", p.reason);
         assert!(p.slots.iter().filter(|s| s.intent == Intent::Sleep).all(|s| s.power_w == 0.0));
         // Sleep beats hold: with a bleed configured, cheap non-charge slots
         // become sleep slots, not hold slots.
