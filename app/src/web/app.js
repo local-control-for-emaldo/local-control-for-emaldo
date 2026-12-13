@@ -1428,7 +1428,7 @@ function renderLoadForecast(pol) {
     + ", " + kwh(lf.tomorrow_kwh) + " tomorrow" + deg(lf.tomorrow_temp_c) + ".";
   if (!lf.learned) text += " Not enough recorded history yet, so this is the current load held flat; it becomes a learned day profile after a few days.";
   else if (lf.temp_adjusted) text += " Learned from your history, plus " + Math.round(lf.w_per_degree) + " W per degree below " + lf.below_c + " °C.";
-  else text += " Learned from your recorded history.";
+  else text += " Learned from your recorded history (" + (lf.profile_days || 0) + " days; workdays and weekends are pooled until each weekday has its own data).";
   el.textContent = text;
   el.hidden = false;
 }
