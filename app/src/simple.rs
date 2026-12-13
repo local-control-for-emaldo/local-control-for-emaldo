@@ -280,6 +280,15 @@ impl api::Planner for SimplePlanner {
                 } else if power < 0.0 {
                     stored_cost = withdraw(before_flow, stored_cost, before_flow - stored);
                 }
+                // An idle slot is run from the battery: the house draws what PV does not
+                // cover. The forecast variant counts that energy, so it does not sell
+                // energy the house is about to use. (Plain Simple keeps its old model.)
+                if hold_for_later && intent == Intent::Idle {
+                    let house_wh = (load - pv).max(0.0) * slot_h / one_way;
+                    let after = (stored - house_wh).max(stored.min(floor_wh));
+                    stored_cost = withdraw(stored, stored_cost, stored - after);
+                    stored = after;
+                }
                 slots.push(PlanSlot {
                     start,
                     price,
@@ -365,7 +374,10 @@ mod tests {
     #[test]
     fn forecast_variant_keeps_a_middle_sale_for_the_evening_peak() {
         // Full battery; the middle band clears the sell level but the peak is higher.
-        let day = input([0.26, 0.45, 0.60], 95.0);
+        // Selling from the battery is on, and the house draws nothing.
+        let mut day = input([0.26, 0.45, 0.60], 95.0);
+        day.sell_from_battery = true;
+        day.load = (0..96).map(|k| (k * 900, 0.0)).collect();
         let sold = |plan: &Plan, block: usize| {
             intents(plan, block).iter().filter(|i| **i == Intent::Discharge).count()
         };
@@ -376,6 +388,32 @@ mod tests {
         assert!(sold(&forecast, 2) > 0, "and sells at the peak instead");
         assert_eq!(FORECAST.id(), "simple_forecast");
         assert_eq!(PLAIN.id(), "simple");
+    }
+
+    #[test]
+    fn forecast_variant_keeps_energy_for_the_house_before_the_peak() {
+        // Same day, with the house drawing 1 kW all day and no sun. The middle band
+        // is held for the peak, but the house uses the battery there first, so less
+        // is left for the peak than when the house draws nothing.
+        let with_load = |watts: f64| {
+            let mut day = input([0.26, 0.45, 0.60], 95.0);
+            day.sell_from_battery = true;
+            day.load = (0..96).map(|k| (k * 900, watts)).collect();
+            day
+        };
+        let sold_at_peak = |plan: &Plan| {
+            intents(plan, 2).iter().filter(|i| **i == Intent::Discharge).count()
+        };
+        let no_load = FORECAST.plan(&with_load(0.0)).unwrap();
+        let house = FORECAST.plan(&with_load(1000.0)).unwrap();
+        assert!(sold_at_peak(&no_load) >= 8, "{}", sold_at_peak(&no_load));
+        assert!(sold_at_peak(&house) > 0, "still sells at the peak");
+        assert!(sold_at_peak(&house) <= 5, "house took the energy: {}", sold_at_peak(&house));
+        // Plain Simple does not model the house draw, so its sales are unchanged.
+        assert_eq!(
+            sold_at_peak(&PLAIN.plan(&with_load(1000.0)).unwrap()),
+            sold_at_peak(&PLAIN.plan(&with_load(0.0)).unwrap())
+        );
     }
 
     #[test]
