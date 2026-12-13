@@ -5,9 +5,9 @@ Dated entries, newest first.
 ## Unreleased
 
 - **Overview shows "IDLE" while the battery current is within ±0.2 A**, instead of
-  "HOLDING"; the battery arrow stops and its figure loses the charge/draw colour in
-  that band. Without a measured current (bridge role, sign-in page) the old ±50 W
-  band is used.
+  "HOLDING". The current is the figure the overview shows (W / 690 W per A, so about
+  ±138 W), on every page and role. The battery arrow stops and its figure loses the
+  charge/draw colour in that band.
 - **Overview shows the electricity price now** (spot price of the current
   quarter-hour, in the "Show prices in" currency) under the flow diagram. Not shown
   on the sign-in page, whose `/api/v1/live` stays limited to the flow figures.

@@ -513,20 +513,16 @@ function setArc(id, active, rev) {
   }
 }
 
-// The battery counts as idle while its measured current is within this many
-// amps of zero, either way. Current is used rather than power because the
-// pack voltage scales watts, so a fixed watt limit would mean a different
-// current at every state of charge.
+// The battery counts as idle while the current shown for it on the overview
+// (W / 690 W per A, like every other figure there) is within this many amps of
+// zero, either way. It is the shown figure and not the pack's own DC current,
+// so what the page says and what the label says always agree.
 const BATTERY_IDLE_A = 0.2;
+const BATTERY_IDLE_W = BATTERY_IDLE_A * PHASE_W_PER_A;
 
-/// Direction of the battery flow: "charging", "discharging" or "idle". `amps`
-/// is the measured battery current (+ charging); without it (the bridge and
-/// the sign-in page have none) a small power band stands in.
-function batteryDirection(watts, amps) {
-  if (typeof amps === "number") {
-    return amps > BATTERY_IDLE_A ? "charging" : amps < -BATTERY_IDLE_A ? "discharging" : "idle";
-  }
-  return watts > 50 ? "charging" : watts < -50 ? "discharging" : "idle";
+/// Direction of the battery flow: "charging", "discharging" or "idle".
+function batteryDirection(watts) {
+  return watts > BATTERY_IDLE_W ? "charging" : watts < -BATTERY_IDLE_W ? "discharging" : "idle";
 }
 
 /// The words in the middle of the diagram: what the battery is doing now.
@@ -572,8 +568,8 @@ function renderGridPhases(watts) {
   watts.forEach((w, i) => { rows[i].textContent = "L" + (i + 1) + " " + phaseText(i, w); });
 }
 
-// `extra` is optional and holds what only some sources have: `batA` (battery
-// current, A) and `priceText` (the electricity price now, already formatted).
+// `extra` is optional and holds what only some sources have: `priceText` (the
+// electricity price now, already formatted).
 function renderHero(pv, grid, bat, load, soc, meta, gridPhases, extra) {
   if (!$("v_pv")) return;
   const f = (w) => (w === undefined || w === null ? "–" : fmtkW(w));
@@ -582,8 +578,7 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases, extra) {
   $("v_bat").textContent = f(bat);
   $("v_load").textContent = f(load);
   $("v_soc").textContent = soc == null ? "–" : soc.toFixed(0) + " %";
-  const batA = extra && typeof extra.batA === "number" ? extra.batA : null;
-  const direction = batteryDirection(bat, batA);
+  const direction = batteryDirection(bat);
   renderHubState(direction);
   $("v_bat").setAttribute("class", "node-val " + (direction === "charging" ? "charge" : direction === "discharging" ? "draw" : "node-val"));
   const price = $("s_price");
@@ -609,7 +604,7 @@ function renderHero(pv, grid, bat, load, soc, meta, gridPhases, extra) {
   // centre -> house (reversed). Forwards would show power flowing out of the house.
   setArc("a_load", flowMoving(load), true);
   renderGridPhases(gridPhases);
-  heroState = { pv, grid, bat, batA, load, soc, gridPhases };
+  heroState = { pv, grid, bat, load, soc, gridPhases };
   renderFlowDetail();
   const m = $("s_meta");
   if (m) m.textContent = meta || "";
@@ -642,7 +637,7 @@ function describeFlow(key, h) {
   if (key === "bat") {
     return { title: "Battery", rows: [
       ["Now", fmtTotal(h.bat)],
-      ["Direction", batteryDirection(h.bat, h.batA)],
+      ["Direction", batteryDirection(h.bat)],
       ["Charged", h.soc == null ? "–" : Math.round(h.soc) + " %"],
     ] };
   }
@@ -1282,7 +1277,7 @@ function renderDriverState(st) {
   $("soc").textContent = soc.toFixed(1) + "%";
   const dr = st.derate || {};
   $("soc-sub").innerHTML = kv([
-    ["power", fmtkW(bat) + " " + batteryDirection(bat, st.battery.current_a)],
+    ["power", fmtkW(bat) + " " + batteryDirection(bat)],
     ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
     ["voltage", (st.battery.voltage_v || 0).toFixed(2) + " V"],
     ["current", (st.battery.current_a || 0).toFixed(1) + " A"],
@@ -1327,7 +1322,7 @@ function renderDriverState(st) {
     " · MCU " + (st.mcu && st.mcu.present ? "present" : "absent") +
     (st.faults && st.faults.length ? " · FAULTS: " + st.faults.join(", ") : ""),
     st.meter && st.meter.available ? st.meter.power_w : null,
-    { batA: st.battery.current_a, priceText: priceNowText(st.prices) });
+    { priceText: priceNowText(st.prices) });
 
   // Device tree, the same grouping the original page had.
   let tree = "";
