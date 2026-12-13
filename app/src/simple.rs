@@ -29,6 +29,23 @@ const LOW_SHARE_PERCENT: usize = 30;
 /// battery is the worst outcome for someone who wants backup power.
 const CHARGE_TOLERANCE_SHARE: f64 = 0.5;
 
+/// Share of the charge limit the plan counts on when it sizes the charge window.
+/// The fuse guard, the house load and the inverters often allow less than the
+/// limit, so a window sized for 100 % picks only the very cheapest quarter-hours
+/// and the battery is not full in the morning.
+const PLANNED_CHARGE_SHARE: f64 = 0.7;
+/// Quarter-hours added to the charge window as slack for slots that charge less
+/// than planned (a slot lost to a fuse limit, a price that moved).
+const EXTRA_FILL_SLOTS: usize = 4;
+
+/// Catch-up: if the battery would not be full when the first expensive period
+/// starts, the charge tolerance is raised through these shares of the gap
+/// between "low" and "use from" (always below it, so charging never undoes a
+/// discharge). The first share is the normal one, `CHARGE_TOLERANCE_SHARE`.
+const CATCH_UP_SHARES: [f64; 4] = [CHARGE_TOLERANCE_SHARE, 0.75, 0.9, 0.99];
+/// Short of full by more than this share of the capacity counts as not full.
+const FULL_MARGIN_SHARE: f64 = 0.03;
+
 pub struct SimplePlanner;
 
 #[derive(Clone, Copy)]
@@ -76,11 +93,28 @@ fn withdraw(stored_wh: f64, cost: f64, removed_wh: f64) -> f64 {
     cost * (1.0 - (removed_wh / stored_wh).clamp(0.0, 1.0))
 }
 
-/// Highest buying price at which to charge with `stored` Wh in the battery.
-fn charge_ceiling(level: Levels, stored: f64, floor_wh: f64, full_wh: f64) -> f64 {
+/// Quarter-hours to plan for filling `usable_wh`: counted at a share of the charge
+/// limit, plus slack, so one slot lost to a fuse limit does not leave it short.
+fn fill_slots(usable_wh: f64, one_way: f64, charge_limit_w: f64, slot_h: f64) -> usize {
+    let planned_w = charge_limit_w * PLANNED_CHARGE_SHARE;
+    (usable_wh / one_way / (planned_w * slot_h)).ceil() as usize + EXTRA_FILL_SLOTS
+}
+
+/// Highest buying price at which to charge with `stored` Wh in the battery: "low" plus
+/// `share` of the gap to "use from", scaled by how empty the battery is.
+fn charge_ceiling(level: Levels, stored: f64, floor_wh: f64, full_wh: f64, share: f64) -> f64 {
     let span = (full_wh - floor_wh).max(1.0);
     let emptiness = 1.0 - ((stored - floor_wh) / span).clamp(0.0, 1.0);
-    level.low + CHARGE_TOLERANCE_SHARE * emptiness * (level.high - level.low)
+    level.low + share * emptiness * (level.high - level.low)
+}
+
+/// The result of one pass over the horizon.
+struct Pass {
+    slots: Vec<PlanSlot>,
+    /// Energy stored at the start of each slot.
+    stored_at: Vec<f64>,
+    now_average: f64,
+    now_breakeven: f64,
 }
 
 /// The sample covering `t`, else `default`.
@@ -134,8 +168,7 @@ impl api::Planner for SimplePlanner {
         );
         let floor_wh = input.capacity_wh * floor / 100.0;
         let full_wh = input.capacity_wh * input.max_soc_percent.clamp(floor, 100.0) / 100.0;
-        let slots_to_fill =
-            ((full_wh - floor_wh) / one_way / (input.charge_limit_w * slot_h)).ceil() as usize;
+        let slots_to_fill = fill_slots(full_wh - floor_wh, one_way, input.charge_limit_w, slot_h);
 
         // Charging is judged per day ahead: tomorrow is charged in tomorrow's cheap hours.
         // The use price is not per day. If it were, an expensive day's own cheap hours
@@ -166,73 +199,101 @@ impl api::Planner for SimplePlanner {
         let wear = input.wear_eur_per_kwh.max(0.0);
         let one_way = input.round_trip_eff.clamp(0.5, 1.0).sqrt();
 
-        let mut stored = (input.capacity_wh * input.soc / 100.0).max(0.0);
-        // EUR paid for the stored energy, grid price plus wear per kWh taken in. Its
-        // average per kWh stored is the price a sale has to beat. PV surplus is free.
-        let mut stored_cost = stored / 1000.0 * (horizon_low + wear) / one_way;
-        let mut slots = Vec::with_capacity(future.len());
-        let mut now_average = horizon_low;
-        let mut now_breakeven = 0.0;
-        for &(start, price) in &future {
-            let level = by_day[day_of(start) as usize];
-            let pv = value_at(&input.pv, start, 0.0).max(0.0);
-            let load = value_at(&input.load, start, input.load_now_w).max(0.0);
-            let before_drain = stored;
-            stored = (stored - input.self_consumption_w.max(0.0) * slot_h).max(stored.min(floor_wh));
-            stored_cost = withdraw(before_drain, stored_cost, before_drain - stored);
-            let room_w = (full_wh - stored).max(0.0) / one_way / slot_h;
-            let available_w = (stored - floor_wh).max(0.0) * one_way / slot_h;
-            let average = if stored > 0.0 { stored_cost / (stored / 1000.0) } else { horizon_low };
-            let breakeven = sell_from(average, input);
-            if slots.is_empty() {
-                now_average = average;
-                now_breakeven = breakeven;
-            }
-
-            let mut intent = Intent::Idle;
-            let mut power = 0.0;
-            if input.forced_idle.contains(&start) {
-                // The schedule pins this quarter-hour.
-            } else if price <= charge_ceiling(level, stored, floor_wh, full_wh)
-                && room_w >= MIN_ACTION_W
-            {
-                intent = Intent::Charge;
-                power = input.charge_limit_w.min(room_w);
-            } else if pv > load && room_w >= MIN_ACTION_W {
-                intent = Intent::SelfUse;
-                power = (pv - load).min(input.charge_limit_w).min(room_w);
-            } else if price >= breakeven && !input.ev_slots.contains(&start) {
-                let wanted = if input.sell_from_battery {
-                    input.discharge_limit_w
-                } else {
-                    (load - pv).max(0.0).min(input.discharge_limit_w)
-                };
-                let out = wanted.min(available_w);
-                if out >= MIN_ACTION_W {
-                    intent = Intent::Discharge;
-                    power = -out;
+        // One pass over the horizon with charge tolerance `share`.
+        let simulate = |share: f64| -> Pass {
+            let mut stored = (input.capacity_wh * input.soc / 100.0).max(0.0);
+            // EUR paid for the stored energy, grid price plus wear per kWh taken in. Its
+            // average per kWh stored is the price a sale has to beat. PV surplus is free.
+            let mut stored_cost = stored / 1000.0 * (horizon_low + wear) / one_way;
+            let mut slots = Vec::with_capacity(future.len());
+            let mut stored_at = Vec::with_capacity(future.len());
+            let mut now_average = horizon_low;
+            let mut now_breakeven = 0.0;
+            for &(start, price) in &future {
+                let level = by_day[day_of(start) as usize];
+                let pv = value_at(&input.pv, start, 0.0).max(0.0);
+                let load = value_at(&input.load, start, input.load_now_w).max(0.0);
+                let before_drain = stored;
+                stored = (stored - input.self_consumption_w.max(0.0) * slot_h).max(stored.min(floor_wh));
+                stored_cost = withdraw(before_drain, stored_cost, before_drain - stored);
+                stored_at.push(stored);
+                let room_w = (full_wh - stored).max(0.0) / one_way / slot_h;
+                let available_w = (stored - floor_wh).max(0.0) * one_way / slot_h;
+                let average = if stored > 0.0 { stored_cost / (stored / 1000.0) } else { horizon_low };
+                let breakeven = sell_from(average, input);
+                if slots.is_empty() {
+                    now_average = average;
+                    now_breakeven = breakeven;
                 }
+
+                let mut intent = Intent::Idle;
+                let mut power = 0.0;
+                if input.forced_idle.contains(&start) {
+                    // The schedule pins this quarter-hour.
+                } else if price <= charge_ceiling(level, stored, floor_wh, full_wh, share)
+                    && room_w >= MIN_ACTION_W
+                {
+                    intent = Intent::Charge;
+                    power = input.charge_limit_w.min(room_w);
+                } else if pv > load && room_w >= MIN_ACTION_W {
+                    intent = Intent::SelfUse;
+                    power = (pv - load).min(input.charge_limit_w).min(room_w);
+                } else if price >= breakeven && !input.ev_slots.contains(&start) {
+                    let wanted = if input.sell_from_battery {
+                        input.discharge_limit_w
+                    } else {
+                        (load - pv).max(0.0).min(input.discharge_limit_w)
+                    };
+                    let out = wanted.min(available_w);
+                    if out >= MIN_ACTION_W {
+                        intent = Intent::Discharge;
+                        power = -out;
+                    }
+                }
+                let before_flow = stored;
+                stored += if power > 0.0 {
+                    power * slot_h * one_way
+                } else {
+                    power * slot_h / one_way
+                };
+                if intent == Intent::Charge {
+                    stored_cost += power * slot_h / 1000.0 * (price + wear);
+                } else if power < 0.0 {
+                    stored_cost = withdraw(before_flow, stored_cost, before_flow - stored);
+                }
+                slots.push(PlanSlot {
+                    start,
+                    price,
+                    pv_w: pv,
+                    intent,
+                    power_w: power.trunc(),
+                    estimated: input.estimated_from.is_some_and(|from| start >= from),
+                });
             }
-            let before_flow = stored;
-            stored += if power > 0.0 {
-                power * slot_h * one_way
-            } else {
-                power * slot_h / one_way
-            };
-            if intent == Intent::Charge {
-                stored_cost += power * slot_h / 1000.0 * (price + wear);
-            } else if power < 0.0 {
-                stored_cost = withdraw(before_flow, stored_cost, before_flow - stored);
+            Pass { slots, stored_at, now_average, now_breakeven }
+        };
+
+        // Catch-up: the first period dear enough to use the battery needs it full. If
+        // the normal pass leaves it short (a throttled night), raise the charge
+        // tolerance step by step and keep the pass that gets fullest by then.
+        let peak = future
+            .iter()
+            .position(|&(start, price)| price >= by_day[day_of(start) as usize].high)
+            .filter(|&k| k > 0);
+        let short_of_full = |pass: &Pass| {
+            peak.is_some_and(|k| pass.stored_at[k] < full_wh - FULL_MARGIN_SHARE * input.capacity_wh)
+        };
+        let mut best = simulate(CATCH_UP_SHARES[0]);
+        for &share in &CATCH_UP_SHARES[1..] {
+            if !short_of_full(&best) {
+                break;
             }
-            slots.push(PlanSlot {
-                start,
-                price,
-                pv_w: pv,
-                intent,
-                power_w: power.trunc(),
-                estimated: input.estimated_from.is_some_and(|from| start >= from),
-            });
+            let next = simulate(share);
+            if next.stored_at[peak.unwrap_or(0)] > best.stored_at[peak.unwrap_or(0)] {
+                best = next;
+            }
         }
+        let Pass { mut slots, now_average, now_breakeven, .. } = best;
         mark_sleep(&mut slots, input.sleep_min_slots as usize);
 
         let now = &slots[0];
@@ -324,12 +385,12 @@ mod tests {
         // low 0.26, use from about 0.346: tolerance reaches 0.26 + 0.5 x 0.086 x emptiness.
         let level = Levels { low: 0.26, high: 0.346 };
         let (floor, full) = (2250.0, 14250.0);
-        assert!((charge_ceiling(level, floor, floor, full) - 0.303).abs() < 1e-9);
-        let half = charge_ceiling(level, 8250.0, floor, full);
+        assert!((charge_ceiling(level, floor, floor, full, CHARGE_TOLERANCE_SHARE) - 0.303).abs() < 1e-9);
+        let half = charge_ceiling(level, 8250.0, floor, full, CHARGE_TOLERANCE_SHARE);
         assert!(half > 0.26 && half < 0.303, "{half}");
-        assert_eq!(charge_ceiling(level, full, floor, full), 0.26);
+        assert_eq!(charge_ceiling(level, full, floor, full, CHARGE_TOLERANCE_SHARE), 0.26);
         // Never reaches the use price, so charging never undoes a discharge.
-        assert!(charge_ceiling(level, 0.0, floor, full) < level.high);
+        assert!(charge_ceiling(level, 0.0, floor, full, CHARGE_TOLERANCE_SHARE) < level.high);
     }
 
     #[test]
@@ -376,6 +437,61 @@ mod tests {
         let plan = SimplePlanner.plan(&quiet).unwrap();
         assert_eq!(plan.slots[0].power_w, 0.0);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Sleep));
+    }
+
+    #[test]
+    fn the_charge_window_is_sized_for_less_than_full_power_plus_slack() {
+        // 12 kWh usable at 10 kW: 5 slots at full power, 7 at 70 %, plus the slack.
+        let slots = fill_slots(12_000.0, 1.0, 10_000.0, 0.25);
+        assert_eq!(slots, 7 + EXTRA_FILL_SLOTS);
+        assert!(slots > 5 + 2, "must leave real slack over the full-power count");
+    }
+
+    /// One day, 15 min slots: `cheap` quarter-hours at 0.26, then `mid` at `mid_price`,
+    /// then the peak at 0.45. Slow charging (1 kW) so the cheap hours do not fill it.
+    fn behind_schedule(cheap: usize, mid: usize, mid_price: f64) -> api::PlannerInput {
+        let mut day = input([0.26, 0.26, 0.26], 15.0);
+        day.charge_limit_w = 1000.0;
+        day.prices = (0..96)
+            .map(|k| {
+                let price = match k {
+                    k if k < cheap => 0.26,
+                    k if k < cheap + mid => mid_price,
+                    _ => 0.45,
+                };
+                (k as i64 * 900, price, price)
+            })
+            .collect();
+        day
+    }
+
+    #[test]
+    fn charges_a_little_dearer_when_the_cheap_hours_will_not_fill_it() {
+        // 30 cheap quarters at 1 kW leave it about 60 % full; 0.285 is above the normal
+        // tolerance but still under the use price (about 0.346), so it is used to catch up.
+        let plan = SimplePlanner.plan(&behind_schedule(30, 10, 0.285)).unwrap();
+        assert!(
+            plan.slots[30..40].iter().any(|s| s.intent == Intent::Charge),
+            "must top up before the peak"
+        );
+    }
+
+    #[test]
+    fn catching_up_never_charges_at_the_use_price() {
+        let plan = SimplePlanner.plan(&behind_schedule(30, 10, 0.40)).unwrap();
+        assert!(
+            plan.slots[30..40].iter().all(|s| s.intent != Intent::Charge),
+            "0.40 is above what discharging pays, so charging then would be a loss"
+        );
+    }
+
+    #[test]
+    fn no_catching_up_when_nothing_dear_follows() {
+        // No peak to be ready for: the 0.285 quarters are not worth charging at.
+        let mut day = behind_schedule(30, 66, 0.285);
+        day.prices.iter_mut().for_each(|p| p.1 = p.1.min(0.285));
+        let plan = SimplePlanner.plan(&day).unwrap();
+        assert!(plan.slots[30..].iter().all(|s| s.intent != Intent::Charge));
     }
 
     #[test]

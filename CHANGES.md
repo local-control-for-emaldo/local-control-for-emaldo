@@ -2,6 +2,15 @@
 
 Dated entries, newest first.
 
+## Unreleased
+
+- **Simple leaves slack in the charge window and catches up.** The window of
+  cheap quarter-hours is now sized for 70 % of the charge limit plus four extra
+  quarter-hours, so a night with fuse-guard limits no longer ends short of full.
+  If the battery would not be full when the first dear period starts, the charge
+  tolerance is raised in steps (up to 99 % of the gap to the use price, never
+  above it). Selling is unchanged.
+
 ## v0.16.2 — 2026-12-12
 
 - **Simple sells against what the stored energy cost.** The sell price is the
