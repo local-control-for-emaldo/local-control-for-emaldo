@@ -242,6 +242,7 @@ impl api::Planner for SimplePlanner {
                     now_breakeven = breakeven;
                 }
 
+                let holding = hold_for_later && later_best[k] - wear > price + min_spread;
                 let mut intent = Intent::Idle;
                 let mut power = 0.0;
                 if input.forced_idle.contains(&start) {
@@ -254,10 +255,13 @@ impl api::Planner for SimplePlanner {
                 } else if pv > load && room_w >= MIN_ACTION_W {
                     intent = Intent::SelfUse;
                     power = (pv - load).min(input.charge_limit_w).min(room_w);
-                } else if price >= breakeven
-                    && !input.ev_slots.contains(&start)
-                    && !(hold_for_later && later_best[k] - wear > price + min_spread)
-                {
+                } else if price >= breakeven && !input.ev_slots.contains(&start) && holding {
+                    // A higher price comes later: the grid carries the house and the
+                    // battery keeps its energy for that price (Hold, not Idle, which
+                    // would run the house from the battery).
+                    intent = Intent::Hold;
+                    power = input.self_consumption_w.max(0.0);
+                } else if price >= breakeven && !input.ev_slots.contains(&start) {
                     let wanted = if input.sell_from_battery {
                         input.discharge_limit_w
                     } else {
@@ -391,29 +395,31 @@ mod tests {
     }
 
     #[test]
-    fn forecast_variant_keeps_energy_for_the_house_before_the_peak() {
-        // Same day, with the house drawing 1 kW all day and no sun. The middle band
-        // is held for the peak, but the house uses the battery there first, so less
-        // is left for the peak than when the house draws nothing.
-        let with_load = |watts: f64| {
-            let mut day = input([0.26, 0.45, 0.60], 95.0);
-            day.sell_from_battery = true;
-            day.load = (0..96).map(|k| (k * 900, watts)).collect();
-            day
-        };
-        let sold_at_peak = |plan: &Plan| {
-            intents(plan, 2).iter().filter(|i| **i == Intent::Discharge).count()
-        };
-        let no_load = FORECAST.plan(&with_load(0.0)).unwrap();
-        let house = FORECAST.plan(&with_load(1000.0)).unwrap();
-        assert!(sold_at_peak(&no_load) >= 8, "{}", sold_at_peak(&no_load));
-        assert!(sold_at_peak(&house) > 0, "still sells at the peak");
-        assert!(sold_at_peak(&house) <= 5, "house took the energy: {}", sold_at_peak(&house));
-        // Plain Simple does not model the house draw, so its sales are unchanged.
-        assert_eq!(
-            sold_at_peak(&PLAIN.plan(&with_load(1000.0)).unwrap()),
-            sold_at_peak(&PLAIN.plan(&with_load(0.0)).unwrap())
-        );
+    fn without_export_the_house_runs_from_the_battery_at_the_top_price() {
+        // Export off (the site's setting): the battery only carries the house. A full
+        // battery, a 1.5 kW house all day and a 4 h top price must run the house from the
+        // battery for the whole top period. Plain Simple is not checked here: it runs the
+        // house from the battery in the middle band too, so the battery is empty by then.
+        let mut day = input([0.26, 0.45, 0.60], 100.0);
+        day.sell_from_battery = false;
+        day.load = (0..96).map(|k| (k * 900, 1500.0)).collect();
+        let plan = FORECAST.plan(&day).unwrap();
+        let peak = intents(&plan, 2).iter().filter(|i| **i == Intent::Discharge).count();
+        assert!(peak >= 28, "{peak} of 32 peak slots run from the battery");
+    }
+
+    #[test]
+    fn forecast_variant_holds_the_middle_band_on_grid_power() {
+        // The middle band is held for the peak. The grid carries the house there, so
+        // the battery keeps its energy: no Idle (battery-run) slots and the peak still sells.
+        let mut day = input([0.26, 0.45, 0.60], 95.0);
+        day.sell_from_battery = true;
+        day.load = (0..96).map(|k| (k * 900, 1000.0)).collect();
+        let plan = FORECAST.plan(&day).unwrap();
+        let middle = intents(&plan, 1);
+        assert!(middle.iter().all(|i| *i == Intent::Hold), "middle band is held on grid power");
+        let sold_at_peak = intents(&plan, 2).iter().filter(|i| **i == Intent::Discharge).count();
+        assert!(sold_at_peak >= 8, "peak sells: {sold_at_peak}");
     }
 
     #[test]
