@@ -2,6 +2,17 @@
 
 Dated entries, newest first.
 
+## v0.17.1 — 2026-12-13
+
+- **Sleep no longer covers the expensive hours.** Slots dear enough to use the battery stay
+  awake: in Simple at or above its use-from price, in the Quick and Optimal planners above
+  the day's median price. The battery now serves the house at the top price instead of the
+  inverters sleeping through it. Cheap slots still sleep.
+- **History based predict holds the middle band on grid power** when a higher price comes
+  later, so the battery keeps its energy for the top price.
+- **Plan preview names the planner it shows** (it said "Quick plan" for every planner except
+  Optimal).
+
 ## v0.17.0 — 2026-12-13
 
 - **New optimizer mode "History based predict"** (planner id `simple_forecast`). It works like
