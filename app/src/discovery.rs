@@ -18,6 +18,7 @@ pub fn mode_label(st: &State) -> String {
         "optimize" => match st.policy.planner.as_str() {
             "dp" => "optimal".to_string(),
             "simple" => "simple".to_string(),
+            "simple_forecast" => "simple_forecast".to_string(),
             _ => "quick".to_string(),
         },
         other => other.to_string(),
@@ -332,7 +333,7 @@ pub fn publish_discovery(
     add("select", "work_mode", "Work mode", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
-        "options": ["auto", "quick", "optimal", "simple", "idle", "charge", "discharge"],
+        "options": ["auto", "quick", "optimal", "simple", "simple_forecast", "idle", "charge", "discharge"],
         "entity_category": "config"}));
     add("sensor", "battery_soc", "Battery SOC", serde_json::json!({
         "stat_t": format!("{base}/battery/soc_percent"), "unit_of_meas": "%", "dev_cla": "battery"}));

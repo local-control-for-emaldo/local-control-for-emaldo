@@ -58,7 +58,13 @@ pub fn registry() -> Vec<Entry> {
             id: "simple",
             label: "Simple",
             order: 2,
-            make: || Arc::new(crate::simple::SimplePlanner),
+            make: || Arc::new(crate::simple::SimplePlanner { hold_for_later: false }),
+        },
+        Entry {
+            id: "simple_forecast",
+            label: "History based AI predict",
+            order: 3,
+            make: || Arc::new(crate::simple::SimplePlanner { hold_for_later: true }),
         },
     ];
     // --- third-party models (feature-gated) -------------------------------

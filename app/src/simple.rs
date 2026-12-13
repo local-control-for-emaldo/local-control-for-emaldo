@@ -46,7 +46,14 @@ const CATCH_UP_SHARES: [f64; 4] = [CHARGE_TOLERANCE_SHARE, 0.75, 0.9, 0.99];
 /// Short of full by more than this share of the capacity counts as not full.
 const FULL_MARGIN_SHARE: f64 = 0.03;
 
-pub struct SimplePlanner;
+/// The Simple planner. With `hold_for_later` it also keeps stored energy back
+/// from a sale when a higher price comes later in the horizon. Without it, a
+/// morning price above the sell level empties the battery and the evening peak
+/// is bought from the grid (13 Dec: sold at about 4.5 EUR-öre, peak 6.5).
+#[derive(Clone, Copy)]
+pub struct SimplePlanner {
+    pub hold_for_later: bool,
+}
 
 #[derive(Clone, Copy)]
 struct Levels {
@@ -140,11 +147,11 @@ fn mark_sleep(slots: &mut [PlanSlot], min_slots: usize) {
 
 impl api::Planner for SimplePlanner {
     fn id(&self) -> &'static str {
-        "simple"
+        if self.hold_for_later { "simple_forecast" } else { "simple" }
     }
 
     fn label(&self) -> &'static str {
-        "Simple"
+        if self.hold_for_later { "History based AI predict" } else { "Simple" }
     }
 
     fn plan(&self, input: &api::PlannerInput) -> Result<Plan, api::PlannerError> {
@@ -198,6 +205,15 @@ impl api::Planner for SimplePlanner {
         let horizon_low = lows.iter().copied().fold(f64::INFINITY, f64::min);
         let wear = input.wear_eur_per_kwh.max(0.0);
         let one_way = input.round_trip_eff.clamp(0.5, 1.0).sqrt();
+        // The highest price after each slot. With `hold_for_later`, a sale is held
+        // back while a later price beats it by more than the wear and the minimum
+        // spread: the energy is still in the battery when that price comes.
+        let mut later_best = vec![f64::NEG_INFINITY; future.len()];
+        for k in (0..future.len().saturating_sub(1)).rev() {
+            later_best[k] = later_best[k + 1].max(future[k + 1].1);
+        }
+        let hold_for_later = self.hold_for_later;
+        let min_spread = input.min_spread.max(0.0);
 
         // One pass over the horizon with charge tolerance `share`.
         let simulate = |share: f64| -> Pass {
@@ -209,7 +225,7 @@ impl api::Planner for SimplePlanner {
             let mut stored_at = Vec::with_capacity(future.len());
             let mut now_average = horizon_low;
             let mut now_breakeven = 0.0;
-            for &(start, price) in &future {
+            for (k, &(start, price)) in future.iter().enumerate() {
                 let level = by_day[day_of(start) as usize];
                 let pv = value_at(&input.pv, start, 0.0).max(0.0);
                 let load = value_at(&input.load, start, input.load_now_w).max(0.0);
@@ -238,7 +254,10 @@ impl api::Planner for SimplePlanner {
                 } else if pv > load && room_w >= MIN_ACTION_W {
                     intent = Intent::SelfUse;
                     power = (pv - load).min(input.charge_limit_w).min(room_w);
-                } else if price >= breakeven && !input.ev_slots.contains(&start) {
+                } else if price >= breakeven
+                    && !input.ev_slots.contains(&start)
+                    && !(hold_for_later && later_best[k] - wear > price + min_spread)
+                {
                     let wanted = if input.sell_from_battery {
                         input.discharge_limit_w
                     } else {
@@ -316,6 +335,9 @@ mod tests {
     use super::*;
     use api::Planner;
 
+    const PLAIN: SimplePlanner = SimplePlanner { hold_for_later: false };
+    const FORECAST: SimplePlanner = SimplePlanner { hold_for_later: true };
+
     /// A day of quarter-hours: eight hours at each of three prices.
     fn input(prices: [f64; 3], soc: f64) -> api::PlannerInput {
         let mut input: api::PlannerInput = serde_json::from_value(serde_json::json!({
@@ -341,8 +363,24 @@ mod tests {
     }
 
     #[test]
+    fn forecast_variant_keeps_a_middle_sale_for_the_evening_peak() {
+        // Full battery; the middle band clears the sell level but the peak is higher.
+        let day = input([0.26, 0.45, 0.60], 95.0);
+        let sold = |plan: &Plan, block: usize| {
+            intents(plan, block).iter().filter(|i| **i == Intent::Discharge).count()
+        };
+        let plain = PLAIN.plan(&day).unwrap();
+        assert!(sold(&plain, 1) > 0, "plain Simple sells in the middle band");
+        let forecast = FORECAST.plan(&day).unwrap();
+        assert_eq!(sold(&forecast, 1), 0, "forecast variant holds it back");
+        assert!(sold(&forecast, 2) > 0, "and sells at the peak instead");
+        assert_eq!(FORECAST.id(), "simple_forecast");
+        assert_eq!(PLAIN.id(), "simple");
+    }
+
+    #[test]
     fn charges_when_low_holds_in_between_and_uses_the_top() {
-        let plan = SimplePlanner.plan(&input([0.26, 0.31, 0.40], 15.0)).unwrap();
+        let plan = PLAIN.plan(&input([0.26, 0.31, 0.40], 15.0)).unwrap();
         assert_eq!(plan.now_intent, Intent::Charge);
         assert_eq!(plan.now_power_w, 2000);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Idle), "0.31 is neither low nor high");
@@ -358,7 +396,7 @@ mod tests {
             let price = [0.285, 0.31, 0.358][(k as usize - 96) / 32];
             (k * 900, price, price)
         }));
-        let plan = SimplePlanner.plan(&two_days).unwrap();
+        let plan = PLAIN.plan(&two_days).unwrap();
         let peak_day_one = &plan.slots[96 + 64..192];
         assert!(
             peak_day_one.iter().any(|s| s.intent == Intent::Discharge),
@@ -374,7 +412,7 @@ mod tests {
             let price = [0.31, 0.33, 0.40][(k as usize - 96) / 32];
             (k * 900, price, price)
         }));
-        let plan = SimplePlanner.plan(&two_days).unwrap();
+        let plan = PLAIN.plan(&two_days).unwrap();
         let day_one = &plan.slots[96..192];
         assert!(!day_one[..64].iter().any(|s| s.intent == Intent::Discharge), "0.31 and 0.33 lose money");
         assert!(day_one[64..].iter().any(|s| s.intent == Intent::Discharge), "0.40 clears the cost");
@@ -398,21 +436,21 @@ mod tests {
         // At 500 W a full charge would take the whole day.
         let mut slow = input([0.26, 0.31, 0.40], 90.0);
         slow.charge_limit_w = 500.0;
-        let plan = SimplePlanner.plan(&slow).unwrap();
+        let plan = PLAIN.plan(&slow).unwrap();
         assert!(intents(&plan, 1).iter().all(|i| *i != Intent::Charge), "0.31 is not low");
         assert!(intents(&plan, 2).contains(&Intent::Discharge), "the top must still be used");
     }
 
     #[test]
     fn stays_charged_when_the_difference_is_too_small() {
-        let plan = SimplePlanner.plan(&input([0.26, 0.28, 0.30], 15.0)).unwrap();
+        let plan = PLAIN.plan(&input([0.26, 0.28, 0.30], 15.0)).unwrap();
         assert_eq!(plan.now_intent, Intent::Charge, "low is charged whatever follows");
         assert!(plan.slots.iter().all(|s| s.intent != Intent::Discharge));
     }
 
     #[test]
     fn a_flat_day_fills_the_battery_and_leaves_it_full() {
-        let plan = SimplePlanner.plan(&input([0.30, 0.30, 0.30], 15.0)).unwrap();
+        let plan = PLAIN.plan(&input([0.30, 0.30, 0.30], 15.0)).unwrap();
         let charged: f64 = plan.slots.iter().map(|s| s.power_w.max(0.0) * 0.25).sum();
         assert!(charged > 11_000.0, "{charged}");
         assert!(plan.slots.iter().all(|s| s.power_w >= 0.0));
@@ -420,7 +458,7 @@ mod tests {
 
     #[test]
     fn never_discharges_below_the_floor_nor_overfills() {
-        let plan = SimplePlanner.plan(&input([0.40, 0.26, 0.40], 50.0)).unwrap();
+        let plan = PLAIN.plan(&input([0.40, 0.26, 0.40], 50.0)).unwrap();
         let mut soc = 50.0;
         for s in &plan.slots {
             let wh = s.power_w * 0.25;
@@ -434,7 +472,7 @@ mod tests {
         let mut quiet = input([0.26, 0.31, 0.40], 15.0);
         quiet.sleep_min_slots = 4;
         quiet.forced_idle = vec![0];
-        let plan = SimplePlanner.plan(&quiet).unwrap();
+        let plan = PLAIN.plan(&quiet).unwrap();
         assert_eq!(plan.slots[0].power_w, 0.0);
         assert!(intents(&plan, 1).iter().all(|i| *i == Intent::Sleep));
     }
@@ -469,7 +507,7 @@ mod tests {
     fn charges_a_little_dearer_when_the_cheap_hours_will_not_fill_it() {
         // 30 cheap quarters at 1 kW leave it about 60 % full; 0.285 is above the normal
         // tolerance but still under the use price (about 0.346), so it is used to catch up.
-        let plan = SimplePlanner.plan(&behind_schedule(30, 10, 0.285)).unwrap();
+        let plan = PLAIN.plan(&behind_schedule(30, 10, 0.285)).unwrap();
         assert!(
             plan.slots[30..40].iter().any(|s| s.intent == Intent::Charge),
             "must top up before the peak"
@@ -478,7 +516,7 @@ mod tests {
 
     #[test]
     fn catching_up_never_charges_at_the_use_price() {
-        let plan = SimplePlanner.plan(&behind_schedule(30, 10, 0.40)).unwrap();
+        let plan = PLAIN.plan(&behind_schedule(30, 10, 0.40)).unwrap();
         assert!(
             plan.slots[30..40].iter().all(|s| s.intent != Intent::Charge),
             "0.40 is above what discharging pays, so charging then would be a loss"
@@ -490,7 +528,7 @@ mod tests {
         // No peak to be ready for: the 0.285 quarters are not worth charging at.
         let mut day = behind_schedule(30, 66, 0.285);
         day.prices.iter_mut().for_each(|p| p.1 = p.1.min(0.285));
-        let plan = SimplePlanner.plan(&day).unwrap();
+        let plan = PLAIN.plan(&day).unwrap();
         assert!(plan.slots[30..].iter().all(|s| s.intent != Intent::Charge));
     }
 
@@ -498,6 +536,6 @@ mod tests {
     fn refuses_unusable_input() {
         let mut empty = input([0.3; 3], 50.0);
         empty.prices.clear();
-        assert!(SimplePlanner.plan(&empty).is_err());
+        assert!(PLAIN.plan(&empty).is_err());
     }
 }

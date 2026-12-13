@@ -1031,6 +1031,7 @@ const PLAN_OPTIONS_BASIC = [
   ["optimize:greedy", "Quick"],
   ["optimize:dp", "Optimal"],
   ["optimize:simple", "Simple"],
+  ["optimize:simple_forecast", "History based AI predict"],
 ];
 const PLAN_OPTIONS_ADV = PLAN_OPTIONS_BASIC.concat([
   ["idle", "Idle"],
@@ -1049,6 +1050,7 @@ const MODES_ALL = ["auto", "optimize", "idle", "charge", "discharge"];
 const PLANNER_HELP = {
   "greedy": "Quick heuristic: charges in clearly cheap quarters and discharges in clearly expensive ones. Fast, easy to follow, and captures most of the savings.",
   "simple": "Charges whenever the price is low and uses the battery only when the price is high enough above that; otherwise it keeps the charge.",
+  "simple_forecast": "Like Simple, but keeps stored energy for a higher price later in the next 24 hours instead of selling early. Uses the solar forecast and the learned household usage when they are available.",
   "dp": "Full cost-optimal plan: works out the cheapest possible schedule for the whole planning horizon at once, taking the buy and sell prices, solar and your usage into account. Uses a little more CPU but typically saves a bit more.",
 };
 
