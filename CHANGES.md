@@ -2,7 +2,7 @@
 
 Dated entries, newest first.
 
-## Unreleased
+## v0.16.3 — 2026-12-13
 
 - **Simple leaves slack in the charge window and catches up.** The window of
   cheap quarter-hours is now sized for 70 % of the charge limit plus four extra
