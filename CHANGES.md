@@ -2,6 +2,19 @@
 
 Dated entries, newest first.
 
+## v0.17.0 — 2026-12-13
+
+- **New optimizer mode "History based predict"** (planner id `simple_forecast`). It works like
+  Simple, but keeps stored energy for a higher price later in the next 24 hours instead of selling
+  early, and it counts the house's expected use from the battery in idle slots. It uses the learned
+  household usage and the solar forecast. Simple itself is unchanged. Select it on the Plan page,
+  or in Home Assistant under Work mode.
+- **Usage profile learns sooner.** A weekday with too little history borrows from all workdays
+  (Mon–Fri) or all weekend days, so a routine is usable after about a week instead of several.
+- **Plan page shows how many days the usage profile is based on.** Home Assistant gets
+  `policy/load_forecast/profile_days` (days).
+- **Prices for tomorrow replan the plan at once** when they are published (about 13:00).
+
 ## v0.16.4 — 2026-12-13
 
 - **Overview shows "IDLE" while the battery current is within ±0.2 A**, instead of
