@@ -1,4 +1,4 @@
-## 2026-12-25 — Optimal planner: zero-watt Sleep restored
+## v0.36.2 — 2026-12-25
 
 - **The Optimal (DP) planner ordered a standby-compensation charge (typically
   ~200 W) in every planned Sleep run**, silently disabling the Sleep feature
