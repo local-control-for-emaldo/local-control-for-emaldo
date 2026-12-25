@@ -502,7 +502,7 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             };
             let mut best = value_next[j_rest] + rest_cost;
             let mut best_to = j_rest as u16;
-            let mut best_w = if inp.balancing.is_empty() || j_rest == index_of(e_base) {
+            let mut best_w = if can_sleep[k] || j_rest == index_of(e_base) {
                 0
             } else {
                 ((energy_of(j_rest) - e_base) / slot_h) as i32
@@ -2181,6 +2181,52 @@ mod tests {
                     if slots >= 4 { slots as usize } else { 0 }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dpp_sleep_rest_zero_watt_with_balancing_commitments_elsewhere() {
+        // A commitment anywhere in the horizon must not bring the standby
+        // compensation back in sleep runs far away from it: can_sleep slots
+        // are window-free by construction, so their rest is zero-watt. The
+        // window slots themselves keep the reserve annotation (no Sleep).
+        let now = 1_800_000_000;
+        let prices: Vec<_> = (0..48).map(|k| (now + k * 900, 0.20, 0.05)).collect();
+        let windows = [lce_planner_api::BalancingWindow {
+            id: "fcr-1".into(),
+            start: now + 20 * 900,
+            end: now + 24 * 900,
+            kind: "fcr-d up".into(),
+            up_power_w: 2000.0,
+            down_power_w: 0.0,
+            fixed_power_w: None,
+            capacity_eur_per_kw_h: 1.0,
+            energy_eur_per_kwh: 0.0,
+            min_soc_percent: 15.0,
+            max_soc_percent: 95.0,
+            endurance_minutes: 60,
+            expected_throughput_w: 0.0,
+        }];
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 0.0;
+        i.self_consumption_w = 200.0;
+        i.idle_cost_w = 200.0;
+        i.sleep_min_slots = 4;
+        i.balancing = &windows;
+        let p = plan(&i).expect("plan");
+        assert!(
+            p.slots.iter().any(|s| s.reserved_up_w.is_some()),
+            "window not annotated: {:?}",
+            p.slots
+        );
+        for s in p.slots.iter().take(16) {
+            assert!(
+                s.intent == Intent::Sleep && s.power_w == 0.0,
+                "slot@+{}s intent={:?} w={}",
+                s.start - now,
+                s.intent,
+                s.power_w
+            );
         }
     }
 }

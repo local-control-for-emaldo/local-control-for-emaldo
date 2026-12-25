@@ -1,3 +1,16 @@
+## 2026-12-25 — Optimal planner: zero-watt Sleep restored
+
+- **The Optimal (DP) planner ordered a standby-compensation charge (typically
+  ~200 W) in every planned Sleep run**, silently disabling the Sleep feature
+  on Optimal mode since v0.32.0 (`d934b99`). A sleeping rest keeps its energy
+  band while the awake standby bleed lowers `e_base`, and the plan turned that
+  difference into a charge command — PV-free nights then imported at
+  ~`self_consumption_w` around the clock instead of sleeping, with the
+  inverters never off. Rest inside a sleep run is now zero-watt. This also
+  holds in plans that carry Grid rewards commitments elsewhere in the horizon
+  (PR #70 fixed only the commitment-free case); steering into a balancing
+  reserve band during a window keeps its compensation command.
+
 ## v0.36.1 — 2026-12-25
 
 - **The Grid rewards tab and its controls are hidden in the web UI by
