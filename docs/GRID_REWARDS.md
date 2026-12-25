@@ -8,6 +8,17 @@ participation requires an external aggregator/balance-responsible contract
 ([§6](#6-risks-and-safety-invariants), [§7.4](#74-what-remains-external-or-optional);
 see [`ISSUES.md`](ISSUES.md) §4).
 
+**Web UI visibility:** the **Grid rewards tab is hidden in the web UI by
+default**, because it has nothing to do until the operator has an
+aggregator contract. Show it explicitly with:
+- config: `gridrewards.ui_enabled: true` (or `gridrewards.enabled: true`); or
+- runtime: `--grid-rewards-ui` on the `lce` command line, or environment
+  `LCE_GRID_REWARDS_UI=1`.
+
+The setting is exposed to the page as `grid_rewards_ui` in `GET /api/v1/role`
+and follows configuration changes without restart. It only controls UI
+visibility; Grid rewards itself stays off unless `gridrewards.enabled` is on.
+
 Evidence comes from three places:
 
 - **Current `lce` source** (`app/src/`, `bridge/crates/planner-api/`).
@@ -557,3 +568,14 @@ inverters on `USB2`/`USB3`:
 - **Aggregator contract:** software alone does not create a payout — the
   operator still needs a prequalified asset and an aggregator/balance-
   responsible agreement to receive the webhook and settle revenue.
+  Contracting with **Emaldo** is not required (and Emaldo's own cloud
+  program is not reachable from `lce` anyway). Third-party aggregators do
+  exist — e.g. CheckWatt (Sweden) lists **Emaldo Power Core 2.0** on its
+  CM10 compatibility list (2026-10-27: FCR-D, FCR-N, mFRR, EA, PS, SC, LF),
+  **but** CheckWatt installs its own CM10 gateway to control the battery
+  and takes control over it themselves (and requires a compatible
+  electricity retailer/BRP). That is not an operator-local setup `lce`
+  co-exists with: `lce`'s own `gridrewards` module is meant for an
+  operator-side aggregator that talks to `lce` (`gridrewards.uplink`
+  webhook and our tasks). For a residential owner without such a contract
+  the UI tab stays hidden.

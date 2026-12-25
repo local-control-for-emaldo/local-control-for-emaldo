@@ -62,6 +62,9 @@ pub struct WebServer {
     /// External car charger control, set once the driver has started it.
     ocpp: std::sync::OnceLock<Arc<crate::ev_driver::EvHub>>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    /// Whether the Grid rewards tab is shown in the UI (runtime flag /
+    /// `gridrewards.ui_enabled`). Atomic so config reloads can flip it.
+    grid_rewards_ui: std::sync::atomic::AtomicBool,
     /// Last external-call time per rate-limit bucket (key = route/host), so the
     /// keyless upstreams (EDS, Nominatim, MET Norway, Open-Meteo) are not
     /// hammered. Their terms forbid aggressive polling.
@@ -103,6 +106,7 @@ impl WebServer {
             on_cmd: Mutex::new(None),
             ocpp: std::sync::OnceLock::new(),
             tls,
+            grid_rewards_ui: std::sync::atomic::AtomicBool::new(false),
             ext_calls: Mutex::new(HashMap::new()),
         })
     }
@@ -188,6 +192,11 @@ impl WebServer {
     /// Plain-HTTP listener for LAN use (`web.http_listen_addr`). Always
     /// enforces the loopback/`lan_cidrs` boundary, whatever `lan_only`
     /// says: a credential-carrying page without TLS stays on the LAN.
+    pub fn set_grid_rewards_ui(&self, on: bool) {
+        self.grid_rewards_ui
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Standard ports for `http://<name>.local` / `https://<name>.local`:
     /// the UI again on 443 and a redirect-only listener on 80. Each bind
     /// failure is reported and skipped (the bridge role may own 443).
@@ -437,6 +446,7 @@ impl WebServer {
                     "authed": user.is_some(),
                     "user": user.as_ref().map(|u| &u.name),
                     "access": user.as_ref().map(|u| u.access),
+                    "grid_rewards_ui": self.grid_rewards_ui.load(std::sync::atomic::Ordering::Relaxed),
                 });
                 let _ = respond_json(stream, 200, &body);
             }

@@ -5,7 +5,7 @@ deleted: their mechanics go into the current-state docs (`EV_PROTOCOL.md`,
 `REGISTERS.md`, `FINDINGS.md`, `DRIVER_OPERATION.md`) and the change history into
 `CHANGES.md`.
 
-_Last reviewed 2026-12-23._
+_Last reviewed 2026-12-25._
 
 ## 1. Unvalidated fields in the 0x0FA0 gauge block
 - `0x0FBE` (temperature-ish, scale unconfirmed), `0x0FA5..0x0FAD` (names
@@ -52,8 +52,13 @@ is external to `lce`:
 
 - **Aggregator / BRP agreement & TSO-witnessed prequalification:** paid FCR or
   mFRR participation requires an operator contract with an aggregator /
-  balance-responsible party and a witnessed AC power-quality prequalification
-  on the target installation. `gridrewards.allow_fast_fcr` defaults to
+  balance-responsible party (not Emaldo as such — Emaldo's cloud program is
+  not reachable from `lce`) and a witnessed AC power-quality prequalification
+  on the target installation. Note: CheckWatt (SE) lists Emaldo Power Core
+  2.0, but steers it from their own CM10 gateway and takes over control —
+  not a contract for `lce`'s webhook/task API. Because of this the Grid
+  rewards web UI tab is hidden by default (`gridrewards.ui_enabled`,
+  `--grid-rewards-ui`, or `LCE_GRID_REWARDS_UI=1` to show). `gridrewards.allow_fast_fcr` defaults to
   `false` until the operator enables it after `gridrewards_benchmark` and a
   live rehearsal. Downward balancing (charging) requires a fresh grid meter
   (`hardware.meter_enabled = true`) for the hard-limits fuse guard.

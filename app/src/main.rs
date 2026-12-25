@@ -630,6 +630,7 @@ fn main() {
     let mut cfg_path = PathBuf::from("/root/emaldo-local/config.json");
     let mut rollback_mode = false;
     let mut read_only = false;
+    let mut grid_rewards_ui_cli = false;
     let mut mcu_probe = false;
     let mut mcu_port: Option<String> = None;
     let mut mcu_timeout_ms: Option<u64> = None;
@@ -694,6 +695,8 @@ fn main() {
             "--rollback" => rollback_mode = true,
             // The driver writes by default; this makes a run observe only.
             "--read-only" => read_only = true,
+            // Show the Grid rewards tab in the web UI for this run.
+            "--grid-rewards-ui" => grid_rewards_ui_cli = true,
             "--mcu-probe" => mcu_probe = true,
             "--mcu-send" => {
                 // --mcu-send HEXCMD[:HEXDATA]  e.g. --mcu-send ff11
@@ -915,7 +918,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)
+                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback] [--grid-rewards-ui]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)
        lce probe can-reset CAB SEAT [--can-iface IF]   (non-Bmtp seat power-cycle via CAN type-2 set-battery-status: off 5s / on 7s + re-poll; requires writes_enabled, vendor app + cabinet bridge + lce-driver stopped)\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
@@ -2671,11 +2674,35 @@ fn main() {
     let ocpp_hub = ev_driver::EvHub::start(store.clone(), telem.clone());
     let server = web::WebServer::new(store.clone(), telem.clone(), tls_cfg);
     server.set_ocpp(ocpp_hub);
+    // Grid rewards UI is hidden by default; shown only when explicitly
+    // enabled by config (`gridrewards.ui_enabled` / `gridrewards.enabled`),
+    // CLI flag or env (`LCE_GRID_REWARDS_UI=1`). Follows config changes.
+    let grid_rewards_env = std::env::var("LCE_GRID_REWARDS_UI")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let grid_rewards_forced = grid_rewards_ui_cli || grid_rewards_env;
+    let gr_ui_initial = grid_rewards_forced
+        || store.get().gridrewards.ui_enabled
+        || store.get().gridrewards.enabled;
+    server.set_grid_rewards_ui(gr_ui_initial);
     server.set_on_config_change(Arc::new({
         let telem = telem.clone();
         let start_mqtt = start_mqtt.clone();
+        let server_weak = Arc::downgrade(&server);
+        let cfg_store = store.clone();
         move || {
             telem.add_event("info", "config", "configuration updated");
+            if let Some(srv) = server_weak.upgrade() {
+                let cfg = cfg_store.get();
+                srv.set_grid_rewards_ui(
+                    grid_rewards_forced || cfg.gridrewards.ui_enabled || cfg.gridrewards.enabled,
+                );
+            }
             start_mqtt();
         }
     }));

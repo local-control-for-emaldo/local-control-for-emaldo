@@ -10,6 +10,7 @@ function nz(value, fallback) { return value === undefined || value === null ? fa
 
 let ROLE = "";
 let ACCESS = "admin";
+let GRID_REWARDS_UI = false; // hidden by default; from /api/v1/role grid_rewards_ui
 let snap = null;
 let es = null;
 let timer = null;
@@ -826,7 +827,7 @@ function applyRolePanes() {
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
                (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
-               (b.dataset.tab === "gridrewards" && ROLE !== "driver") || // [gridrewards]
+               (b.dataset.tab === "gridrewards" && (ROLE !== "driver" || !GRID_REWARDS_UI)) || // [gridrewards]
                (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
@@ -836,6 +837,7 @@ function applyRolePanes() {
 
 function applyAccess(probe) {
   ACCESS = probe.access || "admin";
+  if (probe && probe.grid_rewards_ui !== undefined) GRID_REWARDS_UI = probe.grid_rewards_ui === true;
   document.body.classList.toggle("viewer", ACCESS === "viewer");
   const who = $("whoami");
   who.hidden = !probe.user;
@@ -5996,7 +5998,7 @@ let GR_CFG_LOADED = false;
 function updateGridRewardsTab() {
   const btn = document.querySelector('nav button[data-tab="gridrewards"]');
   if (!btn) return;
-  btn.hidden = ROLE !== "driver";
+  btn.hidden = ROLE !== "driver" || !GRID_REWARDS_UI;
   if (btn.hidden && btn.classList.contains("on")) show("overview");
 }
 
@@ -6007,7 +6009,7 @@ function grFmtTs(ts) {
 function renderGridRewards(st) {
   updateGridRewardsTab();
   const pane = $("gridrewards");
-  if (!pane || ROLE !== "driver") return;
+  if (!pane || ROLE !== "driver" || !GRID_REWARDS_UI) return;
   const gr = (st && st.gridrewards) || (GR_SNAP && GR_SNAP.status) || {};
   const enabled = !!gr.enabled;
   const pill = $("gr_state_pill");
@@ -6067,7 +6069,7 @@ function renderGridRewards(st) {
 
 async function loadGridRewards() {
   updateGridRewardsTab();
-  if (ROLE !== "driver") return;
+  if (ROLE !== "driver" || !GRID_REWARDS_UI) return;
   const r = await call("/api/v1/gridrewards");
   const j = r.j || {};
   if (!r.ok) { msg("gr_status_msg", j.error || ("HTTP " + r.status), "warn"); return; }

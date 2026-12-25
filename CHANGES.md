@@ -1,3 +1,14 @@
+## 2026-12-25 — Grid rewards tab hidden by default
+
+- **The Grid rewards tab and its controls are hidden in the web UI by
+  default.** Paid balancing needs an aggregator/balance-responsible contract
+  and TSO prequalification; without one the controls are inert. Show the tab
+  with any of: config `gridrewards.ui_enabled: true` (or
+  `gridrewards.enabled: true`), CLI flag `--grid-rewards-ui`, or environment
+  `LCE_GRID_REWARDS_UI=1`. Visibility is passed to the page in
+  `GET /api/v1/role` (`grid_rewards_ui`) and follows config changes live;
+  only visibility is affected — Grid rewards itself is unchanged.
+
 ## v0.36.0 — 2026-12-25
 
 Everything between v0.35.0 and this release: the persistent 96-hour event

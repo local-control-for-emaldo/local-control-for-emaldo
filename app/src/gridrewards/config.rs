@@ -110,6 +110,14 @@ impl Default for UplinkConfig {
 pub struct Config {
     /// Master switch. Off by default: no tasks run, no topics are published.
     pub enabled: bool,
+    /// Show the Grid rewards tab and its controls in the web UI. Off by
+    /// default: without an aggregator/BRP contract and TSO prequalification
+    /// the tab is of no use to most owners. Enabled by `ui_enabled: true`
+    /// here (or `gridrewards.enabled: true`), at runtime with
+    /// `--grid-rewards-ui`, or with `LCE_GRID_REWARDS_UI=1`. Hiding the UI
+    /// does not change any Grid rewards behaviour (off unless `enabled`).
+    #[serde(default)]
+    pub ui_enabled: bool,
     /// `traditional` (scheduled windows alongside the price planner) or `ai`
     /// (co-optimise SOC headroom and reserved capacity with prices).
     pub reward_mode: RewardMode,
@@ -154,6 +162,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
+            ui_enabled: false,
             reward_mode: RewardMode::Traditional,
             paused: false,
             max_power_w: 0,

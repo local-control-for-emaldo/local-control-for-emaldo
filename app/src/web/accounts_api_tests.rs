@@ -268,6 +268,18 @@ fn the_savings_card_is_computed_only_when_switched_on() {
 }
 
 #[test]
+fn grid_rewards_tab_is_hidden_until_explicitly_enabled() {
+    let server = server("grui");
+    assert!(!server.cfg.get().gridrewards.ui_enabled);
+    assert!(!server.cfg.get().gridrewards.enabled);
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["grid_rewards_ui"], json!(false));
+    server.set_grid_rewards_ui(true);
+    let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+    assert_eq!(role["grid_rewards_ui"], json!(true));
+}
+
+#[test]
 fn changing_the_per_phase_split_asks_for_the_password_again() {
     let server = server("phasebal");
     let admin = login(&server, "admin", ADMIN_PW);
