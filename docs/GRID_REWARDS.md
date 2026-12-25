@@ -568,14 +568,36 @@ inverters on `USB2`/`USB3`:
 - **Aggregator contract:** software alone does not create a payout — the
   operator still needs a prequalified asset and an aggregator/balance-
   responsible agreement to receive the webhook and settle revenue.
-  Contracting with **Emaldo** is not required (and Emaldo's own cloud
-  program is not reachable from `lce` anyway). Third-party aggregators do
-  exist — e.g. CheckWatt (Sweden) lists **Emaldo Power Core 2.0** on its
-  CM10 compatibility list (2026-10-27: FCR-D, FCR-N, mFRR, EA, PS, SC, LF),
-  **but** CheckWatt installs its own CM10 gateway to control the battery
-  and takes control over it themselves (and requires a compatible
-  electricity retailer/BRP). That is not an operator-local setup `lce`
-  co-exists with: `lce`'s own `gridrewards` module is meant for an
-  operator-side aggregator that talks to `lce` (`gridrewards.uplink`
-  webhook and our tasks). For a residential owner without such a contract
-  the UI tab stays hidden.
+  Contracting with **Emaldo** is not required, and neither Emaldo's vendor
+  program nor CheckWatt's service talks to `lce`'s `gridrewards` interface
+  (`gridrewards.uplink` webhook + our tasks):
+
+  - **Emaldo Grid Rewards / Flexible Grid Rewards (vendor program):** runs
+    in Emaldo's own firmware/cloud ("AI mode"), which `lce` replaces — it
+    does not call `lce`'s grid rewards API. Emaldo tried to acquire
+    CheckWatt, was blocked by Swedish regulators, and signed a cooperation
+    deal instead (2026-01-08); under that deal CheckWatt's platform settled
+    Emaldo's program in the background without extra home hardware. Emaldo
+    has since **ended the CheckWatt cooperation**: from **2027-01-01**
+    Flexible Grid Rewards moves to **Bixia** (and other Emaldo-approved
+    electricity retailers/BRPs). Per Bixia's official FAQ
+    (`bixia.se/samarbete/emaldo`, updated Nov 2026) payouts are **temporarily
+    paused during the transition**, batteries can be disconnected from
+    energy markets meanwhile, and continuing may require an electricity
+    contract with Bixia (or another approved retailer on the BRP network)
+    plus re-registering via Emaldo.
+  - **Direct CheckWatt contract (external CM10 gateway):** CheckWatt's
+    software runs on their own DIN-rail **CM10** box (4G modem, LAN, RS485;
+    Modbus RTU / TCP/IP / MQTT per `KP_installation_manual_CM10_en.pdf`,
+    2026-07-03), mounted in the electrical cabinet — nothing replaces `lce`
+    on the Emaldo unit, but CM10 takes over inverter control. `lce` cannot
+    write competing power setpoints while CM10 is active (and two Modbus
+    masters cannot share one RS485 bus); `lce` would have to stop or run
+    read-only. CheckWatt's CM10 compatibility PDF (2026-10-27) still lists
+    Emaldo Power Core 2.0, but that predates the Nov 2026 Emaldo–CheckWatt
+    split announcements and CheckWatt's installation page publishes **no
+    Emaldo CM10 wiring manual** — confirm current support and wiring with
+    CheckWatt before relying on this route.
+
+  For a residential owner without an operator that integrates with `lce`
+  directly, the UI tab stays hidden.

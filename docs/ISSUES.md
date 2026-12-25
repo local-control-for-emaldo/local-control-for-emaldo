@@ -54,11 +54,16 @@ is external to `lce`:
   mFRR participation requires an operator contract with an aggregator /
   balance-responsible party (not Emaldo as such — Emaldo's cloud program is
   not reachable from `lce`) and a witnessed AC power-quality prequalification
-  on the target installation. Note: CheckWatt (SE) lists Emaldo Power Core
-  2.0, but steers it from their own CM10 gateway and takes over control —
-  not a contract for `lce`'s webhook/task API. Because of this the Grid
-  rewards web UI tab is hidden by default (`gridrewards.ui_enabled`,
-  `--grid-rewards-ui`, or `LCE_GRID_REWARDS_UI=1` to show). `gridrewards.allow_fast_fcr` defaults to
+  on the target installation. Neither Emaldo's vendor program (moving from
+  CheckWatt to Bixia on 2027-01-01, payouts paused in transition per Bixia
+  FAQ Nov 2026; runs in Emaldo's own cloud/firmware, not `lce`) nor
+  CheckWatt's CM10 service (runs on CheckWatt's external CM10 box, takes
+  over inverter control; no public Emaldo CM10 wiring guide and compatibility
+  PDF of 2026-10-27 predates the Emaldo–CheckWatt split) integrates with
+  `lce`'s webhook/task API. See `docs/GRID_REWARDS.md` §7.4. Because of
+  this the Grid rewards web UI tab is hidden by default
+  (`gridrewards.ui_enabled`, `--grid-rewards-ui`, or `LCE_GRID_REWARDS_UI=1`
+  to show). `gridrewards.allow_fast_fcr` defaults to
   `false` until the operator enables it after `gridrewards_benchmark` and a
   live rehearsal. Downward balancing (charging) requires a fresh grid meter
   (`hardware.meter_enabled = true`) for the hard-limits fuse guard.
