@@ -1,4 +1,4 @@
-## 2026-12-25 — Grid rewards tab hidden by default
+## v0.36.1 — 2026-12-25
 
 - **The Grid rewards tab and its controls are hidden in the web UI by
   default.** Paid balancing needs an aggregator/balance-responsible contract
