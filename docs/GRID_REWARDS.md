@@ -11,7 +11,7 @@ see [`ISSUES.md`](ISSUES.md) §4).
 **Web UI visibility:** the **Grid rewards tab is hidden in the web UI by
 default**, because it has nothing to do until the operator has an
 aggregator contract. Show it explicitly with:
-- config: `gridrewards.ui_enabled: true` (or `gridrewards.enabled: true`); or
+- config: `gridrewards.ui_enabled: true` (independent of `gridrewards.enabled`); or
 - runtime: `--grid-rewards-ui` on the `lce` command line, or environment
   `LCE_GRID_REWARDS_UI=1`.
 

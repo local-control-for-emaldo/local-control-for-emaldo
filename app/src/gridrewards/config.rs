@@ -113,7 +113,7 @@ pub struct Config {
     /// Show the Grid rewards tab and its controls in the web UI. Off by
     /// default: without an aggregator/BRP contract and TSO prequalification
     /// the tab is of no use to most owners. Enabled by `ui_enabled: true`
-    /// here (or `gridrewards.enabled: true`), at runtime with
+    /// here (independent of `gridrewards.enabled`), at runtime with
     /// `--grid-rewards-ui`, or with `LCE_GRID_REWARDS_UI=1`. Hiding the UI
     /// does not change any Grid rewards behaviour (off unless `enabled`).
     #[serde(default)]

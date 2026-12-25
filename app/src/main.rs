@@ -2675,7 +2675,7 @@ fn main() {
     let server = web::WebServer::new(store.clone(), telem.clone(), tls_cfg);
     server.set_ocpp(ocpp_hub);
     // Grid rewards UI is hidden by default; shown only when explicitly
-    // enabled by config (`gridrewards.ui_enabled` / `gridrewards.enabled`),
+    // enabled by config (`gridrewards.ui_enabled`) — NOT by `gridrewards.enabled`,
     // CLI flag or env (`LCE_GRID_REWARDS_UI=1`). Follows config changes.
     let grid_rewards_env = std::env::var("LCE_GRID_REWARDS_UI")
         .map(|v| {
@@ -2686,9 +2686,7 @@ fn main() {
         })
         .unwrap_or(false);
     let grid_rewards_forced = grid_rewards_ui_cli || grid_rewards_env;
-    let gr_ui_initial = grid_rewards_forced
-        || store.get().gridrewards.ui_enabled
-        || store.get().gridrewards.enabled;
+    let gr_ui_initial = grid_rewards_forced || store.get().gridrewards.ui_enabled;
     server.set_grid_rewards_ui(gr_ui_initial);
     server.set_on_config_change(Arc::new({
         let telem = telem.clone();
@@ -2699,9 +2697,7 @@ fn main() {
             telem.add_event("info", "config", "configuration updated");
             if let Some(srv) = server_weak.upgrade() {
                 let cfg = cfg_store.get();
-                srv.set_grid_rewards_ui(
-                    grid_rewards_forced || cfg.gridrewards.ui_enabled || cfg.gridrewards.enabled,
-                );
+                srv.set_grid_rewards_ui(grid_rewards_forced || cfg.gridrewards.ui_enabled);
             }
             start_mqtt();
         }

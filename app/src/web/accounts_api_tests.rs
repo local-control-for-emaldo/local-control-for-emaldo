@@ -274,6 +274,14 @@ fn grid_rewards_tab_is_hidden_until_explicitly_enabled() {
     assert!(!server.cfg.get().gridrewards.enabled);
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
     assert_eq!(role["grid_rewards_ui"], json!(false));
+    // Even an enabled grid rewards engine does not by itself show the UI.
+    {
+        let mut c = server.cfg.get();
+        c.gridrewards.enabled = true;
+        server.cfg.save(&c).unwrap();
+        let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
+        assert_eq!(role["grid_rewards_ui"], json!(false));
+    }
     server.set_grid_rewards_ui(true);
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
     assert_eq!(role["grid_rewards_ui"], json!(true));
