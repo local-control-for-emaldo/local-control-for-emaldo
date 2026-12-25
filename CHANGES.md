@@ -1,7 +1,11 @@
-## 2026-12-24 — Event log viewer, `.local` name, standard web ports, self-renewing certificate (branch `feature/klaparp-v021-port`)
+## v0.36.0 — 2026-12-25
 
-Ported from Hannes Westman's fork (v0.20.0/v0.21.0 commits `dd30b93`,
-`3848386`, `afaea4c`, `7a1a555`, `6d80722`):
+Everything between v0.35.0 and this release: the persistent 96-hour event
+log with its viewer, the `.local` mDNS name, standard web ports (443/80),
+the web certificate that follows the device name, and plan-chart legend
+toggles. All ported from Hannes Westman's fork (v0.20.0/v0.21.0 commits
+`dd30b93`, `3848386`, `afaea4c`, `7a1a555`, `6d80722`, `cd198ac`) and
+live-tested on a Power Core.
 
 - **96-hour event log with a viewer** (Settings → Updates & Logs, admin
   only): the 200-line in-memory ring is replaced by a persistent log
