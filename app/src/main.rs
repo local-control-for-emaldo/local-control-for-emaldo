@@ -91,6 +91,8 @@ mod timectl;
 mod tls;
 mod update;
 mod util;
+// [vendor_cloud] seam: official-server leg (presence + diagnostics + gated
+// control). Remove with the app/src/vendor_cloud/ directory.
 mod vendor_cloud;
 mod web;
 
@@ -2459,11 +2461,13 @@ fn main() {
             .expect("spawn mqtt-snapshot thread");
     }
 
-    // Optional, opt-in vendor-cloud presence leg (grid rewards and similar).
-    // Both threads idle while `driver.vendor_cloud.enabled` is false, so the
-    // config switch works without a restart. See vendor_cloud.rs for the
-    // rails: login + beacon only, incoming vendor commands are ignored.
-    vendor_cloud::start(store.clone(), telem.clone());
+    // [vendor_cloud] seam: opt-in presence leg to the official Emaldo
+    // servers (grid rewards and similar). Both threads idle while
+    // `driver.vendor_cloud.enabled` is false, so the config switch works
+    // without a restart. Reads are answered from state, control writes are
+    // gated behind `commands.control`, destructive vendor commands are
+    // never answered, OTA is only ever acknowledged, never installed.
+    vendor_cloud::start(store.clone(), telem.clone(), ctrl.clone());
 
     // ---- Hardware ----
     let cfg0 = store.get();

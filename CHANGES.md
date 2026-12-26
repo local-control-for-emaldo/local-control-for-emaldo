@@ -1,26 +1,45 @@
 ## Unreleased
 
+- **The vendor-cloud leg is a removable seam and now answers diagnostics
+  and reward commands.** Like the Grid rewards folder, everything lives in
+  `app/src/vendor_cloud/`; every touch point outside it (the `mod` line and
+  `start()` call in main.rs, the config field + token masking, the
+  `https_post_headers` helper) is marked `// [vendor_cloud] seam`, so the
+  whole feature can be cut out in one commit when Emaldo is gone. Beyond
+  presence, the leg now: answers diagnostic/state reads (battery, cabinet,
+  inverter, power flow — also pushed every `push_secs` — override/reserve/
+  reward state) from the driver's own telemetry in the vendor's wire
+  format; dispatches vendor control (override table 0x1A, the vendor
+  FCR/mFRR schedule verbs) into the driver's own command funnel behind
+  `vendor_cloud.commands.control` (**default off**; the same derating,
+  hard-limit and write-enable gates apply as to every other command);
+  records-but-never-actuates VPP/selling-protection toggles; and
+  acknowledges firmware/upgrade commands as installed (`ack_ota`, default
+  on) while **never downloading or flashing anything**. Unchanged rails:
+  two-endpoint REST allowlist, no MQTT/dp plane, and reboot/reset/`dc_act`
+  are never answered under any flag. 8 new policy/round-trip tests (all
+  payload encoders are validated through the lce-proto parsers the vendor
+  clients use) + the fake-relay end-to-end test now proves a read gets a
+  real data reply.
+
 - **Opt-in vendor-cloud presence leg** (`driver.vendor_cloud.enabled`, in
   the `driver` sub-object of config.json; **off by default**, no web UI
   switch). When enabled, the driver holds the unit's presence at the
   official Emaldo servers — the gateway login (`e2e-bmt-login`), the
   presence beacon (`iot-online`) and the E2E relay keepalive
   (`alive`/`heartbeat`/`wake` every 7 s) — which is what vendor-side grid
-  rewards bookkeeping keys on. Rails are enforced by construction: only
-  those two REST endpoints exist in the module (no OTA manifest, no
-  upgrade logs, no MQTT, no dp polling), the relay session only ever
-  sends keepalives, and every incoming vendor command is counted,
-  rate-limited logged (`vendor command xx yy received and ignored`) and
-  dropped — nothing is executed, ACKed or forwarded. The identity is read
-  from the vendor gateway's own `/root/config.toml` (`cloud_token`,
-  `home_id`), with per-key overrides in the config block (`cloud_token`
-  is masked in the settings API like other secrets). Session secrets are
-  persisted 0600 next to config.json; a restart resumes without a login,
-  and a relay silent for ~90 s triggers one (paced: 30 s minimum spacing,
-  30 s→30 min backoff, re-login cadence default 600 s). Cadences are
-  clamped so a config typo cannot cause a login storm. See
-  `docs/DRIVER_OPERATION.md` → "Vendor cloud presence" for the config
-  keys and the reasoning; the investigation behind the wire format and
+  rewards bookkeeping keys on. Only those two REST endpoints exist in the
+  module (no OTA manifest, no upgrade logs, no MQTT, no dp polling). The
+  identity is read from the vendor gateway's own `/root/config.toml`
+  (`cloud_token`, `home_id`), with per-key overrides in the config block
+  (`cloud_token` is masked in the settings API like other secrets).
+  Session secrets are persisted 0600 next to config.json; a restart
+  resumes without a login, and a relay silent for ~90 s triggers one
+  (paced: 30 s minimum spacing, 30 s→30 min backoff, re-login cadence
+  default 600 s). Cadences are clamped so a config typo cannot cause a
+  login storm. See `docs/DRIVER_OPERATION.md` → "Vendor cloud presence"
+  for the config keys and the reasoning; the investigation behind the
+  wire format and
   the proven 2026-11 cadences is `bucket/driver-vendor-cloud.md`
   (untracked).
 

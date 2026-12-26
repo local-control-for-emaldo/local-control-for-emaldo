@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Johannes Wilm
+//
+// Vendor command policy and response payloads for the vendor_cloud leg.
+//
+// Two command planes reach the driver over the e2e relay (docs/PROTOCOL.md
+// §5b): app-shaped UserConn frames (`F1` proxy) and cloud-shaped CloudConn
+// frames (`A0 = "SERVER"`, JSON body, the vendor `cloudr` router).
+//
+// The policy here is deliberately narrow and *pure*: everything that is
+// decided offline (may we answer this? which verb runs?) lives in this file
+// and is unit-tested; the UDP loop in `mod.rs` only decrypts, dispatches and
+// encrypts.
+//
+// Rail recap (the module doc in mod.rs has the long form):
+//   * destructive vendor commands (reboot/reset family) and the vendor
+//     remote-access channel (`dc_act`) are NEVER answered;
+//   * OTA/upgrade commands are ACKed as installed without anything being
+//     installed (`ack_ota`; no firmware is ever downloaded or flashed);
+//   * vendor control writes only run behind `control = true` (default off)
+//     and land in the driver's own command funnel — the same gated path the
+//     web UI, MQTT and HA use — never a second control loop;
+//   * response payloads are built from the driver's own telemetry state, in
+//     the exact wire layouts the vendor clients parse (verified by
+//     round-tripping through the lce-proto decoders in the tests).
+
+use lce_proto::cmds;
+
+use crate::telemetry::State;
+
+/// What the leg is allowed to do with vendor commands. Defaults live in
+/// `VendorCloudConfig::default`.
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    /// Answer diagnostic/state reads (battery, cabinet, inverter, power
+    /// flow, override/reserve/reward state) from the driver's telemetry.
+    pub diagnostics: bool,
+    /// Accept vendor control writes: the 96-slot override table (0x1A) and
+    /// the vendor grid-reward schedule verbs (set_fcr_schedule family).
+    /// Everything lands in the driver's own command funnel.
+    pub control: bool,
+    /// ACK OTA/upgrade commands as installed without installing anything.
+    pub ack_ota: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            diagnostics: true,
+            control: false,
+            ack_ota: true,
+        }
+    }
+}
+
+/// What to do with one incoming command.
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    /// Build the response payload from state and send it as a data reply.
+    Read,
+    /// A `0x1A` override write: decrypt and feed the driver's
+    /// `set_override` funnel (control gate applies).
+    OverrideWrite,
+    /// Accepted write we only record (VPP on/off, selling protection):
+    /// send a bare ack, never actuate hardware.
+    RecordOnly(&'static str),
+    /// Send a bare vendor-style response ack.
+    Ack,
+    /// Run a JSON verb through the driver command dispatcher and reply with
+    /// a `{"cmd":…,"code":…}` JSON body (vendor grid-reward schedule verbs).
+    Dispatch,
+    /// Drop, with the reason for the (rate-limited) log.
+    Ignore(&'static str),
+}
+
+/// App-shaped (UserConn) command decision. `mode 0xA0` entries are
+/// subscribes whose answer the relay holds; `mode 0x10` are direct reads.
+pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
+    const D: &str = "diagnostics disabled";
+    const C: &str = "control disabled";
+    match cmd {
+        // -- diagnostics reads (real data from telemetry) --
+        [0x30, 0xA0] | [0x06, 0x10] | [0x04, 0x10] | [0x0D, 0x10] | [0x1B, 0xA0] | [0x20, 0xA0] => {
+            if p.diagnostics {
+                Decision::Read
+            } else {
+                Decision::Ignore(D)
+            }
+        }
+        // -- reward/balance state reads --
+        [0x45, 0xA0]
+        | [0x06, 0xA0]
+        | [0x5F, 0xA0]
+        | [0x81, 0xA0]
+        | [0x5B, 0xA0]
+        | [0x18, 0xA0]
+        | [0x5C, 0xA0] => {
+            if p.diagnostics {
+                Decision::Read
+            } else {
+                Decision::Ignore(D)
+            }
+        }
+        // -- control writes, gated --
+        [0x1A, 0xA0] => {
+            if p.control {
+                Decision::OverrideWrite
+            } else {
+                Decision::Ignore(C)
+            }
+        }
+        [0x05, 0xA0] => {
+            if p.control {
+                Decision::RecordOnly("vpp")
+            } else {
+                Decision::Ignore(C)
+            }
+        }
+        [0x5E, 0xA0] => {
+            if p.control {
+                Decision::RecordOnly("selling protection")
+            } else {
+                Decision::Ignore(C)
+            }
+        }
+        // EV / peak / emergency writes: not mapped, ignored even with
+        // control on — they have no safe driver equivalent yet.
+        _ => Decision::Ignore("not in the answer catalogue"),
+    }
+}
+
+/// Cloud (CloudConn) command decision by the JSON `cmd` name.
+pub fn server_decision(name: &str, p: &Policy) -> Decision {
+    let n = name.to_ascii_lowercase();
+    if n.is_empty() {
+        return Decision::Ignore("server frame without a cmd name");
+    }
+    // The vendor remote-support channel: never, under any flag.
+    if n.contains("dc_act") || n.contains("diag") {
+        return Decision::Ignore("remote-access channel is never answered");
+    }
+    // Destructive actions: ignored loudly. Rebooting or resetting hardware
+    // under driver control must never happen from the vendor side.
+    if n.contains("reboot") || n.contains("reset") || n.contains("restart") {
+        return Decision::Ignore("destructive vendor command ignored");
+    }
+    // OTA: acknowledge as installed, install nothing.
+    if n.contains("upgrade") || n.contains("ota") || n.contains("firmware") {
+        return if p.ack_ota {
+            Decision::Ack
+        } else {
+            Decision::Ignore("ack_ota disabled")
+        };
+    }
+    // Grid-reward schedules: the vendor's MQTT verbs, which the driver's
+    // gridrewards engine natively implements. Routed through the same
+    // command funnel as MQTT.
+    if matches!(
+        n.as_str(),
+        "set_fcr_schedule" | "set_complex_fcr_schedule" | "set_mfrr_schedule" | "del_fcr_tasks"
+    ) {
+        return if p.control {
+            Decision::Dispatch
+        } else {
+            Decision::Ignore("control disabled")
+        };
+    }
+    Decision::Ignore("unknown server verb")
+}
+
+// ---------------------------------------------------------------------------
+// Response payload builders — exact inverse of the lce-proto decoders.
+// ---------------------------------------------------------------------------
+
+fn p16(v: i32) -> [u8; 2] {
+    (v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()
+}
+fn u16le(v: u32) -> [u8; 2] {
+    (v as u16).to_le_bytes()
+}
+fn celsius_to_dkelvin(c: f64) -> u16 {
+    ((c + 273.15) * 10.0).clamp(0.0, 65535.0) as u16
+}
+
+/// `0x30` power flow (20 bytes; the vendor's own battery/gun powers are
+/// ×100 W, the rest is derived the same way the e-ink panel does).
+#[allow(clippy::too_many_arguments)]
+pub fn power_flow_payload(
+    battery_w: f64,
+    solar_w: f64,
+    grid_w: f64,
+    house_load_w: f64,
+    vehicle_w: f64,
+    keepon_w: f64,
+    thirdparty_pv_on: bool,
+    grid_valid: bool,
+    bsensor_valid: bool,
+) -> Vec<u8> {
+    let w = |v: f64| p16(v as i32 / 100);
+    // Balance residual: what the house circuits take beyond battery, EV and
+    // keep-on (the e-ink panel's "Addition" row).
+    let addition = (solar_w + grid_w - battery_w - vehicle_w - keepon_w).max(0.0);
+    let other = (house_load_w - addition).max(0.0);
+    let mut p = Vec::with_capacity(20);
+    p.extend_from_slice(&w(battery_w));
+    p.extend_from_slice(&w(solar_w));
+    p.extend_from_slice(&w(grid_w));
+    p.extend_from_slice(&w(addition));
+    p.extend_from_slice(&w(other));
+    p.extend_from_slice(&w(vehicle_w));
+    p.extend_from_slice(&u16le(0)); // ip2
+    p.extend_from_slice(&u16le(0)); // op2
+    p.push(u8::from(grid_valid));
+    p.push(u8::from(bsensor_valid));
+    p.push(0); // solar_efficiency
+    p.push(u8::from(thirdparty_pv_on));
+    p
+}
+
+fn lp_string(s: &str) -> Vec<u8> {
+    let mut v = vec![s.len() as u8];
+    v.extend_from_slice(s.as_bytes());
+    v
+}
+
+/// `0x06` mode 0x10 battery record.
+#[allow(clippy::too_many_arguments)]
+pub fn battery_payload(
+    voltage_mv: u32,
+    current_ma: i32,
+    soc_percent: u32,
+    energy_wh: u32,
+    full_wh: u32,
+    cycles: u32,
+    soh: u32,
+    temp_c: f64,
+    charging: bool,
+    discharging: bool,
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(64);
+    let flags: u16 = u16::from(discharging) | (u16::from(charging) << 1);
+    p.extend_from_slice(&flags.to_le_bytes());
+    let dk = celsius_to_dkelvin(temp_c);
+    p.extend_from_slice(&dk.to_le_bytes()); // bms temp
+    p.extend_from_slice(&dk.to_le_bytes()); // electrode a
+    p.extend_from_slice(&dk.to_le_bytes()); // electrode b
+    p.extend_from_slice(&u16le(voltage_mv));
+    p.extend_from_slice(&current_ma.to_le_bytes());
+    p.extend_from_slice(&u16le(soc_percent));
+    p.extend_from_slice(&u16le(energy_wh));
+    p.extend_from_slice(&u16le(full_wh));
+    p.extend_from_slice(&u16le(cycles));
+    p.extend_from_slice(&u16le(soh));
+    p.extend_from_slice(&lp_string("lce"));
+    p.extend_from_slice(&lp_string(&format!("lce {}", crate::VERSION)));
+    p.extend_from_slice(&lp_string(""));
+    p
+}
+
+/// Pack record convenience wrapper (the common case: a CAN pack exists).
+pub fn pack_payload(p: &crate::telemetry::CanBattery) -> Vec<u8> {
+    let charging = p.charging || p.current_ma > 100;
+    let discharging = !charging && p.current_ma < -100;
+    let energy = (u32::from(p.full_charge) * u32::from(p.soc_percent) / 100).min(u16::MAX as u32);
+    battery_payload(
+        u32::from(p.voltage_mv),
+        p.current_ma,
+        u32::from(p.soc_percent),
+        energy,
+        u32::from(p.full_charge),
+        u32::from(p.discharges),
+        u32::from(p.health_percent),
+        (p.temp_min_c + p.temp_max_c) / 2.0,
+        charging,
+        discharging,
+    )
+}
+
+/// `0x0D` cabinet state (healthy cabinet, our own firmware string).
+pub fn cabinet_state_payload(index: u8) -> Vec<u8> {
+    let version = format!("lce {}", crate::VERSION);
+    let mut p = vec![0u8, 0, 0, 0]; // water, smoke, fan, exceptions
+    p.extend_from_slice(&lp_string(&version));
+    p.push(index);
+    p
+}
+
+/// `0x04` inverter info (no exceptions, running state from telemetry).
+pub fn inverter_payload(index: u8, running: bool) -> Vec<u8> {
+    let mut p = vec![u8::from(running)];
+    for _ in 0..7 {
+        p.extend_from_slice(&0u16.to_le_bytes()); // exception words
+    }
+    p.extend_from_slice(&lp_string(""));
+    p.extend_from_slice(&lp_string(&format!("lce {}", crate::VERSION)));
+    p.push(0); // fan state
+    p.push(index);
+    p
+}
+
+/// `0x1B` override state — the relay's own read framing of a 0x1A write.
+pub fn override_state_payload(high: u8, low: u8, enabled: u8, slots: &[u8]) -> Vec<u8> {
+    cmds::override_write_to_read(&cmds::encode_override_write(high, low, enabled, slots))
+}
+
+/// `0x45` FCR/mFRR state: state word + healthy error flag.
+pub fn fcr_payload(state: u16) -> Vec<u8> {
+    let mut p = state.to_le_bytes().to_vec();
+    p.extend_from_slice(&1u16.to_le_bytes());
+    p
+}
+
+/// `0x06` mode `0xA0` sell-back (VPP) state.
+pub fn vpp_payload(on: bool) -> Vec<u8> {
+    vec![u8::from(on)]
+}
+
+/// `0x5F` selling protection state.
+pub fn selling_protection_payload(on: bool, threshold_kwh: u32) -> Vec<u8> {
+    let mut p = vec![0u8, u8::from(on)];
+    p.extend_from_slice(&threshold_kwh.to_le_bytes());
+    p
+}
+
+/// `0x81` manual selling state (never used through this leg).
+pub fn manual_selling_payload() -> Vec<u8> {
+    let mut p = vec![1u8, 0]; // first_use, disabled
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p
+}
+
+/// `0x5B` reserve-mode configuration.
+pub fn reserve_config_payload(full_wh: u32, emergency_pct: u8, smart_pct: u8, mode: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[7..11].copy_from_slice(&full_wh.to_le_bytes());
+    p[15] = emergency_pct;
+    p[17] = smart_pct;
+    p[18] = mode;
+    p[19] = 1;
+    p
+}
+
+/// `0x18` scheduled-mode schedule (57 bytes; no hourly table — 0x80 = none).
+pub fn reserve_schedule_payload(full_wh: u32, emergency_pct: u8, smart_pct: u8) -> Vec<u8> {
+    let mut p = vec![smart_pct, emergency_pct, 0, 0];
+    p.extend_from_slice(&[0x80u8; 24]);
+    p.extend_from_slice(&[0x80u8; 24]);
+    p.push(0); // sync
+    p.extend_from_slice(&full_wh.to_le_bytes());
+    p
+}
+
+/// `0x5C` peak schedule (none configured).
+pub fn peak_schedule_payload() -> Vec<u8> {
+    vec![0u8; 14]
+}
+
+/// `0x20` EV charging mode (mode 1, no fixed target — this unit's gun is
+/// not in use; the EV lane stays driver-owned).
+pub fn ev_mode_payload() -> Vec<u8> {
+    let mut p = vec![0u8]; // mode-1 → mode 1
+    p.extend_from_slice(&0u16.to_le_bytes());
+    p.extend_from_slice(&0u16.to_le_bytes());
+    p.push(0);
+    p
+}
+
+// ---------------------------------------------------------------------------
+// State → payload dispatcher
+// ---------------------------------------------------------------------------
+
+/// Read-command inputs pulled out of `State` + the driver's policy config.
+pub struct ReadCtx<'a> {
+    pub state: &'a State,
+    /// `policy` from the config store (override table + reserve settings).
+    pub override_active: bool,
+    pub override_high: u8,
+    pub override_low: u8,
+    pub override_slots: &'a [u8],
+    pub reserve_percent: f64,
+    pub absolute_min_percent: f64,
+    /// Session state of the VPP toggle (recorded from 0x05 writes).
+    pub vpp_on: bool,
+    /// Session state of selling protection (recorded from 0x5E writes).
+    pub selling: (bool, u32),
+    /// Monotonic-ish unix time for freshness checks.
+    pub now: u64,
+}
+
+/// Build the response payload for a read command, or None when we have no
+/// meaningful answer (the caller then ignores the frame).
+pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> {
+    let st = ctx.state;
+    match cmd {
+        [0x30, 0xA0] => {
+            let meter_fresh =
+                st.meter.updated_at > 0 && ctx.now.saturating_sub(st.meter.updated_at) < 120;
+            let bsensor_valid = st.can.enabled && !st.can.batteries.is_empty();
+            Some(power_flow_payload(
+                st.battery.power_w,
+                st.pv.power_w,
+                st.grid.net_w,
+                st.load.net_w,
+                st.vehicle_w,
+                st.keepon_w,
+                st.external_pv.enabled,
+                meter_fresh,
+                bsensor_valid,
+            ))
+        }
+        [0x06, 0x10] => {
+            let idx = req.first().copied().unwrap_or(0);
+            match st.can.batteries.get(idx as usize) {
+                Some(p) => Some(pack_payload(p)),
+                None if idx == 0 => {
+                    // No per-pack CAN data: report the bank aggregate once.
+                    let b = &st.battery;
+                    let full = b.capacity_wh as u32;
+                    let soc = b.soc_percent.clamp(0.0, 100.0) as u32;
+                    let energy = (full * soc / 100).min(u16::MAX as u32);
+                    Some(battery_payload(
+                        (b.voltage_v * 1000.0) as u32,
+                        (b.current_a * 1000.0) as i32,
+                        soc,
+                        energy,
+                        full,
+                        b.cycle_count,
+                        b.soh_percent.clamp(0.0, 100.0) as u32,
+                        b.temp_c,
+                        b.power_w > 50.0,
+                        b.power_w < -50.0,
+                    ))
+                }
+                None => None,
+            }
+        }
+        [0x04, 0x10] => {
+            let idx = req.first().copied().unwrap_or(0);
+            let running = st
+                .inverters
+                .get(idx as usize)
+                .map(|i| i.running)
+                .unwrap_or(false);
+            Some(inverter_payload(idx, running))
+        }
+        [0x0D, 0x10] => Some(cabinet_state_payload(req.first().copied().unwrap_or(0))),
+        [0x1B, 0xA0] => {
+            let (enabled, slots): (u8, Vec<u8>) = if ctx.override_active {
+                (1, ctx.override_slots.to_vec())
+            } else {
+                (0, vec![0x80; 96])
+            };
+            Some(override_state_payload(
+                ctx.override_high,
+                ctx.override_low,
+                enabled,
+                &slots,
+            ))
+        }
+        [0x45, 0xA0] => Some(fcr_payload(st.gridrewards.e2e_state.unwrap_or(0))),
+        [0x06, 0xA0] => Some(vpp_payload(ctx.vpp_on)),
+        [0x5F, 0xA0] => Some(selling_protection_payload(ctx.selling.0, ctx.selling.1)),
+        [0x81, 0xA0] => Some(manual_selling_payload()),
+        [0x5B, 0xA0] => Some(reserve_config_payload(
+            st.battery.capacity_wh as u32,
+            ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
+            ctx.reserve_percent.clamp(0.0, 100.0) as u8,
+            1,
+        )),
+        [0x18, 0xA0] => Some(reserve_schedule_payload(
+            st.battery.capacity_wh as u32,
+            ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
+            ctx.reserve_percent.clamp(0.0, 100.0) as u8,
+        )),
+        [0x5C, 0xA0] => Some(peak_schedule_payload()),
+        [0x20, 0xA0] => Some(ev_mode_payload()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vendor override write → driver set_override arguments
+// ---------------------------------------------------------------------------
+
+/// Map a decrypted `0x1A` payload to `set_override` arguments.
+/// Payload: `[high, low, range_override, slot_count, slots...]` (§4.7).
+/// `range_override == 0` means "hands off to AI" → a clear.
+pub fn override_write_args(payload: &[u8]) -> Option<(Vec<u8>, u8, u8, bool)> {
+    if payload.len() < 5 {
+        return None;
+    }
+    let high = payload[0];
+    let low = payload[1];
+    let range = payload[2];
+    let count = payload[3] as usize;
+    let slots = payload[4..].to_vec();
+    if range == 0 {
+        return Some((Vec::new(), high, low, true));
+    }
+    if slots.len() < count || (count != 96 && count != 192) {
+        return None;
+    }
+    Some((slots, high, low, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lce_proto::cmds::{
+        parse_battery_info, parse_cabinet_state, parse_ev_mode, parse_fcr_state,
+        parse_inverter_info, parse_manual_selling, parse_override_state, parse_peak_schedule,
+        parse_power_flow, parse_reserve_config, parse_reserve_schedule, parse_selling_protection,
+        parse_vpp_state,
+    };
+
+    fn policy() -> Policy {
+        Policy::default()
+    }
+
+    #[test]
+    fn power_flow_roundtrips_through_the_vendor_parser() {
+        let p = power_flow_payload(2500.0, 1200.0, -800.0, 900.0, 0.0, 110.0, true, true, true);
+        let pf = parse_power_flow(&p).expect("vendor client must parse our answer");
+        assert_eq!(pf.battery_w, 2500);
+        assert_eq!(pf.solar_w, 1200);
+        assert_eq!(pf.grid_w, -800);
+        assert!(pf.thirdparty_pv_on);
+        assert!(pf.grid_valid && pf.bsensor_valid);
+        // Balance residual: 1200 + (-800) - 2500 - 0 - 110 = -2210 → addition 0,
+        // other load = house 900.
+        assert_eq!(pf.addition_load_w, 0);
+        assert_eq!(pf.other_load_w, 900);
+        // And a positive-residual case: battery discharging (−3000) ADDS to
+        // the balance residual available for the house circuits.
+        let p2 = power_flow_payload(
+            -3000.0, 4000.0, 500.0, 2200.0, 700.0, 100.0, false, true, true,
+        );
+        let pf2 = parse_power_flow(&p2).unwrap();
+        assert_eq!(pf2.addition_load_w, 4000 + 500 + 3000 - 700 - 100);
+    }
+
+    #[test]
+    fn battery_record_roundtrips_and_passes_the_plausibility_gate() {
+        let p = pack_payload(&crate::telemetry::CanBattery {
+            voltage_mv: 52400,
+            current_ma: -4200,
+            soc_percent: 61,
+            full_charge: 9855,
+            discharges: 213,
+            health_percent: 98,
+            temp_min_c: 17.0,
+            temp_max_c: 23.0,
+            charging: false,
+            ..Default::default()
+        });
+        let b = parse_battery_info(&p).expect("a plausible pack record");
+        assert_eq!(b.soc, 61);
+        assert_eq!(b.soh, 98);
+        assert_eq!(b.full_energy_wh, 9855);
+        assert_eq!(b.cycle_count, 213);
+        assert_eq!(b.voltage_mv, 52400);
+        assert_eq!(b.current_ma, -4200);
+        assert!(b.discharging && !b.charging);
+        // 20 degC in deci-Kelvin round-trip.
+        assert!((b.bms_temp_c - 20.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn cabinet_inverter_override_roundtrip() {
+        let cab = cabinet_state_payload(0);
+        let cs = parse_cabinet_state(&cab).expect("cabinet parses");
+        assert_eq!(cs.water_state, 0);
+        assert!(cs.firmware_version.starts_with("lce "));
+
+        let inv = inverter_payload(1, true);
+        let ii = parse_inverter_info(&inv).expect("inverter parses");
+        assert_eq!(ii.state, 1);
+        assert_eq!(ii.index, 1);
+        assert_eq!(ii.battery_exceptions, 0);
+
+        let ov = override_state_payload(72, 20, 1, &[0x10u8; 96]);
+        let os = parse_override_state(&ov).expect("override state parses");
+        assert_eq!(os.high_marker, 72);
+        assert_eq!(os.enabled, 1);
+        assert_eq!(os.slot_count, 96);
+        assert_eq!(os.slots.len(), 96);
+    }
+
+    #[test]
+    fn reward_state_payloads_roundtrip() {
+        let f = parse_fcr_state(&fcr_payload(6)).unwrap();
+        assert_eq!(f.state, 6);
+        assert_eq!(f.error_flag, Some(1)); // healthy
+
+        assert_eq!(parse_vpp_state(&vpp_payload(true)), Some(true));
+
+        let sp = parse_selling_protection(&selling_protection_payload(false, 0)).unwrap();
+        assert!(!sp.on && sp.threshold_kwh == 0);
+
+        let ms = parse_manual_selling(&manual_selling_payload()).unwrap();
+        assert!(ms.first_use && !ms.enabled);
+
+        let rc = parse_reserve_config(&reserve_config_payload(9855, 10, 30, 1)).unwrap();
+        assert_eq!(
+            (
+                rc.full_charge_wh,
+                rc.emergency_pct,
+                rc.smart_pct,
+                rc.reserve_mode,
+                rc.enabled
+            ),
+            (9855, 10, 30, 1, 1)
+        );
+
+        let rs = parse_reserve_schedule(&reserve_schedule_payload(9855, 10, 30)).unwrap();
+        assert_eq!(rs.weekday_hours.len(), 24);
+        assert_eq!(rs.full_charge_wh, 9855);
+        assert_eq!(rs.smart_pct, 30);
+
+        assert!(parse_peak_schedule(&peak_schedule_payload()).is_some());
+
+        let ev = parse_ev_mode(&ev_mode_payload()).unwrap();
+        assert_eq!(ev.mode, 1);
+    }
+
+    #[test]
+    fn user_policy_gates() {
+        let p = policy();
+        assert_eq!(user_decision([0x30, 0xA0], &p), Decision::Read);
+        assert_eq!(user_decision([0x06, 0x10], &p), Decision::Read);
+        assert_eq!(user_decision([0x45, 0xA0], &p), Decision::Read);
+        // Writes need control.
+        assert!(matches!(
+            user_decision([0x1A, 0xA0], &p),
+            Decision::Ignore("control disabled")
+        ));
+        assert!(matches!(
+            user_decision([0x05, 0xA0], &p),
+            Decision::Ignore("control disabled")
+        ));
+        let c = Policy {
+            control: true,
+            ..policy()
+        };
+        assert_eq!(user_decision([0x1A, 0xA0], &c), Decision::OverrideWrite);
+        assert!(matches!(
+            user_decision([0x05, 0xA0], &c),
+            Decision::RecordOnly("vpp")
+        ));
+        assert!(matches!(
+            user_decision([0x5E, 0xA0], &c),
+            Decision::RecordOnly("selling protection")
+        ));
+        // EV writes stay unmapped even with control on.
+        assert!(matches!(
+            user_decision([0x29, 0xA0], &c),
+            Decision::Ignore("not in the answer catalogue")
+        ));
+        let d = Policy {
+            diagnostics: false,
+            ..policy()
+        };
+        assert_eq!(
+            user_decision([0x30, 0xA0], &d),
+            Decision::Ignore("diagnostics disabled")
+        );
+    }
+
+    #[test]
+    fn server_policy_rails() {
+        let p = policy();
+        // The rails hold under every flag combination.
+        for flag in [
+            Policy::default(),
+            Policy {
+                control: true,
+                ..Policy::default()
+            },
+            Policy {
+                ack_ota: false,
+                ..Policy::default()
+            },
+            Policy {
+                control: true,
+                ack_ota: false,
+                ..Policy::default()
+            },
+        ] {
+            assert!(matches!(
+                server_decision("dc_act", &flag),
+                Decision::Ignore("remote-access channel is never answered")
+            ));
+            assert!(matches!(
+                server_decision("diag_channel", &flag),
+                Decision::Ignore("remote-access channel is never answered")
+            ));
+            assert!(matches!(
+                server_decision("reboot_batteries", &flag),
+                Decision::Ignore("destructive vendor command ignored")
+            ));
+            assert!(matches!(
+                server_decision("reset_module", &flag),
+                Decision::Ignore("destructive vendor command ignored")
+            ));
+        }
+        // OTA: acknowledged as installed when ack_ota is on.
+        assert_eq!(server_decision("upgrade_firmware", &p), Decision::Ack);
+        assert_eq!(server_decision("device_ota", &p), Decision::Ack);
+        assert!(matches!(
+            server_decision(
+                "upgrade_firmware",
+                &Policy {
+                    ack_ota: false,
+                    ..Policy::default()
+                }
+            ),
+            Decision::Ignore("ack_ota disabled")
+        ));
+        // Reward schedules dispatch only with control.
+        assert!(matches!(
+            server_decision("set_fcr_schedule", &p),
+            Decision::Ignore("control disabled")
+        ));
+        assert_eq!(
+            server_decision(
+                "set_fcr_schedule",
+                &Policy {
+                    control: true,
+                    ..Policy::default()
+                }
+            ),
+            Decision::Dispatch
+        );
+        assert_eq!(
+            server_decision(
+                "set_mfrr_schedule",
+                &Policy {
+                    control: true,
+                    ..Policy::default()
+                }
+            ),
+            Decision::Dispatch
+        );
+        assert_eq!(
+            server_decision(
+                "del_fcr_tasks",
+                &Policy {
+                    control: true,
+                    ..Policy::default()
+                }
+            ),
+            Decision::Dispatch
+        );
+        // Unknown server verbs stay closed.
+        assert!(matches!(
+            server_decision("magic_get_pv_status", &p),
+            Decision::Ignore("unknown server verb")
+        ));
+        assert!(matches!(server_decision("", &p), Decision::Ignore(_)));
+    }
+
+    #[test]
+    fn override_write_maps_to_set_override() {
+        let mut payload = vec![72u8, 20, 1, 96];
+        payload.extend_from_slice(&[0x10u8; 96]);
+        let (slots, high, low, clear) = override_write_args(&payload).unwrap();
+        assert!(!clear);
+        assert_eq!(slots.len(), 96);
+        assert_eq!((high, low), (72, 20));
+
+        // range 0 = hands off to AI → clear.
+        let clear_payload = vec![0u8, 0, 0, 96, 0x80];
+        let (slots, _, _, clear) = override_write_args(&clear_payload).unwrap();
+        assert!(clear && slots.is_empty());
+
+        // Bad count → refused.
+        assert!(override_write_args(&[72, 20, 1, 5, 1, 2, 3]).is_none());
+        assert!(override_write_args(&[72, 20, 1]).is_none());
+    }
+
+    #[test]
+    fn read_payloads_comes_from_state() {
+        let mut st = State::default();
+        st.battery.power_w = 1234.0;
+        st.pv.power_w = 500.0;
+        st.grid.net_w = 200.0;
+        st.load.net_w = 600.0;
+        st.meter.updated_at = 1_000;
+        st.gridrewards.e2e_state = Some(2);
+        let ctx = ReadCtx {
+            state: &st,
+            override_active: false,
+            override_high: 72,
+            override_low: 20,
+            override_slots: &[],
+            reserve_percent: 30.0,
+            absolute_min_percent: 10.0,
+            vpp_on: false,
+            selling: (false, 0),
+            now: 1_050,
+        };
+        let pf = parse_power_flow(&read_payload([0x30, 0xA0], &[], &ctx).unwrap()).unwrap();
+        // The wire format carries ×100 W, so 1234 W truncates to 1200.
+        assert_eq!(pf.battery_w, 1200);
+        assert!(pf.grid_valid); // meter 50 s old
+        assert!(!pf.bsensor_valid); // no packs in the synthetic state
+        let f = parse_fcr_state(&read_payload([0x45, 0xA0], &[], &ctx).unwrap()).unwrap();
+        assert_eq!(f.state, 2);
+        let rc = parse_reserve_config(&read_payload([0x5B, 0xA0], &[], &ctx).unwrap()).unwrap();
+        assert_eq!((rc.smart_pct, rc.emergency_pct), (30, 10));
+    }
+}

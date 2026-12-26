@@ -1887,9 +1887,10 @@ pub struct Config {
     pub external_pv: ExternalPvConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
-    /// Optional, opt-in leg to the official Emaldo servers (vendor_cloud.rs):
-    /// presence only — login, keepalive, beacon. No vendor commands are ever
-    /// executed and no OTA is ever fetched; see the module docs.
+    // [vendor_cloud] seam: opt-in leg to the official Emaldo servers
+    // (vendor_cloud.rs): presence, diagnostics reads from our own state,
+    // control writes behind `commands.control` (default off). Remove this
+    // field with the app/src/vendor_cloud/ directory.
     #[serde(default)]
     pub vendor_cloud: crate::vendor_cloud::VendorCloudConfig,
     // [gridrewards] seam: self-contained grid-rewards settings.
@@ -3317,6 +3318,7 @@ impl Store {
         if !m.gridrewards.uplink.bearer_token.is_empty() {
             m.gridrewards.uplink.bearer_token = "********".into();
         }
+        // [vendor_cloud] seam
         if !m.vendor_cloud.cloud_token.is_empty() {
             m.vendor_cloud.cloud_token = "********".into();
         }
@@ -3341,6 +3343,7 @@ impl Store {
         if cfg.gridrewards.uplink.bearer_token == "********" {
             cfg.gridrewards.uplink.bearer_token = cur.gridrewards.uplink.bearer_token.clone();
         }
+        // [vendor_cloud] seam
         if cfg.vendor_cloud.cloud_token == "********" {
             cfg.vendor_cloud.cloud_token = cur.vendor_cloud.cloud_token.clone();
         }

@@ -344,6 +344,9 @@ pub fn https_post(url: &str, body: &[u8], content_type: &str) -> Result<Vec<u8>,
 /// itself as go-resty, and some vendor endpoints are picky about the shape of
 /// the request). Same TLS rules: verify against the system trust store, no
 /// IP-literal hosts (the TLS name must be verifiable).
+///
+/// [vendor_cloud] seam: added for the official-server leg (the only user
+/// today); plain `https_post` covers every other caller.
 pub fn https_post_headers(
     url: &str,
     body: &[u8],

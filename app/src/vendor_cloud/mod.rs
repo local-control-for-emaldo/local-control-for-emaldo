@@ -3,24 +3,43 @@
 //
 // Optional, opt-in leg to the official Emaldo servers, driver role only.
 //
+// `[vendor_cloud] seam` — self-contained like the gridrewards folder: this
+// whole directory (`app/src/vendor_cloud/`) exists only to talk to Emaldo's
+// cloud while that cloud is still alive (presence for grid rewards,
+// diagnostics reads for the official app, the vendor's reward schedule
+// verbs). It is meaningless once Emaldo is gone. Removal: delete this
+// directory, the `mod vendor_cloud;` + `vendor_cloud::start(...)` lines in
+// main.rs, the `vendor_cloud` field + its mask entries in config.rs, and
+// `https_post_headers` in bridge/net.rs — every touch point outside this
+// folder carries a `[vendor_cloud] seam` marker.
+//
 // Purpose: vendor-side presence for grid rewards and similar — the official
 // cloud must keep seeing the unit as an online gateway (login + keepalive +
-// beacon) while this driver owns the hardware. That is ALL it does.
+// beacon) while this driver owns the hardware. Beyond presence:
+//
+//   * diagnostic/state reads are answered from the driver's own telemetry
+//     (`commands.diagnostics`, default on) — battery, cabinet, inverter,
+//     power flow (also pushed periodically), override/reserve/reward state;
+//   * vendor control (override table 0x1A, the vendor FCR/mFRR schedule
+//     verbs) only runs behind `commands.control` (default OFF) and lands in
+//     the driver's own command funnel — never a second control loop;
+//   * OTA/upgrade commands are ACKed as installed and nothing is installed
+//     (`commands.ack_ota`, default on): no firmware is ever downloaded,
+//     flashed or applied; our software cannot be replaced through this leg.
 //
 // Hard rails, enforced by construction:
 //
 //   * Exactly two REST endpoints are ever called, via a compile-time
 //     allowlist: `/bmt/e2e-bmt-login/` (session identity) and
 //     `/bmt/iot-online/` (presence beacon). No OTA manifest
-//     (`get-latest-ver-url`), no upgrade logs, no dc_act, no MQTT, no
+//     (`get-latest-ver-url`), no upgrade logs, no MQTT, no
 //     dp-plane polling — those paths do not exist in this module.
-//   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake`.
-//   * Incoming frames are classified, counted and IGNORED. No command is
-//     ever decrypted for execution, no ACK is ever sent, no payload is ever
-//     routed anywhere. A vendor "please update / reboot / set override"
-//     frame has exactly one effect here: a rate-limited line in the event
-//     log. (Ignoring also means the vendor's diag reverse-SSH channel
-//     (`dc_act`) is dead by construction — this module cannot answer it.)
+//   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake` on its own
+//     initiative, plus replies/pushes built by `commands.rs` under policy.
+//   * Destructive vendor commands (reboot/reset family) and the vendor
+//     remote-access channel (`dc_act`) are NEVER answered under any flag
+//     combination; EV/peak/emergency writes have no safe driver equivalent
+//     and stay ignored even with control on.
 //
 // Nothing here runs unless `driver.vendor_cloud.enabled` is true in
 // config.json; the default is off, and the web UI does not expose the
@@ -53,12 +72,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use lce_proto::codec::{rand_alnum, unix_s};
+use lce_proto::codec::{aes_cbc_decrypt, aes_cbc_encrypt, rand_alnum, unix_ms, unix_s};
 use lce_proto::envelope::{encode_field, gm2_result};
-use lce_proto::msct::{self, Creds, Frame};
+use lce_proto::msct::{self, Creds, Frame, Opt};
 use lce_proto::params;
 
 type Telem = Arc<crate::telemetry::Store>;
+type Ctrl = Arc<crate::control::Controller>;
+
+pub mod commands;
 
 const SOURCE: &str = "vendor_cloud";
 
@@ -165,6 +187,37 @@ pub struct VendorCloudConfig {
     pub home_end_id: String,
     #[allow(dead_code)]
     pub home_end_secret: String,
+    /// Unsolicited power-flow push cadence (the app renders live values from
+    /// pushes, not from answering reads). 0 = off.
+    pub push_secs: u64,
+    /// Vendor command policy (see vendor_cloud/commands.rs).
+    #[serde(default)]
+    pub commands: CommandsConfig,
+}
+
+/// What incoming vendor commands may do. See `commands::Policy` for the
+/// semantics; the defaults keep the leg read-only.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandsConfig {
+    /// Answer diagnostic/state reads from the driver's telemetry.
+    pub diagnostics: bool,
+    /// Accept vendor control writes (override table 0x1A, vendor FCR/mFRR
+    /// schedule verbs). Everything lands in the driver's own command funnel
+    /// behind its usual gates. Default off.
+    pub control: bool,
+    /// ACK OTA/upgrade commands as installed without installing anything.
+    pub ack_ota: bool,
+}
+
+impl Default for CommandsConfig {
+    fn default() -> Self {
+        Self {
+            diagnostics: true,
+            control: false,
+            ack_ota: true,
+        }
+    }
 }
 
 impl Default for VendorCloudConfig {
@@ -180,6 +233,8 @@ impl Default for VendorCloudConfig {
             model: String::new(),
             home_end_id: String::new(),
             home_end_secret: String::new(),
+            push_secs: 10,
+            commands: CommandsConfig::default(),
         }
     }
 }
@@ -192,7 +247,17 @@ impl VendorCloudConfig {
         c.keepalive_secs = c.keepalive_secs.clamp(3, 25);
         c.beacon_secs = c.beacon_secs.clamp(30, 3600);
         c.login_interval_secs = c.login_interval_secs.clamp(60, 6 * 3600);
+        c.push_secs = c.push_secs.min(600);
         c
+    }
+
+    /// The command policy for the answer engine.
+    pub fn command_policy(&self) -> commands::Policy {
+        commands::Policy {
+            diagnostics: self.commands.diagnostics,
+            control: self.commands.control,
+            ack_ota: self.commands.ack_ota,
+        }
     }
 }
 
@@ -509,11 +574,330 @@ pub fn beacon_payload(ident: &Identity) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Reply + push frames and the vendor command handler (device side)
+// ---------------------------------------------------------------------------
+
+/// A data reply to `req`: the proven `answer_subscribe` shape — HEAD_RESPONSE,
+/// the requester's identity, the same method and msgid, a fresh IV, and the
+/// payload encrypted under the session chat secret.
+fn data_reply(req: &Frame, chat: &str, payload: &[u8], json_body: bool) -> Vec<u8> {
+    let nonce = msct::nonce();
+    let ct = aes_cbc_encrypt(chat.as_bytes(), nonce.as_bytes(), payload);
+    let mid = req
+        .msgid()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_else(|| format!("hps_{}", unix_ms()));
+    msct::build(
+        msct::HEAD_RESPONSE,
+        &[
+            Opt::new(msct::OPT_END_ID, req.sender().unwrap_or(b"").to_vec()),
+            Opt::new(msct::OPT_GROUP, req.group().unwrap_or(b"").to_vec()),
+            Opt::new(
+                msct::OPT_METHOD,
+                req.method().map(|m| m.to_vec()).unwrap_or_default(),
+            ),
+            Opt::ascii(msct::OPT_IV, &nonce),
+            Opt::ascii(msct::OPT_MSGID, &mid),
+            Opt::ascii(
+                msct::OPT_CTYPE,
+                if json_body {
+                    "application/json"
+                } else {
+                    "application/byte"
+                },
+            ),
+        ],
+        &ct,
+    )
+}
+
+/// Unsolicited push (device-style request frame; the vendor relay forwards
+/// it to fresh app sessions).
+fn push_frame(c: &Creds, receiver: Option<&str>, payload: &[u8]) -> Vec<u8> {
+    let nonce = msct::nonce();
+    let mut opts = vec![
+        Opt::ascii(msct::OPT_END_ID, &c.end_id),
+        Opt::ascii(msct::OPT_GROUP, &c.group_id),
+    ];
+    if let Some(r) = receiver {
+        opts.push(Opt::ascii(msct::OPT_RECEIVER, r));
+    }
+    opts.push(Opt::ascii(msct::OPT_IV, &nonce));
+    opts.push(Opt::new(msct::OPT_PROXY, [1u8]));
+    opts.push(Opt::ascii(msct::OPT_APP_ID, &c.app_id));
+    opts.push(Opt::new(msct::OPT_METHOD, [0x30, 0xA0]));
+    opts.push(Opt::ascii(
+        msct::OPT_MSGID,
+        &format!("hps_{:0>23}", unix_ms()),
+    ));
+    opts.push(Opt::ascii(msct::OPT_CTYPE, "application/byte"));
+    let ct = aes_cbc_encrypt(c.chat_secret.as_bytes(), nonce.as_bytes(), payload);
+    msct::build(msct::HEAD_REQUEST, &opts, &ct)
+}
+
+/// Decrypt an incoming frame body under the current (or previous) chat
+/// secret. The module tolerates unpadded tails; try both.
+fn decrypt_body(f: &Frame, chats: &[String]) -> Option<Vec<u8>> {
+    let iv = f.iv()?;
+    let mut ct = f.body.clone();
+    ct.truncate(ct.len() / 16 * 16);
+    if ct.is_empty() {
+        return None;
+    }
+    for c in chats {
+        if let Ok(pt) = aes_cbc_decrypt(c.as_bytes(), iv, &ct) {
+            if !pt.is_empty() {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+/// CloudConn detection: the LAST end-id option carries the literal "SERVER"
+/// (docs/PROTOCOL.md §5b).
+fn is_server_frame(f: &Frame) -> bool {
+    f.get_all(msct::OPT_END_ID)
+        .last()
+        .map(|v| *v == b"SERVER")
+        .unwrap_or(false)
+}
+
+/// Per-command answer bookkeeping for the rate-limited summaries.
+#[derive(Default)]
+struct Answered {
+    counts: std::collections::HashMap<[u8; 2], u64>,
+    ignored: u64,
+}
+
+/// Everything `handle_command` needs, bundled to keep the signature sane.
+struct CmdEnv<'a> {
+    sock: &'a UdpSocket,
+    from: std::net::SocketAddr,
+    session: &'a Session,
+    store: &'a Arc<crate::config::Store>,
+    telem: &'a Telem,
+    ctrl: &'a Ctrl,
+    policy: commands::Policy,
+    answered: &'a mut Answered,
+    vpp_on: &'a mut bool,
+    selling: &'a mut (bool, u32),
+    now: u64,
+}
+
+impl CmdEnv<'_> {
+    fn cmd_ctx(&self) -> crate::commands::CmdCtx {
+        crate::commands::CmdCtx {
+            cfg: self.store.clone(),
+            telem: self.telem.clone(),
+            ctrl: self.ctrl.clone(),
+            walk: None,
+            ev: None,
+            source: "vendor_cloud",
+        }
+    }
+    fn send(&self, frame: &[u8]) {
+        let _ = self.sock.send_to(frame, self.from);
+    }
+}
+
+/// Handle one incoming command frame: classify, build the answer from the
+/// driver's own state/funnel, send it. Ignored commands are only counted.
+fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
+    let mut chats = vec![env.session.chat_secret.clone()];
+    if !env.session.prev_chat_secret.is_empty() {
+        chats.push(env.session.prev_chat_secret.clone());
+    }
+
+    if is_server_frame(f) {
+        handle_server_command(env, f, &chats);
+        return;
+    }
+
+    match commands::user_decision(cmd, &env.policy) {
+        commands::Decision::Read => {
+            let req_payload = decrypt_body(f, &chats).unwrap_or_default();
+            let st = env.telem.current();
+            let cfg = env.store.get();
+            let pc = &cfg.policy;
+            let ctx = commands::ReadCtx {
+                state: &st,
+                override_active: !pc.override_set_by.is_empty() && pc.override_until > env.now,
+                override_high: pc.override_high,
+                override_low: pc.override_low,
+                override_slots: &pc.override_slots,
+                reserve_percent: pc.reserve_percent,
+                absolute_min_percent: pc.absolute_min_percent,
+                vpp_on: *env.vpp_on,
+                selling: *env.selling,
+                now: env.now,
+            };
+            let Some(payload) = commands::read_payload(cmd, &req_payload, &ctx) else {
+                env.answered.ignored += 1;
+                return;
+            };
+            let reply = data_reply(f, &env.session.chat_secret, &payload, false);
+            env.send(&reply);
+            *env.answered.counts.entry(cmd).or_insert(0) += 1;
+        }
+        commands::Decision::OverrideWrite => {
+            let Some(payload) = decrypt_body(f, &chats) else {
+                env.answered.ignored += 1;
+                return;
+            };
+            match commands::override_write_args(&payload) {
+                Some((slots, high, low, clear)) => {
+                    let mut args = serde_json::Map::new();
+                    args.insert(
+                        "slots".into(),
+                        json!(slots.iter().map(|b| *b as u64).collect::<Vec<_>>()),
+                    );
+                    if !clear {
+                        args.insert("high".into(), json!(high as u64));
+                        args.insert("low".into(), json!(low as u64));
+                    }
+                    args.insert("repeat".into(), json!(false));
+                    let res =
+                        crate::commands::dispatch("set_override", &json!(args), &env.cmd_ctx());
+                    match res {
+                        Ok(msg) => {
+                            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                            env.telem.add_event(
+                                "info",
+                                SOURCE,
+                                format!("vendor override table applied via set_override: {msg}"),
+                            );
+                        }
+                        Err(e) => env.telem.add_event(
+                            "warn",
+                            SOURCE,
+                            format!("vendor override table refused: {e}"),
+                        ),
+                    }
+                }
+                None => env.telem.add_event(
+                    "warn",
+                    SOURCE,
+                    "vendor override write had a malformed payload; ignored",
+                ),
+            }
+        }
+        commands::Decision::RecordOnly(what) => {
+            let Some(payload) = decrypt_body(f, &chats) else {
+                env.answered.ignored += 1;
+                return;
+            };
+            match what {
+                "vpp" => {
+                    *env.vpp_on = payload.first().copied().unwrap_or(0) == 1;
+                    env.telem.add_event(
+                        "info",
+                        SOURCE,
+                        format!("vendor sell-back (VPP) state recorded: on={}", *env.vpp_on),
+                    );
+                }
+                _ => {
+                    if payload.len() >= 5 {
+                        *env.selling = (
+                            payload[0] == 1,
+                            u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]),
+                        );
+                    }
+                    env.telem.add_event(
+                        "info",
+                        SOURCE,
+                        format!(
+                            "vendor selling-protection state recorded: {:?}",
+                            *env.selling
+                        ),
+                    );
+                }
+            }
+            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+        }
+        commands::Decision::Ack => env.send(&msct::ack(f, msct::AckStyle::Vendor)),
+        commands::Decision::Ignore(reason) => {
+            env.answered.ignored += 1;
+            let _ = reason;
+        }
+        _ => env.answered.ignored += 1,
+    }
+}
+
+/// CloudConn (`A0="SERVER"`) commands: the vendor cloudr router's JSON
+/// verbs. Destructive verbs and dc_act never get past `server_decision`.
+fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
+    let body = decrypt_body(f, chats)
+        .filter(|pt| serde_json::from_slice::<serde_json::Value>(pt).is_ok())
+        .or_else(|| {
+            // Some cloud verbs travel as plaintext JSON.
+            let s = String::from_utf8_lossy(&f.body);
+            serde_json::from_str::<serde_json::Value>(s.trim())
+                .ok()
+                .map(|v| serde_json::to_vec(&v).unwrap_or_default())
+        });
+    let Some(body) = body else {
+        env.answered.ignored += 1;
+        return;
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let name = v
+        .get("cmd")
+        .or_else(|| v.get("name"))
+        .or_else(|| v.get("method"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+    match commands::server_decision(&name, &env.policy) {
+        commands::Decision::Ack => {
+            // OTA and friends: acknowledged as installed, nothing installed.
+            // The JSON mirrors the vendor's own reply shape.
+            let payload = serde_json::to_vec(&json!({"cmd": name, "code": 0})).unwrap_or_default();
+            env.send(&data_reply(f, &env.session.chat_secret, &payload, true));
+            env.telem.add_event(
+                "info",
+                SOURCE,
+                format!("server command {name:?} acknowledged (nothing was installed)"),
+            );
+        }
+        commands::Decision::Dispatch => {
+            let res = crate::commands::dispatch(&name, &v, &env.cmd_ctx());
+            let code = i64::from(res.is_ok());
+            let payload = serde_json::to_vec(&json!({
+                "cmd": name,
+                "code": code,
+                "msg": res.as_deref().unwrap_or(""),
+            }))
+            .unwrap_or_default();
+            env.send(&data_reply(f, &env.session.chat_secret, &payload, true));
+            env.telem.add_event(
+                "info",
+                SOURCE,
+                format!(
+                    "server command {name:?} dispatched into the driver funnel: {}",
+                    res.as_deref().unwrap_or("ok")
+                ),
+            );
+        }
+        commands::Decision::Ignore(reason) => {
+            env.answered.ignored += 1;
+            env.telem.add_event(
+                "info",
+                SOURCE,
+                format!("server command {name:?} ignored: {reason}"),
+            );
+        }
+        _ => env.answered.ignored += 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // E2E leg
 // ---------------------------------------------------------------------------
 
-/// Classify one received datagram. Commands are reported for the log only —
-/// nothing is ever executed or answered.
+/// Classify one received datagram. `Command` frames are evaluated against
+/// the command policy (reads answered from state, writes gated, destructive
+/// verbs never answered).
 #[derive(Debug, PartialEq)]
 pub enum Rx {
     /// The relay answering our `alive`/`heartbeat`/`wake`.
@@ -542,7 +926,6 @@ struct Counters {
     acks: u64,
     commands: u64,
     other: u64,
-    commands_since_log: u64,
     last_summary: Instant,
 }
 
@@ -552,6 +935,7 @@ struct Counters {
 fn run_e2e(
     store: Arc<crate::config::Store>,
     telem: Telem,
+    ctrl: Ctrl,
     last_rx: Arc<AtomicU64>,
     state_dir: PathBuf,
 ) {
@@ -564,9 +948,12 @@ fn run_e2e(
         acks: 0,
         commands: 0,
         other: 0,
-        commands_since_log: 0,
         last_summary: Instant::now(),
     };
+    let mut answered = Answered::default();
+    let mut vpp_on = false;
+    let mut selling: (bool, u32) = (false, 0);
+    let mut last_push = Instant::now();
     loop {
         let cfg = store.get().vendor_cloud.sanitized();
         if !cfg.enabled {
@@ -679,31 +1066,69 @@ fn run_e2e(
             last_ka = Instant::now();
         }
 
-        // Drain and classify. Nothing is ever answered or executed here.
+        // Unsolicited power-flow push (the app renders live values from
+        // pushes; answering reads alone yields the 15–30 s fade).
+        if cfg.push_secs > 0
+            && cfg.commands.diagnostics
+            && last_push.elapsed() >= Duration::from_secs(cfg.push_secs)
+        {
+            last_push = Instant::now();
+            let st = telem.current();
+            let now = unix_s();
+            let meter_fresh =
+                st.meter.updated_at > 0 && now.saturating_sub(st.meter.updated_at) < 120;
+            let bsensor_valid = st.can.enabled && !st.can.batteries.is_empty();
+            let payload = commands::power_flow_payload(
+                st.battery.power_w,
+                st.pv.power_w,
+                st.grid.net_w,
+                st.load.net_w,
+                st.vehicle_w,
+                st.keepon_w,
+                st.external_pv.enabled,
+                meter_fresh,
+                bsensor_valid,
+            );
+            let frame = push_frame(
+                &session.creds(),
+                if cfg.home_end_id.is_empty() {
+                    None
+                } else {
+                    Some(&cfg.home_end_id)
+                },
+                &payload,
+            );
+            let _ = sock.send_to(&frame, addr);
+        }
+
+        // Drain and classify. Reads get real answers, writes only run behind
+        // the control flag into the driver's own funnel, destructive vendor
+        // commands are never answered.
+        let policy = cfg.command_policy();
         let mut buf = [0u8; 4096];
         loop {
             match sock.recv_from(&mut buf) {
-                Ok((n, _from)) => {
+                Ok((n, from)) => {
                     last_rx.store(unix_s(), Ordering::Relaxed);
                     match classify_rx(&buf[..n]) {
                         Rx::Ack => counters.acks += 1,
                         Rx::Command(c) => {
                             counters.commands += 1;
-                            counters.commands_since_log += 1;
-                            if counters.commands_since_log == 1 {
-                                // First command in a while: name it, then go
-                                // quiet. This is the only trace vendor
-                                // commands leave here.
-                                telem.add_event(
-                                    "info",
-                                    SOURCE,
-                                    format!(
-                                        "vendor command {:02x}{:02x} received and ignored \
-                                         (no command is ever executed)",
-                                        c[0], c[1]
-                                    ),
-                                );
-                            }
+                            let f = Frame::parse(&buf[..n]);
+                            let mut env = CmdEnv {
+                                sock,
+                                from,
+                                session,
+                                store: &store,
+                                telem: &telem,
+                                ctrl: &ctrl,
+                                policy,
+                                answered: &mut answered,
+                                vpp_on: &mut vpp_on,
+                                selling: &mut selling,
+                                now: unix_s(),
+                            };
+                            handle_command(&mut env, &f, c);
                         }
                         Rx::Other => counters.other += 1,
                     }
@@ -718,20 +1143,31 @@ fn run_e2e(
             }
         }
         if counters.last_summary.elapsed() >= Duration::from_secs(600)
-            && (counters.commands > 0 || counters.other > 0)
+            && (counters.commands > 0 || counters.other > 0 || !answered.counts.is_empty())
         {
+            let mut detail: Vec<String> = answered
+                .counts
+                .iter()
+                .map(|(c, n)| format!("{:02x}{:02x}×{n}", c[0], c[1]))
+                .collect();
+            detail.sort();
+            let detail = detail.join(", ");
             telem.add_event(
                 "info",
                 SOURCE,
                 format!(
-                    "relay traffic last 10 min: {} acks, {} commands (ignored), {} other frames",
-                    counters.acks, counters.commands, counters.other
+                    "relay traffic last 10 min: {} acks, {} commands received \
+                     ({} answered: {detail}), {} other frames",
+                    counters.acks,
+                    counters.commands,
+                    answered.counts.values().sum::<u64>(),
+                    counters.other
                 ),
             );
             counters.acks = 0;
             counters.commands = 0;
             counters.other = 0;
-            counters.commands_since_log = 0;
+            answered = Answered::default();
             counters.last_summary = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -916,8 +1352,10 @@ fn login_once(ident: &Identity) -> Result<Session, String> {
 
 /// Spawn the two legs. Called from the driver startup; both threads idle
 /// (1 s tick, no sockets, no traffic) while `vendor_cloud.enabled` is false,
-/// so flipping the config takes effect without a restart.
-pub fn start(store: Arc<crate::config::Store>, telem: Telem) {
+/// so flipping the config takes effect without a restart. `ctrl` is the
+/// driver's write controller: vendor control writes dispatch through it
+/// behind the `commands.control` flag.
+pub fn start(store: Arc<crate::config::Store>, telem: Telem, ctrl: Ctrl) {
     let last_rx = Arc::new(AtomicU64::new(0));
     let state_dir = store.dir();
     for (name, body) in [
@@ -927,21 +1365,27 @@ pub fn start(store: Arc<crate::config::Store>, telem: Telem) {
         ),
         (
             "vendor-e2e",
-            Body::E2e(store.clone(), telem.clone(), last_rx, state_dir),
+            Body::E2e(store.clone(), telem.clone(), ctrl, last_rx, state_dir),
         ),
     ] {
         let _ = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || match body {
                 Body::Rest(s, t, rx) => run_rest(s, t, rx),
-                Body::E2e(s, t, rx, dir) => run_e2e(s, t, rx, dir),
+                Body::E2e(s, t, c, rx, dir) => run_e2e(s, t, c, rx, dir),
             });
     }
 }
 
 enum Body {
     Rest(Arc<crate::config::Store>, Telem, Arc<AtomicU64>),
-    E2e(Arc<crate::config::Store>, Telem, Arc<AtomicU64>, PathBuf),
+    E2e(
+        Arc<crate::config::Store>,
+        Telem,
+        Ctrl,
+        Arc<AtomicU64>,
+        PathBuf,
+    ),
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,11 +1786,17 @@ mod tests {
         let cfg_path = dir.join("config.json");
         std::fs::write(
             &cfg_path,
-            r#"{"driver":{"vendor_cloud":{"enabled":true,"keepalive_secs":3,"beacon_secs":30,"login_interval_secs":600}}}"#,
+            r#"{"driver":{"vendor_cloud":{"enabled":true,"keepalive_secs":3,"beacon_secs":30,"login_interval_secs":600,"push_secs":0}}}"#,
         )
         .unwrap();
         let store = crate::config::Store::load(&cfg_path).unwrap();
         let telem = crate::telemetry::Store::new();
+        let ctrl = crate::control::Controller::new(
+            store.clone(),
+            telem.clone(),
+            crate::bus::Bus::new(),
+            dir.clone(),
+        );
         let last_rx = Arc::new(AtomicU64::new(0));
         {
             let store = store.clone();
@@ -1355,24 +1805,76 @@ mod tests {
             let dir2 = dir.clone();
             std::thread::Builder::new()
                 .name("vendor-e2e-test".into())
-                .spawn(move || run_e2e(store, telem, last_rx, dir2))
+                .spawn(move || run_e2e(store, telem, ctrl, last_rx, dir2))
                 .unwrap();
         }
 
-        // The first burst goes out immediately on the first tick.
+        // The first burst goes out immediately on the first tick; remember
+        // the leg's source address the way a relay does.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = 0usize;
+        let mut leg_addr = None;
         while got < 3 && Instant::now() < deadline {
             let mut buf = [0u8; 4096];
-            if relay.recv_from(&mut buf).is_ok() {
+            if let Ok((_, src)) = relay.recv_from(&mut buf) {
+                leg_addr = Some(src);
                 got += 1;
             }
         }
         assert_eq!(got, 3, "alive + heartbeat + wake expected");
+        let leg_addr = leg_addr.expect("leg source address observed");
         assert!(
             last_rx.load(Ordering::Relaxed) == 0,
             "rx counter only counts replies"
         );
+
+        // A diagnostic read from the "app", forwarded by the relay to the
+        // leg's source address, gets a real data reply carrying our
+        // telemetry (a power flow built from the default state).
+        let app = Creds {
+            end_id: "A".repeat(32),
+            group_id: "B".repeat(32),
+            end_secret: "es".into(),
+            chat_secret: "chatsecret_chatsecret_32chars!".into(),
+            app_id: params::APP_ID.into(),
+        };
+        let nonce = msct::nonce();
+        let mid = msct::app_msgid();
+        let req = msct::subscribe(&app, &session.end_id, 0x30, 0xA0, &nonce, &mid, &[0x01]);
+        relay.send_to(&req, leg_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut answered = false;
+        while Instant::now() < deadline && !answered {
+            let mut buf = [0u8; 4096];
+            if let Ok((n, _)) = relay.recv_from(&mut buf) {
+                let f = Frame::parse(&buf[..n]);
+                let same = f.msgid().map(|m| m == mid.as_bytes()).unwrap_or(false);
+                if !same {
+                    continue; // a keepalive frame, not the reply
+                }
+                let pt = lce_proto::codec::aes_cbc_decrypt(
+                    app.chat_secret.as_bytes(),
+                    f.iv().unwrap(),
+                    &f.body[..f.body.len() / 16 * 16],
+                )
+                .unwrap_or_default();
+                let pf = lce_proto::cmds::parse_power_flow(&pt);
+                if pf.is_none() {
+                    panic!(
+                        "reply decrypts but is not a power flow: len {} pt {:02x?} head {:02x} opts {:02x?} iv {:?} body {:02x?}",
+                        pt.len(),
+                        &pt[..pt.len().min(24)],
+                        f.head,
+                        &f.raw[..f.raw.len().min(48)],
+                        f.iv().map(|v| String::from_utf8_lossy(v).into_owned()),
+                        &f.body[..f.body.len().min(40)]
+                    );
+                }
+                assert_eq!(pf.unwrap().battery_w, 0);
+                answered = true;
+            }
+        }
+        assert!(answered, "the 0x30 read was answered with a real payload");
 
         // Flip the flag off; within ~1.2 s the leg must stop sending.
         let mut cfg = store.get();
