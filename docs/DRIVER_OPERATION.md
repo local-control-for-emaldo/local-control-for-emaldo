@@ -230,15 +230,42 @@ folder): delete `app/src/vendor_cloud/` plus the
   map were recovered from the v2.36.8 gateway binary and validated live
   against the cloud (see `bucket/vendor-cloud-re/RE-HANDOFF.md`).
 - **Control writes** (`vendor_cloud.commands.control`, **default off**):
-  the vendor's 96-slot override table (0x1A) and the vendor FCR/mFRR
-  schedule verbs (`set_fcr_schedule` family — the same verbs the vendor's
-  MQTT channel uses, which the driver's Grid rewards engine natively
-  implements) are dispatched **into the driver's own command funnel**, the
-  same gated path the web UI, MQTT and HA use (derating, hard limits,
-  write-enable all still apply). VPP/selling-protection toggles are
-  recorded and reported but never actuate hardware. EV, peak-shaving and
-  emergency writes have no safe driver equivalent and stay ignored even
-  with control on.
+  - the vendor's 15-minute override table (`0x1A 0xA0`) is mapped to the
+    driver's own `set_override` table — the same 96/192-slot scheduler the
+    web UI, MQTT and HA use (honoured in every mode, including optimize,
+    and keeping the unit awake while active);
+  - emergency charge (`0x01 0xA0`, `get` via `0x02 0xA0`) starts/stops the
+    driver's manual "charge now" boost window (`boost.rs`): charging while
+    active, with the previous planner/mode restored automatically when it
+    turns off or expires. It never changes the selected planner setting;
+  - the vendor FCR/mFRR schedule verbs (`set_fcr_schedule` family — the
+    same verbs the vendor's MQTT channel uses, which the driver's Grid
+    rewards engine natively implements) are dispatched into the driver's
+    Grid rewards engine.
+  All of these go through the driver's own command funnel and safety gates
+  (reserve/absolute-minimum, fuse guard, derate, hard limits, write-enable).
+  A grid-rewards directive still overrides **every** planner and boost while
+  fresh. VPP/selling-protection toggles are recorded and reported but never
+  actuate hardware. EV and peak-shaving writes stay ignored even with
+  control on.
+- **Recorded Emaldo cloud plan** (`app/src/vendor_cloud/plan.rs`,
+  `[vendor_cloud] seam`): incoming CloudConn server commands are captured
+  passively (logged to `<state_dir>/vendor_cloud_server.jsonl`, destructive/
+  remote commands omitted) and any payload carrying the vendor's
+  `hope_charge_discharges` plan is normalised to
+  `<state_dir>/planners/emaldo/vendor_cloud_plan.json` — it is **never**
+  executed directly. The plan is offered as the selectable **"Emaldo
+  cloud"** planner in the web UI; it converts charge-to/discharge-to slots
+  into the driver's normal plan intents, still subject to reserve/limits/
+  safety, and falls back to Quick when the plan is missing, stale or ended.
+  Its planner setting **"Sleep inverters in quiet slots"** explicitly
+  overlays the driver's sleep mode on long idle, PV-free runs (default off).
+  The device cloud token cannot call the user-auth stats endpoint
+  (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so if
+  the cloud does not push the plan, an operator can fetch it with
+  `emaldo_re schedule --export plan.json` (phone/user session) and drop it
+  at `<state_dir>/vendor_cloud_plan_input.json`; the REST thread ingests it
+  on modification.
 - **OTA** (`vendor_cloud.commands.ack_ota`, default on): firmware/upgrade
   commands are acknowledged as installed and **nothing is installed** —
   no vendor firmware is ever downloaded, flashed or applied; our software
@@ -332,7 +359,7 @@ Home Assistant integration expects.
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
 | Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
-| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in seam** (`driver.vendor_cloud.enabled`, default off): presence + diagnostics reads answered from its own telemetry + reward-state reporting + cloud freshness (sync-24h, optional `metrics` uplink filling `/bmt/stats/*`); control writes behind `commands.control` (default off) go through the same safety funnel as every other command; OTA is acknowledged, never installed; removable as a unit (like gridrewards) — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
+| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in seam** (`driver.vendor_cloud.enabled`, default off): presence + diagnostics reads answered from its own telemetry + reward-state reporting + cloud freshness (sync-24h, optional `metrics` uplink filling `/bmt/stats/*`) + passive capture of the Emaldo cloud plan as a selectable planner (`Emaldo cloud`, explicit sleep overlay); control writes behind `commands.control` (default off: override table, emergency charge → manual boost, FCR/mFRR) go through the same safety funnel as every other command; OTA is acknowledged, never installed; removable as a unit (like gridrewards) — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
 | Survives reboot without a person | yes — enabled at boot | yes |
 | Custom schedulers, price/solar forecast | **yes** — on-box optimizer with Nordpool prices + PV forecast | bridge side only |
 

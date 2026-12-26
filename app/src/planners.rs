@@ -79,6 +79,13 @@ pub fn registry() -> Vec<Entry> {
                 })
             },
         },
+        // [vendor_cloud] seam: recorded Emaldo cloud plan as a selectable planner.
+        Entry {
+            id: crate::vendor_cloud::plan::PLANNER_ID,
+            label: "Emaldo cloud",
+            order: 4,
+            make: || Arc::new(crate::vendor_cloud::plan::EmaldoCloudPlanner),
+        },
     ];
     // --- third-party models (feature-gated) -------------------------------
     // Example:

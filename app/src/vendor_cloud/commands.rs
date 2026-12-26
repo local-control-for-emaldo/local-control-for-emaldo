@@ -61,6 +61,10 @@ pub enum Decision {
     /// A `0x1A` override write: decrypt and feed the driver's
     /// `set_override` funnel (control gate applies).
     OverrideWrite,
+    /// A `0x01` emergency-charge write: start/stop the driver's manual
+    /// `boost` window (control gate applies). Disabling returns to whatever
+    /// planner/mode was active before.
+    EmergencyChargeWrite,
     /// Accepted write we only record (VPP on/off, selling protection):
     /// send a bare ack, never actuate hardware.
     RecordOnly(&'static str),
@@ -120,6 +124,13 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
                 Decision::Ignore(C)
             }
         }
+        [0x01, 0xA0] => {
+            if p.control {
+                Decision::EmergencyChargeWrite
+            } else {
+                Decision::Ignore(C)
+            }
+        }
         [0x05, 0xA0] => {
             if p.control {
                 Decision::RecordOnly("vpp")
@@ -134,8 +145,8 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
                 Decision::Ignore(C)
             }
         }
-        // EV / peak / emergency writes: not mapped, ignored even with
-        // control on — they have no safe driver equivalent yet.
+        // EV / peak writes: not mapped, ignored even with control on — they
+        // have no safe driver equivalent yet.
         _ => Decision::Ignore("not in the answer catalogue"),
     }
 }
@@ -561,7 +572,7 @@ pub fn manual_selling_payload() -> Vec<u8> {
 }
 
 /// `0x02` mode `0xA0` emergency-charge state (9 bytes): on, start u32,
-/// end u32 (unix seconds). The driver has no vendor emergency-charge timer.
+/// end u32 (unix seconds). Mirrors the driver's manual boost window.
 pub fn emergency_charge_payload(on: bool, start: u32, end: u32) -> Vec<u8> {
     let mut p = vec![u8::from(on)];
     p.extend_from_slice(&start.to_le_bytes());
@@ -645,6 +656,8 @@ pub struct ReadCtx<'a> {
     pub vpp_on: bool,
     /// Session state of selling protection (recorded from 0x5E writes).
     pub selling: (bool, u32),
+    /// Active/stored manual boost window `(start, end)` in unix seconds.
+    pub boost_window: Option<(u64, u64)>,
     /// Monotonic-ish unix time for freshness checks.
     pub now: u64,
 }
@@ -670,7 +683,13 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 bsensor_valid,
             ))
         }
-        [0x02, 0xA0] => Some(emergency_charge_payload(false, 0, 0)),
+        [0x02, 0xA0] => {
+            let (on, start, end) = match ctx.boost_window {
+                Some((start, end)) if end > ctx.now => (true, start as u32, end as u32),
+                _ => (false, 0, 0),
+            };
+            Some(emergency_charge_payload(on, start, end))
+        }
         [0x05, 0x10] => Some(battery_allinfo_payload(st)),
         [0x06, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
@@ -793,6 +812,33 @@ pub fn override_write_args(payload: &[u8]) -> Option<(Vec<u8>, u8, u8, bool)> {
         return None;
     }
     Some((slots, high, low, false))
+}
+
+/// What a `0x01 0xA0` (set_emergency_charge) write asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmergencyChargeCmd {
+    /// Start/continue charging over `[start, end]` (unix seconds).
+    On { start: u64, end: u64 },
+    /// Cancel the emergency charge and return to the selected planner/mode.
+    Off,
+}
+
+/// Map a decrypted `0x01 0xA0` payload (`[on u8, start u32le, end u32le]`)
+/// to a boost-window command. Zeroed start/end or `on != 1` means cancel.
+pub fn emergency_charge_args(payload: &[u8]) -> Option<EmergencyChargeCmd> {
+    if payload.len() < 9 {
+        return None;
+    }
+    let on = payload[0];
+    let start = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as u64;
+    let end = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as u64;
+    if start == 0 && end == 0 {
+        return Some(EmergencyChargeCmd::Off);
+    }
+    if on != 1 {
+        return Some(EmergencyChargeCmd::Off);
+    }
+    Some(EmergencyChargeCmd::On { start, end })
 }
 
 #[cfg(test)]
@@ -923,6 +969,7 @@ mod tests {
             absolute_min_percent: 10.0,
             vpp_on: false,
             selling: (false, 0),
+            boost_window: None,
             now: 1,
         };
         // Cabinet count: one main cabinet holding the three packs.
@@ -1180,6 +1227,72 @@ mod tests {
     }
 
     #[test]
+    fn emergency_charge_write_is_gated_and_maps_to_boost_window() {
+        let off = Policy::default();
+        assert_eq!(
+            user_decision([0x01, 0xA0], &off),
+            Decision::Ignore("control disabled")
+        );
+        let on = Policy {
+            control: true,
+            ..Policy::default()
+        };
+        assert_eq!(
+            user_decision([0x01, 0xA0], &on),
+            Decision::EmergencyChargeWrite
+        );
+        // 0x02 remains a diagnostic read.
+        assert_eq!(user_decision([0x02, 0xA0], &off), Decision::Read);
+
+        let payload = cmds::encode_emergency_charge(true, 1_800_000_000, 1_800_172_800);
+        assert_eq!(
+            emergency_charge_args(&payload),
+            Some(EmergencyChargeCmd::On {
+                start: 1_800_000_000,
+                end: 1_800_172_800
+            })
+        );
+        assert_eq!(
+            emergency_charge_args(&[0u8; 9]),
+            Some(EmergencyChargeCmd::Off)
+        );
+        // on=0 with a stale window also cancels.
+        let mut cancel = payload.clone();
+        cancel[0] = 0;
+        assert_eq!(
+            emergency_charge_args(&cancel),
+            Some(EmergencyChargeCmd::Off)
+        );
+        assert!(emergency_charge_args(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn emergency_charge_read_reports_the_boost_window() {
+        let st = State::default();
+        let mut ctx = ReadCtx {
+            state: &st,
+            override_active: false,
+            override_high: 0,
+            override_low: 0,
+            override_slots: &[],
+            reserve_percent: 30.0,
+            absolute_min_percent: 10.0,
+            vpp_on: false,
+            selling: (false, 0),
+            boost_window: Some((1_000, 2_000)),
+            now: 1_500,
+        };
+        let p = read_payload([0x02, 0xA0], &[], &ctx).unwrap();
+        assert_eq!(p[0], 1);
+        assert_eq!(u32::from_le_bytes(p[1..5].try_into().unwrap()), 1_000);
+        assert_eq!(u32::from_le_bytes(p[5..9].try_into().unwrap()), 2_000);
+        // An expired window reads as off.
+        ctx.now = 2_000;
+        let p = read_payload([0x02, 0xA0], &[], &ctx).unwrap();
+        assert_eq!(p, vec![0u8; 9]);
+    }
+
+    #[test]
     fn read_payloads_comes_from_state() {
         let mut st = State::default();
         st.battery.power_w = 1234.0;
@@ -1198,6 +1311,7 @@ mod tests {
             absolute_min_percent: 10.0,
             vpp_on: false,
             selling: (false, 0),
+            boost_window: None,
             now: 1_050,
         };
         let pf = parse_power_flow(&read_payload([0x30, 0xA0], &[], &ctx).unwrap()).unwrap();

@@ -85,6 +85,7 @@ type Ctrl = Arc<crate::control::Controller>;
 
 pub mod commands;
 pub mod metrics;
+pub mod plan;
 pub mod telemetry;
 
 const SOURCE: &str = "vendor_cloud";
@@ -855,6 +856,7 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                 absolute_min_percent: pc.absolute_min_percent,
                 vpp_on: *env.vpp_on,
                 selling: *env.selling,
+                boost_window: env.store.boost().window(env.now),
                 now: env.now,
             };
             let Some(payload) = commands::read_payload(cmd, &req_payload, &ctx) else {
@@ -904,6 +906,55 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                     "warn",
                     SOURCE,
                     "vendor override write had a malformed payload; ignored",
+                ),
+            }
+        }
+        commands::Decision::EmergencyChargeWrite => {
+            let Some(payload) = decrypt_body(f, &chats) else {
+                env.answered.ignored += 1;
+                return;
+            };
+            match commands::emergency_charge_args(&payload) {
+                Some(commands::EmergencyChargeCmd::On { start, end }) => {
+                    match env.store.boost().start_window(start, end, env.now) {
+                        Ok(until) => {
+                            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                            env.telem.add_event(
+                                "info",
+                                SOURCE,
+                                format!(
+                                    "vendor emergency charge started via manual boost: until {until} (previous planner/mode resumes after)"
+                                ),
+                            );
+                        }
+                        Err(e) => env.telem.add_event(
+                            "warn",
+                            SOURCE,
+                            format!("vendor emergency charge refused: {e}"),
+                        ),
+                    }
+                }
+                Some(commands::EmergencyChargeCmd::Off) => {
+                    let res = env.store.boost().stop();
+                    env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                    env.telem.add_event(
+                        "info",
+                        SOURCE,
+                        match res {
+                            Ok(()) => {
+                                "vendor emergency charge stopped; previous planner/mode resumes"
+                                    .to_string()
+                            }
+                            Err(e) => format!(
+                                "vendor emergency charge stopped in memory, save failed: {e}"
+                            ),
+                        },
+                    );
+                }
+                None => env.telem.add_event(
+                    "warn",
+                    SOURCE,
+                    "vendor emergency charge write had a malformed payload; ignored",
                 ),
             }
         }
@@ -973,6 +1024,19 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
+    // Passive capture: record (safe) server commands and, if the body carries
+    // a vendor charge/discharge plan, normalise it for the selectable
+    // "Emaldo cloud" planner. Recording never actuates anything; control
+    // writes still go through server_decision below.
+    plan::log_server_command(&env.store.dir(), &name, &v, env.now);
+    let source = format!("cloudr:{}", if name.is_empty() { "?" } else { &name });
+    if plan::record_plan_payload(&env.store.dir(), &v, &source, env.now) {
+        env.telem.add_event(
+            "info",
+            SOURCE,
+            format!("recorded Emaldo cloud plan from server command {name:?}"),
+        );
+    }
     match commands::server_decision(&name, &env.policy) {
         commands::Decision::Ack => {
             // OTA and friends: acknowledged as installed, nothing installed.
@@ -1441,6 +1505,8 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
     let mut last_login_ok_logged: Option<String> = None;
+    // Last seen modification time of the optional plan drop file.
+    let mut plan_input_mtime: Option<SystemTime> = None;
     // When the leg last started sending (so "relay silent" is measured from
     // leg start, not from boot of the counter), and when it last logged in
     // successfully (so a fresh rotation gets its grace period before the
@@ -1486,6 +1552,41 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
             None => continue,
         };
         let session = load_session(&state_dir);
+        // Optional plan drop file (see plan::INPUT_FILE). This lets an operator
+        // feed a plan fetched with the app's user session without giving the
+        // driver a new REST endpoint or user credentials.
+        let plan_input = state_dir.join(plan::INPUT_FILE);
+        let mt = std::fs::metadata(&plan_input)
+            .and_then(|m| m.modified())
+            .ok();
+        if mt.is_some() && mt != plan_input_mtime {
+            plan_input_mtime = mt;
+            match std::fs::read_to_string(&plan_input)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            {
+                Some(v) => {
+                    let changed = plan::record_plan_payload(
+                        &state_dir,
+                        &v,
+                        "file:vendor_cloud_plan_input.json",
+                        unix_s(),
+                    );
+                    telem.add_event(
+                        "info",
+                        SOURCE,
+                        if changed {
+                            "recorded Emaldo cloud plan from plan input file"
+                        } else {
+                            "plan input file read (plan unchanged or not recognised)"
+                        },
+                    );
+                }
+                None => {
+                    telem.add_event("warn", SOURCE, "plan input file is not valid JSON; ignored")
+                }
+            }
+        }
         let since_attempt = last_login_attempt.elapsed();
         let rx = last_rx.load(Ordering::Relaxed);
         let mut rx_silence = if rx == 0 {

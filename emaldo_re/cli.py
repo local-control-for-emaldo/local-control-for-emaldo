@@ -413,6 +413,14 @@ def cmd_schedule(args):
     device_id, model = get_device_id(args, client, home_id)
     data = client.get_schedule(home_id, device_id, model)
 
+    if getattr(args, "export", None):
+        with open(args.export, "w") as f:
+            json.dump(data, f, indent=2)
+        print(f"Wrote schedule payload to {args.export}", file=sys.stderr)
+    if getattr(args, "json_output", False):
+        print(json.dumps(data, indent=2))
+        return
+
     if not isinstance(data, dict) or "hope_charge_discharges" not in data:
         print(json.dumps(data, indent=2))
         return
@@ -1923,7 +1931,12 @@ Examples:
     p_rev.add_argument("--offset", type=int, default=0, help="Day offset")
 
     sub.add_parser("fcr", help="FCR predicted revenue")
-    sub.add_parser("schedule", help="Charge/discharge schedule")
+    p_sched = sub.add_parser("schedule", help="Charge/discharge schedule")
+    p_sched.add_argument("--json", dest="json_output", action="store_true",
+                         help="Output the raw schedule payload as JSON")
+    p_sched.add_argument("--export", metavar="FILE",
+                         help="Write the raw schedule payload to FILE (feed it to "
+                              "vendor_cloud_plan_input.json on the driver box)")
     sub.add_parser("power", help="Realtime power (grid, battery, load)")
 
     p_pe2e = sub.add_parser("power-e2e", help="Realtime power flow via E2E protocol (most accurate)")
