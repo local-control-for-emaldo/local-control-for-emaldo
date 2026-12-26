@@ -1143,7 +1143,10 @@ fn run_e2e(
             }
         }
         if counters.last_summary.elapsed() >= Duration::from_secs(600)
-            && (counters.commands > 0 || counters.other > 0 || !answered.counts.is_empty())
+            && (counters.acks > 0
+                || counters.commands > 0
+                || counters.other > 0
+                || !answered.counts.is_empty())
         {
             let mut detail: Vec<String> = answered
                 .counts
