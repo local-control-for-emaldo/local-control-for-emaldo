@@ -29,11 +29,13 @@
 //
 // Hard rails, enforced by construction:
 //
-//   * Exactly two REST endpoints are ever called, via a compile-time
-//     allowlist: `/bmt/e2e-bmt-login/` (session identity) and
-//     `/bmt/iot-online/` (presence beacon). No OTA manifest
-//     (`get-latest-ver-url`), no upgrade logs, no MQTT, no
-//     dp-plane polling — those paths do not exist in this module.
+//   * Exactly three REST endpoints are ever called, via a compile-time
+//     allowlist: `/bmt/e2e-bmt-login/` (session identity),
+//     `/bmt/iot-online/` (presence beacon) and `/bmt/submit-sync-24h/`
+//     (telemetry snapshot, `telemetry.rs`, `telemetry` knob). No OTA
+//     manifest (`get-latest-ver-url`), no upgrade logs, no MQTT, no
+//     dp-plane polling, no control endpoints — those paths do not exist
+//     in this module.
 //   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake` on its own
 //     initiative, plus replies/pushes built by `commands.rs` under policy.
 //   * Destructive vendor commands (reboot/reset family) and the vendor
@@ -81,12 +83,17 @@ type Telem = Arc<crate::telemetry::Store>;
 type Ctrl = Arc<crate::control::Controller>;
 
 pub mod commands;
+pub mod telemetry;
 
 const SOURCE: &str = "vendor_cloud";
 
-/// Where the REST leg lives. Only these two paths can ever be POSTed.
+/// Where the REST leg lives. Only these paths can ever be POSTed:
+/// the login, the presence beacon, and the telemetry snapshot the gateway
+/// also submits (see `telemetry.rs`). Nothing else — no OTA manifest, no
+/// upgrade logs, no MQTT, no dp plane, no control endpoints.
 const EP_LOGIN: &str = "/bmt/e2e-bmt-login/";
 const EP_BEACON: &str = "/bmt/iot-online/";
+const EP_SYNC24H: &str = "/bmt/submit-sync-24h/";
 
 /// User-Agent of the vendor's own module client (go-resty); sent so the
 /// request shape matches what the server sees from a real gateway.
@@ -190,6 +197,13 @@ pub struct VendorCloudConfig {
     /// Unsolicited power-flow push cadence (the app renders live values from
     /// pushes, not from answering reads). 0 = off.
     pub push_secs: u64,
+    /// Submit the `submit-sync-24h` telemetry snapshot (peripheral
+    /// inventory, `telemetry.rs`). This is the gateway's own freshness
+    /// channel; off only if you want strict presence-only.
+    pub telemetry: bool,
+    /// Telemetry snapshot cadence (clamped to ≥ 1 h; the gateway's own
+    /// "sync-24h" name implies a daily rhythm).
+    pub sync24h_secs: u64,
     /// Vendor command policy (see vendor_cloud/commands.rs).
     #[serde(default)]
     pub commands: CommandsConfig,
@@ -234,6 +248,8 @@ impl Default for VendorCloudConfig {
             home_end_id: String::new(),
             home_end_secret: String::new(),
             push_secs: 10,
+            telemetry: true,
+            sync24h_secs: 6 * 3600,
             commands: CommandsConfig::default(),
         }
     }
@@ -248,6 +264,7 @@ impl VendorCloudConfig {
         c.beacon_secs = c.beacon_secs.clamp(30, 3600);
         c.login_interval_secs = c.login_interval_secs.clamp(60, 6 * 3600);
         c.push_secs = c.push_secs.min(600);
+        c.sync24h_secs = c.sync24h_secs.clamp(3600, 24 * 3600);
         c
     }
 
@@ -490,7 +507,7 @@ pub fn gm2_post(
     payload: &str,
     token: &str,
 ) -> Result<serde_json::Value, String> {
-    if endpoint != EP_LOGIN && endpoint != EP_BEACON {
+    if endpoint != EP_LOGIN && endpoint != EP_BEACON && endpoint != EP_SYNC24H {
         return Err(format!("vendor_cloud endpoint not allowed: {endpoint}"));
     }
     let iv = rand_alnum(16);
@@ -1200,6 +1217,7 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut last_login_attempt = Instant::now() - Duration::from_secs(3600);
     let mut backoff = Duration::ZERO;
     let mut last_beacon = Instant::now() - Duration::from_secs(3600);
+    let mut last_sync = Instant::now() - Duration::from_secs(3600);
     let mut ident: Option<Identity> = None;
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
@@ -1329,6 +1347,20 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                     Err(e) => {
                         telem.add_event("warn", SOURCE, format!("beacon failed: {e}"));
                     }
+                }
+            }
+        }
+        // Telemetry snapshot (the gateway's own freshness channel): submit
+        // shortly after the leg starts and then on its own slow cadence,
+        // independent of the login/beacon schedule.
+        if cfg.telemetry && last_sync.elapsed() >= Duration::from_secs(cfg.sync24h_secs) {
+            last_sync = Instant::now();
+            let st = telem.current();
+            let payload = telemetry::sync24h_payload(&ident.device_id, &ident.model, &st);
+            match gm2_post(&vendor_api_url(), EP_SYNC24H, &payload, &ident.cloud_token) {
+                Ok(_) => telem.add_event("info", SOURCE, "telemetry snapshot submitted (sync-24h)"),
+                Err(e) => {
+                    telem.add_event("warn", SOURCE, format!("telemetry snapshot failed: {e}"))
                 }
             }
         }
