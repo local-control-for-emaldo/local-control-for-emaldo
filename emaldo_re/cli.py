@@ -15,24 +15,46 @@ import os
 import sys
 import time
 
-from emaldo import EmaldoClient
-from emaldo.const import (
-    DEFAULT_MARKER_HIGH,
-    DEFAULT_MARKER_LOW,
-    MIN_MARKER_GAP,
-    SLOT_CHARGE_DEFAULT,
-    SLOT_IDLE,
-    SLOT_NO_OVERRIDE,
-    decode_slot_action,
-    encode_override_action,
-    price_unit_for_timezone,
-)
-from emaldo.exceptions import (
-    EmaldoAPIError,
-    EmaldoAuthError,
-    EmaldoConnectionError,
-    EmaldoE2EError,
-)
+try:
+    from . import EmaldoClient
+    from .const import (
+        DEFAULT_MARKER_HIGH,
+        DEFAULT_MARKER_LOW,
+        MIN_MARKER_GAP,
+        SLOT_CHARGE_DEFAULT,
+        SLOT_IDLE,
+        SLOT_NO_OVERRIDE,
+        decode_slot_action,
+        encode_override_action,
+        price_unit_for_timezone,
+    )
+    from .exceptions import (
+        EmaldoAPIError,
+        EmaldoAuthError,
+        EmaldoConnectionError,
+        EmaldoE2EError,
+    )
+    from . import const as _const
+except ImportError:  # standalone `emaldo` package layout
+    from emaldo import EmaldoClient
+    from emaldo.const import (
+        DEFAULT_MARKER_HIGH,
+        DEFAULT_MARKER_LOW,
+        MIN_MARKER_GAP,
+        SLOT_CHARGE_DEFAULT,
+        SLOT_IDLE,
+        SLOT_NO_OVERRIDE,
+        decode_slot_action,
+        encode_override_action,
+        price_unit_for_timezone,
+    )
+    from emaldo.exceptions import (
+        EmaldoAPIError,
+        EmaldoAuthError,
+        EmaldoConnectionError,
+        EmaldoE2EError,
+    )
+    from emaldo import const as _const
 
 SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emaldo_session.json")
 
@@ -41,8 +63,7 @@ SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emaldo
 
 def _make_client(args, *, session: dict | None = None) -> EmaldoClient:
     """Create a client, passing --app-version if provided."""
-    from emaldo.const import get_default_app_version
-    app_version = getattr(args, "app_version", None) or get_default_app_version()
+    app_version = getattr(args, "app_version", None) or _const.get_default_app_version()
     return EmaldoClient(session=session, app_version=app_version)
 
 
@@ -911,12 +932,18 @@ def cmd_raw(args):
 
 
 def cmd_encrypt(args):
-    from emaldo.crypto import encrypt_field as _enc
+    try:
+        from .crypto import encrypt_field as _enc
+    except ImportError:
+        from emaldo.crypto import encrypt_field as _enc
     print(_enc(args.text))
 
 
 def cmd_decrypt(args):
-    from emaldo.crypto import decrypt_response as _dec
+    try:
+        from .crypto import decrypt_response as _dec
+    except ImportError:
+        from emaldo.crypto import decrypt_response as _dec
     print(_dec(args.hex))
 
 
@@ -1889,11 +1916,10 @@ Examples:
     parser.add_argument("--home-id", help="Home ID (auto-detected if omitted)")
     parser.add_argument("--device-id", help="Device ID (auto-detected if omitted)")
     parser.add_argument("--model", help="Device model (auto-detected if omitted)")
-    from emaldo.const import get_default_app_version
     parser.add_argument(
         "--app-version",
-        default=get_default_app_version(),
-        help=f"App version to report (default: {get_default_app_version()})",
+        default=_const.get_default_app_version(),
+        help=f"App version to report (default: {_const.get_default_app_version()})",
     )
 
     sub = parser.add_subparsers(dest="command", help="Command")
