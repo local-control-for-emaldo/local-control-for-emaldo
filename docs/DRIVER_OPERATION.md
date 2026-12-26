@@ -234,7 +234,17 @@ folder): delete `app/src/vendor_cloud/` plus the
     twin `0x91 0xA0` sent by the multi-device screen) is mapped to the
     driver's own `set_override` table — the same 96/192-slot scheduler the
     web UI, MQTT and HA use (honoured in every mode, including optimize,
-    and keeping the unit awake while active);
+    and keeping the unit awake while active). The app's AI schedule read
+    (`get_custom_schedulemode_ai`, clustering `0x92 0xA0`) reports AI as
+    enabled and the active override table; a save whose enable byte is 0
+    but whose slots contain actions is treated as an override table, while
+    an all-`0x80` table is a clear. The table uses the driver process's
+    local timezone (`hardware.display_timezone`, e.g. Europe/Berlin; the
+    same local clock as the Schedule tab), not the OS shell's UTC;
+  - the app's Battery strategy selection (Scheduled Mode / Emaldo AI,
+    `0x19 0xA0` / clustering `0x68 0xA0`) is recorded for the app display
+    but pinned to **Emaldo AI**; it never changes the driver's own planner
+    or mode;
   - emergency charge (`0x01 0xA0`, clustering `0x64 0xA0`; state read back
     on `0x02 0xA0` / `0x65 0xA0`) starts/stops the driver's manual "charge
     now" boost window (`boost.rs`): charging while active, with the

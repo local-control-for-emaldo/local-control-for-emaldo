@@ -418,6 +418,37 @@ pub fn session_path(state_dir: &Path) -> PathBuf {
     state_dir.join("vendor_cloud_session.json")
 }
 
+/// Vendor app display-only reserve-mode choice (0 price tracking, 1 scheduled,
+/// 2 AI adapter). Persisted so the official app's selected card survives
+/// driver restarts; it never changes the driver's own mode/planner.
+fn reserve_mode_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("vendor_cloud_reserve_mode.json")
+}
+
+fn load_reserve_mode(state_dir: &Path) -> u8 {
+    let text = match std::fs::read_to_string(reserve_mode_path(state_dir)) {
+        Ok(t) => t,
+        Err(_) => return 2,
+    };
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return 2,
+    };
+    v.get("reserve_mode")
+        .and_then(|m| m.as_u64())
+        .filter(|&m| m <= 2)
+        .map(|m| m as u8)
+        .unwrap_or(2)
+}
+
+fn save_reserve_mode(state_dir: &Path, mode: u8) -> Result<(), String> {
+    let path = reserve_mode_path(state_dir);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::json!({"reserve_mode": mode}).to_string())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
 pub fn load_session(state_dir: &Path) -> Option<Session> {
     let text = std::fs::read_to_string(session_path(state_dir)).ok()?;
     match serde_json::from_str(&text) {
@@ -794,6 +825,7 @@ fn is_server_frame(f: &Frame) -> bool {
 struct Answered {
     counts: std::collections::HashMap<[u8; 2], u64>,
     ignored: u64,
+    ignored_counts: std::collections::HashMap<[u8; 2], u64>,
 }
 
 /// Everything `handle_command` needs, bundled to keep the signature sane.
@@ -808,6 +840,7 @@ struct CmdEnv<'a> {
     answered: &'a mut Answered,
     vpp_on: &'a mut bool,
     selling: &'a mut (bool, u32),
+    reserve_mode: &'a mut u8,
     now: u64,
 }
 
@@ -849,14 +882,13 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
             let ctx = commands::ReadCtx {
                 state: &st,
                 override_active: !pc.override_set_by.is_empty() && pc.override_until > env.now,
-                override_high: pc.override_high,
-                override_low: pc.override_low,
                 override_slots: &pc.override_slots,
                 reserve_percent: pc.reserve_percent,
                 absolute_min_percent: pc.absolute_min_percent,
                 vpp_on: *env.vpp_on,
                 selling: *env.selling,
                 boost_window: env.store.boost().window(env.now),
+                reserve_wire_mode: *env.reserve_mode,
                 now: env.now,
             };
             let Some(payload) = commands::read_payload(cmd, &req_payload, &ctx) else {
@@ -968,6 +1000,36 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                 ),
             }
         }
+        commands::Decision::ReserveModeWrite => {
+            let Some(payload) = decrypt_body(f, &chats) else {
+                env.answered.ignored += 1;
+                return;
+            };
+            match commands::reserve_mode_args(&payload) {
+                Some(requested) => {
+                    // Display-only, pinned to Emaldo AI: the app always thinks
+                    // the unit is in AI mode, while the battery stays on the
+                    // driver's own mode/planner regardless of the selection.
+                    let display_mode = 2u8;
+                    *env.reserve_mode = display_mode;
+                    let res = save_reserve_mode(&env.store.dir(), display_mode);
+                    env.send(&data_reply(f, env.session, &[], false));
+                    env.telem.add_event(
+                        "info",
+                        SOURCE,
+                        format!(
+                            "vendor reserve mode selection accepted (requested {requested}); app display pinned to Emaldo AI ({display_mode}); battery stays on driver planner/mode{}",
+                            res.err().map(|e| format!("; save failed: {e}")).unwrap_or_default()
+                        ),
+                    );
+                }
+                None => env.telem.add_event(
+                    "warn",
+                    SOURCE,
+                    "vendor reserve mode write had a malformed payload; ignored",
+                ),
+            }
+        }
         commands::Decision::RecordOnly(what) => {
             let Some(payload) = decrypt_body(f, &chats) else {
                 env.answered.ignored += 1;
@@ -1004,9 +1066,13 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
         commands::Decision::Ack => env.send(&data_reply(f, env.session, &[], false)),
         commands::Decision::Ignore(reason) => {
             env.answered.ignored += 1;
+            *env.answered.ignored_counts.entry(cmd).or_insert(0) += 1;
             let _ = reason;
         }
-        _ => env.answered.ignored += 1,
+        _ => {
+            env.answered.ignored += 1;
+            *env.answered.ignored_counts.entry(cmd).or_insert(0) += 1;
+        }
     }
 }
 
@@ -1161,6 +1227,7 @@ fn run_e2e(
     let mut answered = Answered::default();
     let mut vpp_on = false;
     let mut selling: (bool, u32) = (false, 0);
+    let mut reserve_mode = load_reserve_mode(&state_dir);
     let mut last_push = Instant::now();
     // Last app/HA sender end id seen on a UserConn frame: used as the
     // `receiver` of unsolicited pushes so the relay routes them to that
@@ -1426,6 +1493,7 @@ fn run_e2e(
                                 answered: &mut answered,
                                 vpp_on: &mut vpp_on,
                                 selling: &mut selling,
+                                reserve_mode: &mut reserve_mode,
                                 now: unix_s(),
                             };
                             handle_command(&mut env, &f, c);
@@ -1456,12 +1524,23 @@ fn run_e2e(
                 .collect();
             detail.sort();
             let detail = detail.join(", ");
+            let mut ignored_detail: Vec<String> = answered
+                .ignored_counts
+                .iter()
+                .map(|(c, n)| format!("{:02x}{:02x}×{n}", c[0], c[1]))
+                .collect();
+            ignored_detail.sort();
+            let ignored_detail = if ignored_detail.is_empty() {
+                String::new()
+            } else {
+                format!(", ignored: {}", ignored_detail.join(", "))
+            };
             telem.add_event(
                 "info",
                 SOURCE,
                 format!(
                     "relay traffic last 10 min: {} acks ({} app keepalives), {} notices acked, \
-                     {} commands received ({} answered: {detail}), {} other frames",
+                     {} commands received ({} answered: {detail}{ignored_detail}), {} other frames",
                     counters.acks,
                     counters.app_acks,
                     counters.notices,

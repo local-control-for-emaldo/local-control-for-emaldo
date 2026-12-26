@@ -65,6 +65,10 @@ pub enum Decision {
     /// `boost` window (control gate applies). Disabling returns to whatever
     /// planner/mode was active before.
     EmergencyChargeWrite,
+    /// A reserve-mode selection write (`0x19` / clustering `0x68`): record
+    /// the vendor app's display choice (Scheduled Mode vs Emaldo AI) without
+    /// changing the driver's own planner/mode.
+    ReserveModeWrite,
     /// Accepted write we only record (VPP on/off, selling protection):
     /// send a bare ack, never actuate hardware.
     RecordOnly(&'static str),
@@ -96,9 +100,9 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         | [0x16, 0xA0]
         | [0x71, 0xA0]
         | [0x17, 0xA0]
-        | [0x6B, 0xA0]
+        | [0x93, 0xA0]
         | [0x1B, 0xA0]
-        | [0x6A, 0xA0]
+        | [0x92, 0xA0]
         | [0x20, 0xA0] => {
             if p.diagnostics {
                 Decision::Read
@@ -132,6 +136,13 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         [0x01, 0xA0] | [0x64, 0xA0] => {
             if p.control {
                 Decision::EmergencyChargeWrite
+            } else {
+                Decision::Ignore(C)
+            }
+        }
+        [0x19, 0xA0] | [0x68, 0xA0] => {
+            if p.control {
+                Decision::ReserveModeWrite
             } else {
                 Decision::Ignore(C)
             }
@@ -545,6 +556,7 @@ pub fn inverter_payload(index: u8, running: bool) -> Vec<u8> {
 }
 
 /// `0x1B` override state — the relay's own read framing of a 0x1A write.
+#[allow(dead_code)]
 pub fn override_state_payload(high: u8, low: u8, enabled: u8, slots: &[u8]) -> Vec<u8> {
     cmds::override_write_to_read(&cmds::encode_override_write(high, low, enabled, slots))
 }
@@ -652,8 +664,6 @@ pub struct ReadCtx<'a> {
     pub state: &'a State,
     /// `policy` from the config store (override table + reserve settings).
     pub override_active: bool,
-    pub override_high: u8,
-    pub override_low: u8,
     pub override_slots: &'a [u8],
     pub reserve_percent: f64,
     pub absolute_min_percent: f64,
@@ -663,6 +673,10 @@ pub struct ReadCtx<'a> {
     pub selling: (bool, u32),
     /// Active/stored manual boost window `(start, end)` in unix seconds.
     pub boost_window: Option<(u64, u64)>,
+    /// Recorded vendor app reserve-mode display value (`0` price tracking,
+    /// `1` scheduled, `2` AI adapter). Display only; the battery always runs
+    /// on the driver's own mode/planner.
+    pub reserve_wire_mode: u8,
     /// Monotonic-ish unix time for freshness checks.
     pub now: u64,
 }
@@ -755,34 +769,23 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
         }
         [0x0D, 0x10] => Some(cabinet_state_payload(req.first().copied().unwrap_or(0))),
         [0x0E, 0x10] => Some(cabinet_allinfo_payload(st)),
-        [0x16, 0xA0] | [0x71, 0xA0] => Some(reserve_mode_payload(1, true)),
-        [0x17, 0xA0] | [0x6B, 0xA0] => Some(price_track_payload(
+        [0x16, 0xA0] | [0x71, 0xA0] => Some(reserve_mode_payload(ctx.reserve_wire_mode, true)),
+        [0x17, 0xA0] | [0x93, 0xA0] => Some(price_track_payload(
             ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
             ctx.absolute_min_percent.round().clamp(0.0, 100.0) as u8,
         )),
-        [0x1B, 0xA0] => {
-            let (enabled, slots): (u8, Vec<u8>) = if ctx.override_active {
-                (1, ctx.override_slots.to_vec())
-            } else {
-                (0, vec![0x80; 96])
-            };
-            Some(override_state_payload(
-                ctx.override_high,
-                ctx.override_low,
-                enabled,
-                &slots,
-            ))
-        }
-        [0x6A, 0xA0] => {
-            // Clustering AI schedule read: [smart, emergency, enable,
-            // full_energy u32, granularity, length, slots...]. The driver does
-            // not keep a separate vendor AI schedule; report the active
-            // override table (or an empty one) so the app gets a valid answer.
-            let (enabled, slots): (u8, Vec<u8>) = if ctx.override_active {
-                (1, ctx.override_slots.to_vec())
-            } else {
-                (0, Vec::new())
-            };
+        [0x1B, 0xA0] | [0x92, 0xA0] => {
+            // AI schedule read (`get_custom_schedulemode_ai` and clustering
+            // twin): [smart, emergency, enable, full_energy u32, granularity,
+            // length, slots...]. The app always sees AI enabled; the active
+            // override table (or an all-0x80 table) is reported so the app's
+            // AI/Manual Override editor opens and saves correctly.
+            let (enabled, slots): (u8, Vec<u8>) =
+                if ctx.override_active && ctx.override_slots.len() >= 96 {
+                    (1, ctx.override_slots.to_vec())
+                } else {
+                    (1, vec![0x80; 96])
+                };
             let mut p = vec![
                 ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
                 ctx.absolute_min_percent.round().clamp(0.0, 100.0) as u8,
@@ -790,7 +793,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             ];
             p.extend_from_slice(&(st.battery.capacity_wh as u32).to_le_bytes());
             p.push(15);
-            p.push((slots.len().min(255)) as u8);
+            p.push(slots.len().min(255) as u8);
             p.extend_from_slice(&slots[..slots.len().min(255)]);
             Some(p)
         }
@@ -798,12 +801,19 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
         [0x06, 0xA0] => Some(vpp_payload(ctx.vpp_on)),
         [0x5F, 0xA0] => Some(selling_protection_payload(ctx.selling.0, ctx.selling.1)),
         [0x81, 0xA0] => Some(manual_selling_payload()),
-        [0x5B, 0xA0] => Some(reserve_config_payload(
-            st.battery.capacity_wh as u32,
-            ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
-            ctx.reserve_percent.clamp(0.0, 100.0) as u8,
-            2,
-        )),
+        [0x5B, 0xA0] => {
+            let app_mode = match ctx.reserve_wire_mode {
+                0 => 1,
+                1 => 2,
+                _ => 3,
+            };
+            Some(reserve_config_payload(
+                st.battery.capacity_wh as u32,
+                ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
+                ctx.reserve_percent.clamp(0.0, 100.0) as u8,
+                app_mode,
+            ))
+        }
         [0x18, 0xA0] | [0x67, 0xA0] => Some(reserve_schedule_payload(
             st.battery.capacity_wh as u32,
             ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
@@ -823,7 +833,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
 /// Payload: `[high, low, range_override, slot_count, slots...]` (§4.7).
 /// `range_override == 0` means "hands off to AI" → a clear.
 pub fn override_write_args(payload: &[u8]) -> Option<(Vec<u8>, u8, u8, bool)> {
-    if payload.len() < 5 {
+    if payload.len() < 4 {
         return None;
     }
     let high = payload[0];
@@ -831,13 +841,23 @@ pub fn override_write_args(payload: &[u8]) -> Option<(Vec<u8>, u8, u8, bool)> {
     let range = payload[2];
     let count = payload[3] as usize;
     let slots = payload[4..].to_vec();
+    let valid_count = count == 96 || count == 192;
     if range == 0 {
-        return Some((Vec::new(), high, low, true));
+        // The app uses byte 2 as the AI-setting enable flag. A payload with a
+        // real 96/192-slot table and at least one non-0x80 entry is an override
+        // table even when that flag is 0; an empty/all-0x80 table is the clear
+        // / "AI range" write.
+        let has_actions =
+            valid_count && slots.len() >= count && slots[..count].iter().any(|&b| b != 0x80);
+        if !has_actions {
+            return Some((Vec::new(), high, low, true));
+        }
+        return Some((slots[..count].to_vec(), high, low, false));
     }
-    if slots.len() < count || (count != 96 && count != 192) {
+    if slots.len() < count || !valid_count {
         return None;
     }
-    Some((slots, high, low, false))
+    Some((slots[..count].to_vec(), high, low, false))
 }
 
 /// What a `0x01 0xA0` (set_emergency_charge) write asks for.
@@ -865,6 +885,21 @@ pub fn emergency_charge_args(payload: &[u8]) -> Option<EmergencyChargeCmd> {
         return Some(EmergencyChargeCmd::Off);
     }
     Some(EmergencyChargeCmd::On { start, end })
+}
+
+/// Map a reserve-mode selection payload (`0x19` / clustering `0x68`, 54
+/// bytes) to the wire display value the reads answer with. App payload byte 0
+/// is `reserveMode - 1`: 0 = price tracking, 1 = scheduled, 2 = AI adapter.
+/// The driver only distinguishes the two visible cards (Scheduled vs Emaldo
+/// AI); both keep running the driver's own planner unchanged.
+pub fn reserve_mode_args(payload: &[u8]) -> Option<u8> {
+    let first = *payload.first()?;
+    match first {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -988,14 +1023,13 @@ mod tests {
         let ctx = ReadCtx {
             state: &st,
             override_active: false,
-            override_high: 0,
-            override_low: 0,
             override_slots: &[],
             reserve_percent: 20.0,
             absolute_min_percent: 10.0,
             vpp_on: false,
             selling: (false, 0),
             boost_window: None,
+            reserve_wire_mode: 2,
             now: 1,
         };
         // Cabinet count: one main cabinet holding the three packs.
@@ -1026,7 +1060,7 @@ mod tests {
         assert_eq!(user_decision([0x17, 0xA0], &policy()), Decision::Read);
         let pt = read_payload([0x17, 0xA0], &[], &ctx).unwrap();
         assert_eq!((pt[0], pt[1]), (20, 10));
-        assert_eq!(read_payload([0x16, 0xA0], &[], &ctx).unwrap(), vec![1, 1]);
+        assert_eq!(read_payload([0x16, 0xA0], &[], &ctx).unwrap(), vec![2, 1]);
         assert_eq!(read_payload([0x02, 0xA0], &[], &ctx).unwrap().len(), 9);
     }
 
@@ -1250,6 +1284,42 @@ mod tests {
         // Bad count → refused.
         assert!(override_write_args(&[72, 20, 1, 5, 1, 2, 3]).is_none());
         assert!(override_write_args(&[72, 20, 1]).is_none());
+
+        // range 0 with a real action table is an override table (the app's
+        // enable byte can be 0 while editing), not a clear.
+        let mut ai_payload = vec![72u8, 20, 0, 96];
+        let mut slots = vec![0x80u8; 96];
+        slots[76] = 100; // 19:00 charge to 100%
+        ai_payload.extend_from_slice(&slots);
+        let (got, _, _, clear) = override_write_args(&ai_payload).unwrap();
+        assert!(!clear);
+        assert_eq!(got.len(), 96);
+        assert_eq!(got[76], 100);
+        // ... but range 0 with an all-0x80 table is still a clear.
+        let mut empty_ai = vec![72u8, 20, 0, 96];
+        empty_ai.extend_from_slice(&[0x80u8; 96]);
+        let (got, _, _, clear) = override_write_args(&empty_ai).unwrap();
+        assert!(clear && got.is_empty());
+    }
+
+    #[test]
+    fn reserve_mode_selection_is_display_only_and_gated() {
+        let p = Policy::default();
+        assert_eq!(
+            user_decision([0x19, 0xA0], &p),
+            Decision::Ignore("control disabled")
+        );
+        let c = Policy {
+            control: true,
+            ..Policy::default()
+        };
+        assert_eq!(user_decision([0x19, 0xA0], &c), Decision::ReserveModeWrite);
+        assert_eq!(user_decision([0x68, 0xA0], &c), Decision::ReserveModeWrite);
+        assert_eq!(reserve_mode_args(&[2]), Some(2));
+        assert_eq!(reserve_mode_args(&[1]), Some(1));
+        assert_eq!(reserve_mode_args(&[0]), Some(0));
+        assert!(reserve_mode_args(&[3]).is_none());
+        assert!(reserve_mode_args(&[]).is_none());
     }
 
     #[test]
@@ -1308,14 +1378,13 @@ mod tests {
         let mut ctx = ReadCtx {
             state: &st,
             override_active: false,
-            override_high: 0,
-            override_low: 0,
             override_slots: &[],
             reserve_percent: 30.0,
             absolute_min_percent: 10.0,
             vpp_on: false,
             selling: (false, 0),
             boost_window: Some((1_000, 2_000)),
+            reserve_wire_mode: 2,
             now: 1_500,
         };
         let p = read_payload([0x02, 0xA0], &[], &ctx).unwrap();
@@ -1346,14 +1415,13 @@ mod tests {
         let ctx = ReadCtx {
             state: &st,
             override_active: false,
-            override_high: 72,
-            override_low: 20,
             override_slots: &[],
             reserve_percent: 30.0,
             absolute_min_percent: 10.0,
             vpp_on: false,
             selling: (false, 0),
             boost_window: None,
+            reserve_wire_mode: 2,
             now: 1_050,
         };
         let pf = parse_power_flow(&read_payload([0x30, 0xA0], &[], &ctx).unwrap()).unwrap();
@@ -1365,5 +1433,11 @@ mod tests {
         assert_eq!(f.state, 2);
         let rc = parse_reserve_config(&read_payload([0x5B, 0xA0], &[], &ctx).unwrap()).unwrap();
         assert_eq!((rc.smart_pct, rc.emergency_pct), (30, 10));
+        let ai = read_payload([0x1B, 0xA0], &[], &ctx).unwrap();
+        assert_eq!(ai, read_payload([0x92, 0xA0], &[], &ctx).unwrap());
+        assert_eq!(ai[2], 1);
+        assert_eq!(ai[7], 15);
+        assert_eq!(ai[8], 96);
+        assert_eq!(ai.len(), 105);
     }
 }
