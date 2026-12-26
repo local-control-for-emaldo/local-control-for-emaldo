@@ -86,6 +86,7 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         // -- diagnostics reads (real data from telemetry) --
         [0x30, 0xA0]
         | [0x02, 0xA0]
+        | [0x65, 0xA0]
         | [0x05, 0x10]
         | [0x06, 0x10]
         | [0x04, 0x10]
@@ -93,8 +94,11 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         | [0x0D, 0x10]
         | [0x0E, 0x10]
         | [0x16, 0xA0]
+        | [0x71, 0xA0]
         | [0x17, 0xA0]
+        | [0x6B, 0xA0]
         | [0x1B, 0xA0]
+        | [0x6A, 0xA0]
         | [0x20, 0xA0] => {
             if p.diagnostics {
                 Decision::Read
@@ -109,6 +113,7 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         | [0x81, 0xA0]
         | [0x5B, 0xA0]
         | [0x18, 0xA0]
+        | [0x67, 0xA0]
         | [0x5C, 0xA0] => {
             if p.diagnostics {
                 Decision::Read
@@ -117,14 +122,14 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
             }
         }
         // -- control writes, gated --
-        [0x1A, 0xA0] => {
+        [0x1A, 0xA0] | [0x91, 0xA0] => {
             if p.control {
                 Decision::OverrideWrite
             } else {
                 Decision::Ignore(C)
             }
         }
-        [0x01, 0xA0] => {
+        [0x01, 0xA0] | [0x64, 0xA0] => {
             if p.control {
                 Decision::EmergencyChargeWrite
             } else {
@@ -683,7 +688,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 bsensor_valid,
             ))
         }
-        [0x02, 0xA0] => {
+        [0x02, 0xA0] | [0x65, 0xA0] => {
             let (on, start, end) = match ctx.boost_window {
                 Some((start, end)) if end > ctx.now => (true, start as u32, end as u32),
                 _ => (false, 0, 0),
@@ -750,8 +755,8 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
         }
         [0x0D, 0x10] => Some(cabinet_state_payload(req.first().copied().unwrap_or(0))),
         [0x0E, 0x10] => Some(cabinet_allinfo_payload(st)),
-        [0x16, 0xA0] => Some(reserve_mode_payload(1, true)),
-        [0x17, 0xA0] => Some(price_track_payload(
+        [0x16, 0xA0] | [0x71, 0xA0] => Some(reserve_mode_payload(1, true)),
+        [0x17, 0xA0] | [0x6B, 0xA0] => Some(price_track_payload(
             ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
             ctx.absolute_min_percent.round().clamp(0.0, 100.0) as u8,
         )),
@@ -768,6 +773,27 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 &slots,
             ))
         }
+        [0x6A, 0xA0] => {
+            // Clustering AI schedule read: [smart, emergency, enable,
+            // full_energy u32, granularity, length, slots...]. The driver does
+            // not keep a separate vendor AI schedule; report the active
+            // override table (or an empty one) so the app gets a valid answer.
+            let (enabled, slots): (u8, Vec<u8>) = if ctx.override_active {
+                (1, ctx.override_slots.to_vec())
+            } else {
+                (0, Vec::new())
+            };
+            let mut p = vec![
+                ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
+                ctx.absolute_min_percent.round().clamp(0.0, 100.0) as u8,
+                enabled,
+            ];
+            p.extend_from_slice(&(st.battery.capacity_wh as u32).to_le_bytes());
+            p.push(15);
+            p.push((slots.len().min(255)) as u8);
+            p.extend_from_slice(&slots[..slots.len().min(255)]);
+            Some(p)
+        }
         [0x45, 0xA0] => Some(fcr_payload(st.gridrewards.e2e_state.unwrap_or(0))),
         [0x06, 0xA0] => Some(vpp_payload(ctx.vpp_on)),
         [0x5F, 0xA0] => Some(selling_protection_payload(ctx.selling.0, ctx.selling.1)),
@@ -778,7 +804,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             ctx.reserve_percent.clamp(0.0, 100.0) as u8,
             2,
         )),
-        [0x18, 0xA0] => Some(reserve_schedule_payload(
+        [0x18, 0xA0] | [0x67, 0xA0] => Some(reserve_schedule_payload(
             st.battery.capacity_wh as u32,
             ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
             ctx.reserve_percent.clamp(0.0, 100.0) as u8,
@@ -1241,8 +1267,18 @@ mod tests {
             user_decision([0x01, 0xA0], &on),
             Decision::EmergencyChargeWrite
         );
-        // 0x02 remains a diagnostic read.
+        // Clustering variants used by the master/multi-device screen.
+        assert_eq!(
+            user_decision([0x64, 0xA0], &on),
+            Decision::EmergencyChargeWrite
+        );
+        assert_eq!(
+            user_decision([0x64, 0xA0], &off),
+            Decision::Ignore("control disabled")
+        );
+        // 0x02 and its clustering twin remain diagnostic reads.
         assert_eq!(user_decision([0x02, 0xA0], &off), Decision::Read);
+        assert_eq!(user_decision([0x65, 0xA0], &off), Decision::Read);
 
         let payload = cmds::encode_emergency_charge(true, 1_800_000_000, 1_800_172_800);
         assert_eq!(
@@ -1286,6 +1322,12 @@ mod tests {
         assert_eq!(p[0], 1);
         assert_eq!(u32::from_le_bytes(p[1..5].try_into().unwrap()), 1_000);
         assert_eq!(u32::from_le_bytes(p[5..9].try_into().unwrap()), 2_000);
+        // The multi-device/clustering screen reads the same state on 0x65.
+        assert_eq!(read_payload([0x65, 0xA0], &[], &ctx).unwrap(), p);
+        assert_eq!(
+            read_payload([0x71, 0xA0], &[], &ctx).unwrap(),
+            read_payload([0x16, 0xA0], &[], &ctx).unwrap()
+        );
         // An expired window reads as off.
         ctx.now = 2_000;
         let p = read_payload([0x02, 0xA0], &[], &ctx).unwrap();

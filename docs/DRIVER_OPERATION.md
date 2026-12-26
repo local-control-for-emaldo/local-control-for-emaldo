@@ -230,14 +230,16 @@ folder): delete `app/src/vendor_cloud/` plus the
   map were recovered from the v2.36.8 gateway binary and validated live
   against the cloud (see `bucket/vendor-cloud-re/RE-HANDOFF.md`).
 - **Control writes** (`vendor_cloud.commands.control`, **default off**):
-  - the vendor's 15-minute override table (`0x1A 0xA0`) is mapped to the
+  - the vendor's 15-minute override table (`0x1A 0xA0`, and the clustering
+    twin `0x91 0xA0` sent by the multi-device screen) is mapped to the
     driver's own `set_override` table — the same 96/192-slot scheduler the
     web UI, MQTT and HA use (honoured in every mode, including optimize,
     and keeping the unit awake while active);
-  - emergency charge (`0x01 0xA0`, `get` via `0x02 0xA0`) starts/stops the
-    driver's manual "charge now" boost window (`boost.rs`): charging while
-    active, with the previous planner/mode restored automatically when it
-    turns off or expires. It never changes the selected planner setting;
+  - emergency charge (`0x01 0xA0`, clustering `0x64 0xA0`; state read back
+    on `0x02 0xA0` / `0x65 0xA0`) starts/stops the driver's manual "charge
+    now" boost window (`boost.rs`): charging while active, with the
+    previous planner/mode restored automatically when it turns off or
+    expires. It never changes the selected planner setting;
   - the vendor FCR/mFRR schedule verbs (`set_fcr_schedule` family — the
     same verbs the vendor's MQTT channel uses, which the driver's Grid
     rewards engine natively implements) are dispatched into the driver's

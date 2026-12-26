@@ -888,7 +888,7 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                         crate::commands::dispatch("set_override", &json!(args), &env.cmd_ctx());
                     match res {
                         Ok(msg) => {
-                            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                            env.send(&data_reply(f, env.session, &[], false));
                             env.telem.add_event(
                                 "info",
                                 SOURCE,
@@ -918,7 +918,12 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                 Some(commands::EmergencyChargeCmd::On { start, end }) => {
                     match env.store.boost().start_window(start, end, env.now) {
                         Ok(until) => {
-                            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                            let payload = commands::emergency_charge_payload(
+                                true,
+                                start as u32,
+                                until as u32,
+                            );
+                            env.send(&data_reply(f, env.session, &payload, false));
                             env.telem.add_event(
                                 "info",
                                 SOURCE,
@@ -936,7 +941,12 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                 }
                 Some(commands::EmergencyChargeCmd::Off) => {
                     let res = env.store.boost().stop();
-                    env.send(&msct::ack(f, msct::AckStyle::Vendor));
+                    env.send(&data_reply(
+                        f,
+                        env.session,
+                        &commands::emergency_charge_payload(false, 0, 0),
+                        false,
+                    ));
                     env.telem.add_event(
                         "info",
                         SOURCE,
@@ -989,9 +999,9 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                     );
                 }
             }
-            env.send(&msct::ack(f, msct::AckStyle::Vendor));
+            env.send(&data_reply(f, env.session, &[], false));
         }
-        commands::Decision::Ack => env.send(&msct::ack(f, msct::AckStyle::Vendor)),
+        commands::Decision::Ack => env.send(&data_reply(f, env.session, &[], false)),
         commands::Decision::Ignore(reason) => {
             env.answered.ignored += 1;
             let _ = reason;
