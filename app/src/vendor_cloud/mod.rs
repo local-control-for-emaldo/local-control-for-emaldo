@@ -615,59 +615,79 @@ pub fn beacon_payload(ident: &Identity) -> String {
 // Reply + push frames and the vendor command handler (device side)
 // ---------------------------------------------------------------------------
 
-/// A data reply to `req`: the proven `answer_subscribe` shape — HEAD_RESPONSE,
-/// the requester's identity, the same method and msgid, a fresh IV, and the
-/// payload encrypted under the session chat secret.
-fn data_reply(req: &Frame, chat: &str, payload: &[u8], json_body: bool) -> Vec<u8> {
+/// A data reply to `req`, matching the real module's response frame
+/// (captured from the vendor relay traffic): HEAD_RESPONSE with status 0,
+/// the request's msgid/method, the DEVICE's own `end_id` as sender (not the
+/// requester's), the requester as `receiver`, the proxy flag echoed, a fresh
+/// IV, and the payload encrypted under the session chat secret.
+///
+/// The earlier shape echoed the app's `end_id` as sender and omitted
+/// status/proxy/receiver; the official app drops such replies, which is why
+/// the live power tiles stayed blank even while the app was polling.
+fn data_reply(req: &Frame, session: &Session, payload: &[u8], json_body: bool) -> Vec<u8> {
     let nonce = msct::nonce();
-    let ct = aes_cbc_encrypt(chat.as_bytes(), nonce.as_bytes(), payload);
+    let ct = aes_cbc_encrypt(session.chat_secret.as_bytes(), nonce.as_bytes(), payload);
     let mid = req
         .msgid()
         .map(|m| String::from_utf8_lossy(m).into_owned())
         .unwrap_or_else(|| format!("hps_{}", unix_ms()));
-    msct::build(
-        msct::HEAD_RESPONSE,
-        &[
-            Opt::new(msct::OPT_END_ID, req.sender().unwrap_or(b"").to_vec()),
-            Opt::new(msct::OPT_GROUP, req.group().unwrap_or(b"").to_vec()),
-            Opt::new(
-                msct::OPT_METHOD,
-                req.method().map(|m| m.to_vec()).unwrap_or_default(),
-            ),
-            Opt::ascii(msct::OPT_IV, &nonce),
-            Opt::ascii(msct::OPT_MSGID, &mid),
-            Opt::ascii(
-                msct::OPT_CTYPE,
-                if json_body {
-                    "application/json"
-                } else {
-                    "application/byte"
-                },
-            ),
-        ],
-        &ct,
-    )
+    let group = req
+        .group()
+        .map(|g| g.to_vec())
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| session.group_id.as_bytes().to_vec());
+    let mut opts = vec![
+        Opt::new(msct::OPT_STATUS, [0u8, 0u8]),
+        Opt::ascii(msct::OPT_MSGID, &mid),
+        Opt::new(
+            msct::OPT_METHOD,
+            req.method().map(|m| m.to_vec()).unwrap_or_default(),
+        ),
+        Opt::ascii(msct::OPT_END_ID, &session.end_id),
+        Opt::ascii(
+            msct::OPT_CTYPE,
+            if json_body {
+                "application/json"
+            } else {
+                "application/byte"
+            },
+        ),
+    ];
+    if req.get(msct::OPT_PROXY).is_some() {
+        opts.push(Opt::new(msct::OPT_PROXY, [1u8]));
+    }
+    if let Some(sender) = req.sender() {
+        if !sender.is_empty() {
+            opts.push(Opt::new(msct::OPT_RECEIVER, sender.to_vec()));
+        }
+    }
+    opts.push(Opt::ascii(msct::OPT_IV, &nonce));
+    opts.push(Opt::new(msct::OPT_GROUP, group));
+    msct::build(msct::HEAD_RESPONSE, &opts, &ct)
 }
 
 /// Unsolicited push (device-style request frame; the vendor relay forwards
-/// it to fresh app sessions).
+/// it to fresh app sessions). `receiver` is the app's end id when known.
 fn push_frame(c: &Creds, receiver: Option<&str>, payload: &[u8]) -> Vec<u8> {
     let nonce = msct::nonce();
+    // App clients identify their own requests with `and_` msgids; an
+    // unsolicited device push uses that shape so the relay/client treats it
+    // as a live push rather than a reply it never asked for.
+    let mid = msct::app_msgid();
     let mut opts = vec![
         Opt::ascii(msct::OPT_END_ID, &c.end_id),
         Opt::ascii(msct::OPT_GROUP, &c.group_id),
     ];
     if let Some(r) = receiver {
-        opts.push(Opt::ascii(msct::OPT_RECEIVER, r));
+        if !r.is_empty() {
+            opts.push(Opt::ascii(msct::OPT_RECEIVER, r));
+        }
     }
     opts.push(Opt::ascii(msct::OPT_IV, &nonce));
     opts.push(Opt::new(msct::OPT_PROXY, [1u8]));
     opts.push(Opt::ascii(msct::OPT_APP_ID, &c.app_id));
     opts.push(Opt::new(msct::OPT_METHOD, [0x30, 0xA0]));
-    opts.push(Opt::ascii(
-        msct::OPT_MSGID,
-        &format!("hps_{:0>23}", unix_ms()),
-    ));
+    opts.push(Opt::ascii(msct::OPT_MSGID, &mid));
     opts.push(Opt::ascii(msct::OPT_CTYPE, "application/byte"));
     let ct = aes_cbc_encrypt(c.chat_secret.as_bytes(), nonce.as_bytes(), payload);
     msct::build(msct::HEAD_REQUEST, &opts, &ct)
@@ -774,7 +794,7 @@ fn handle_command(env: &mut CmdEnv, f: &Frame, cmd: [u8; 2]) {
                 env.answered.ignored += 1;
                 return;
             };
-            let reply = data_reply(f, &env.session.chat_secret, &payload, false);
+            let reply = data_reply(f, env.session, &payload, false);
             env.send(&reply);
             *env.answered.counts.entry(cmd).or_insert(0) += 1;
         }
@@ -891,7 +911,7 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
             // OTA and friends: acknowledged as installed, nothing installed.
             // The JSON mirrors the vendor's own reply shape.
             let payload = serde_json::to_vec(&json!({"cmd": name, "code": 0})).unwrap_or_default();
-            env.send(&data_reply(f, &env.session.chat_secret, &payload, true));
+            env.send(&data_reply(f, env.session, &payload, true));
             env.telem.add_event(
                 "info",
                 SOURCE,
@@ -907,7 +927,7 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
                 "msg": res.as_deref().unwrap_or(""),
             }))
             .unwrap_or_default();
-            env.send(&data_reply(f, &env.session.chat_secret, &payload, true));
+            env.send(&data_reply(f, env.session, &payload, true));
             env.telem.add_event(
                 "info",
                 SOURCE,
@@ -992,6 +1012,10 @@ fn run_e2e(
     let mut vpp_on = false;
     let mut selling: (bool, u32) = (false, 0);
     let mut last_push = Instant::now();
+    // Last app/HA sender end id seen on a UserConn frame: used as the
+    // `receiver` of unsolicited pushes so the relay routes them to that
+    // client (real module replies carry the requester as receiver).
+    let mut last_app: Option<String> = None;
     loop {
         let cfg = store.get().vendor_cloud.sanitized();
         if !cfg.enabled {
@@ -1127,15 +1151,12 @@ fn run_e2e(
                 meter_fresh,
                 bsensor_valid,
             );
-            let frame = push_frame(
-                &session.creds(),
-                if cfg.home_end_id.is_empty() {
-                    None
-                } else {
-                    Some(&cfg.home_end_id)
-                },
-                &payload,
-            );
+            let receiver = last_app.as_deref().or(if cfg.home_end_id.is_empty() {
+                None
+            } else {
+                Some(cfg.home_end_id.as_str())
+            });
+            let frame = push_frame(&session.creds(), receiver, &payload);
             let _ = sock.send_to(&frame, addr);
         }
 
@@ -1153,6 +1174,14 @@ fn run_e2e(
                         Rx::Command(c) => {
                             counters.commands += 1;
                             let f = Frame::parse(&buf[..n]);
+                            if !is_server_frame(&f) {
+                                if let Some(sender) = f.sender() {
+                                    let s = String::from_utf8_lossy(sender).trim().to_string();
+                                    if !s.is_empty() {
+                                        last_app = Some(s);
+                                    }
+                                }
+                            }
                             let mut env = CmdEnv {
                                 sock,
                                 from,
@@ -1740,6 +1769,63 @@ mod tests {
         // And the classification: relay ACKs carry the method name.
         assert_eq!(classify_rx(&alive), Rx::Ack);
         assert_eq!(classify_rx(&hb), Rx::Ack);
+    }
+
+    #[test]
+    fn data_reply_matches_the_captured_module_response_shape() {
+        let session = Session {
+            dev_id: "d".into(),
+            end_id: "E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1".into(),
+            group_id: "G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1".into(),
+            end_secret: "endsecret_endsecret_32chars!!".into(),
+            chat_secret: "chatsecret_chatsecret_32chars!".into(),
+            prev_chat_secret: String::new(),
+            relay_host: "e2e2.emaldo.com:1050".into(),
+            util_host: String::new(),
+            last_login: 1,
+        };
+        let app = Creds {
+            end_id: "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1".into(),
+            group_id: session.group_id.clone(),
+            end_secret: "es".into(),
+            chat_secret: session.chat_secret.clone(),
+            app_id: params::APP_ID.into(),
+        };
+        let mid = msct::app_msgid();
+        let req = msct::subscribe(
+            &app,
+            &session.end_id,
+            0x30,
+            0xA0,
+            &msct::nonce(),
+            &mid,
+            &[0x01],
+        );
+        let payload = [1u8, 2, 3, 4];
+        let reply = data_reply(&Frame::parse(&req), &session, &payload, false);
+        let f = Frame::parse(&reply);
+        assert_eq!(f.head, msct::HEAD_RESPONSE);
+        assert_eq!(
+            f.sender().map(|v| v.to_vec()),
+            Some(session.end_id.clone().into_bytes()),
+            "the device is the sender"
+        );
+        assert_eq!(
+            f.receiver().map(|v| v.to_vec()),
+            Some(app.end_id.clone().into_bytes()),
+            "the requester is the receiver"
+        );
+        assert_eq!(f.method(), Some(&[0x30u8, 0xA0][..]));
+        assert_eq!(f.msgid(), Some(mid.as_bytes()));
+        assert_eq!(f.get(msct::OPT_STATUS), Some(&[0u8, 0u8][..]));
+        assert!(f.get(msct::OPT_PROXY).is_some());
+        let pt = lce_proto::codec::aes_cbc_decrypt(
+            session.chat_secret.as_bytes(),
+            f.iv().unwrap(),
+            &f.body[..f.body.len() / 16 * 16],
+        )
+        .unwrap();
+        assert_eq!(&pt[..payload.len()], &payload[..]);
     }
 
     #[test]
