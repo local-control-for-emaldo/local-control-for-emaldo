@@ -276,11 +276,21 @@ folder): delete `app/src/vendor_cloud/` plus the
   Its planner setting **"Sleep inverters in quiet slots"** explicitly
   overlays the driver's sleep mode on long idle, PV-free runs (default off).
   The device cloud token cannot call the user-auth stats endpoint
-  (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so if
-  the cloud does not push the plan, an operator can fetch it with
-  `emaldo_re schedule --export plan.json` (phone/user session) and drop it
-  at `<state_dir>/vendor_cloud_plan_input.json`; the REST thread ingests it
-  on modification.
+  (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so
+  there are two user-session paths:
+  - **Automatic** (`vendor_cloud.plan_fetch`, default off): the REST thread
+    refreshes a seeded UAC/OAuth2 refresh token at `uac.emaldo.com`
+    (`/api/v1/auth/refresh`) and polls the read-only plan endpoint on
+    `dp.emaldo.com` with `gm=6` + JWE + `Authorization: Bearer` (issue #62),
+    every `plan_refresh_secs` (clamped 300–86400 s, default 3600). The
+    rotated refresh token/access expiry are kept in the 0600 state file
+    `<state_dir>/vendor_cloud_uac.json`; a one-time bootstrap token can be
+    supplied as `plan_refresh_token` (masked in the settings API). This is
+    the only user-auth path and only ever calls that one read-only plan
+    endpoint; it never calls `/home/e2e-login/` or `/bmt/e2e-user-login/`.
+  - **Manual fallback**: `emaldo_re schedule --export plan.json` (phone/user
+    session) → drop at `<state_dir>/vendor_cloud_plan_input.json`; the REST
+    thread ingests it on modification.
 - **OTA** (`vendor_cloud.commands.ack_ota`, default on): firmware/upgrade
   commands are acknowledged as installed and **nothing is installed** —
   no vendor firmware is ever downloaded, flashed or applied; our software
@@ -316,6 +326,8 @@ deliberate, operator-made change):
         "sync24h_secs": 21600,
         "metrics": false,
         "metrics_secs": 300,
+        "plan_fetch": false,
+        "plan_refresh_secs": 3600,
         "commands": { "diagnostics": true, "control": false, "ack_ota": true }
       }
     }

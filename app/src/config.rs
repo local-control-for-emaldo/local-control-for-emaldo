@@ -3322,6 +3322,9 @@ impl Store {
         if !m.vendor_cloud.cloud_token.is_empty() {
             m.vendor_cloud.cloud_token = "********".into();
         }
+        if !m.vendor_cloud.plan_refresh_token.is_empty() {
+            m.vendor_cloud.plan_refresh_token = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -3346,6 +3349,9 @@ impl Store {
         // [vendor_cloud] seam
         if cfg.vendor_cloud.cloud_token == "********" {
             cfg.vendor_cloud.cloud_token = cur.vendor_cloud.cloud_token.clone();
+        }
+        if cfg.vendor_cloud.plan_refresh_token == "********" {
+            cfg.vendor_cloud.plan_refresh_token = cur.vendor_cloud.plan_refresh_token.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }

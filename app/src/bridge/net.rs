@@ -430,7 +430,42 @@ pub fn https_post_headers(
     tls.read_to_end(&mut all)
         .map_err(|e: std::io::Error| e.to_string())?;
     let split = find_headers_end(&all).ok_or("malformed HTTP response")?;
-    Ok(all[split..].to_vec())
+    let header_text = String::from_utf8_lossy(&all[..split]).to_ascii_lowercase();
+    let body = &all[split..];
+    if header_text.contains("transfer-encoding: chunked") {
+        decode_chunked(body)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body (the vendor's dp plane
+/// uses it for larger responses).
+fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = b
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("truncated chunked response")?;
+        let line = std::str::from_utf8(&b[..line_end]).map_err(|_| "bad chunk header")?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size")?;
+        b = &b[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if b.len() < size + 2 {
+            return Err("truncated chunk body".into());
+        }
+        out.extend_from_slice(&b[..size]);
+        b = &b[size..];
+        if !b.starts_with(b"\r\n") {
+            return Err("bad chunk terminator".into());
+        }
+        b = &b[2..];
+    }
+    Ok(out)
 }
 
 fn find_headers_end(b: &[u8]) -> Option<usize> {
@@ -478,6 +513,15 @@ mod tests {
             &["127.0.0.1".parse().unwrap()],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn chunked_response_bodies_are_decoded() {
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia"
+        );
+        assert!(decode_chunked(b"5\r\nabc").is_err());
     }
 
     #[test]

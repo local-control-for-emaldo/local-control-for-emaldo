@@ -29,14 +29,18 @@
 //
 // Hard rails, enforced by construction:
 //
-//   * Exactly four REST endpoints are ever called, via a compile-time
-//     allowlist: `/bmt/e2e-bmt-login/` (session identity),
+//   * REST calls are limited to a compile-time allowlist: the device plane's
+//     four endpoints — `/bmt/e2e-bmt-login/` (session identity),
 //     `/bmt/iot-online/` (presence beacon), `/bmt/submit-sync-24h/`
-//     (telemetry snapshot, `telemetry.rs`, `telemetry` knob) and
-//     `/bmt/metrics/auth/submit-v2/` on dp.emaldo.com (metrics uplink,
-//     `metrics.rs`, `metrics` knob). No OTA manifest (`get-latest-ver-url`),
-//     no upgrade logs, no MQTT, no dp-plane polling, no control endpoints —
-//     those paths do not exist in this module.
+//     (telemetry snapshot `telemetry.rs`) and `/bmt/metrics/auth/submit-v2/`
+//     on dp.emaldo.com (`metrics.rs`) — plus, only when `plan_fetch` is on
+//     with a seeded UAC refresh token, the UAC headless refresh
+//     `https://uac.emaldo.com/api/v1/auth/refresh` and the read-only plan
+//     endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
+//     dp.emaldo.com (gm=6 + JWE, issue #62; `uac.rs`). No OTA manifest
+//     (`get-latest-ver-url`), no upgrade logs, no MQTT, no other dp-plane
+//     polling and no control endpoints — those paths do not exist in this
+//     module. `/home/e2e-login/` and `/bmt/e2e-user-login/` are never called.
 //   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake` on its own
 //     initiative, plus replies/pushes built by `commands.rs` under policy.
 //   * Destructive vendor commands (reboot/reset family) and the vendor
@@ -87,6 +91,7 @@ pub mod commands;
 pub mod metrics;
 pub mod plan;
 pub mod telemetry;
+pub mod uac;
 
 const SOURCE: &str = "vendor_cloud";
 
@@ -219,6 +224,19 @@ pub struct VendorCloudConfig {
     /// Metrics uplink cadence; the cloud buckets samples into 5-minute
     /// averages, so 300 s is the natural cadence (clamped 60..3600 s).
     pub metrics_secs: u64,
+    /// Auto-fetch the vendor's charge/discharge plan through the app's
+    /// user-auth UAC OAuth2 path (gm=6 + JWE; issue #62) and record it for
+    /// the selectable "Emaldo cloud" planner. Off by default: needs a UAC
+    /// refresh token seeded once (config `plan_refresh_token` or the 0600
+    /// `<state_dir>/vendor_cloud_uac.json`). Rotated refresh tokens are
+    /// persisted back to the state file, never the config.
+    pub plan_fetch: bool,
+    /// Plan polling cadence (clamped 300..86400 s; default 1 h).
+    pub plan_refresh_secs: u64,
+    /// Optional one-time bootstrap UAC refresh token (masked in the settings
+    /// API). After the first refresh the rotated token lives in the state
+    /// file; an existing state file wins over this value.
+    pub plan_refresh_token: String,
     /// Vendor command policy (see vendor_cloud/commands.rs).
     #[serde(default)]
     pub commands: CommandsConfig,
@@ -267,6 +285,9 @@ impl Default for VendorCloudConfig {
             sync24h_secs: 6 * 3600,
             metrics: false,
             metrics_secs: 300,
+            plan_fetch: false,
+            plan_refresh_secs: 3600,
+            plan_refresh_token: String::new(),
             commands: CommandsConfig::default(),
         }
     }
@@ -283,6 +304,7 @@ impl VendorCloudConfig {
         c.push_secs = c.push_secs.min(600);
         c.sync24h_secs = c.sync24h_secs.clamp(3600, 24 * 3600);
         c.metrics_secs = c.metrics_secs.clamp(60, 3600);
+        c.plan_refresh_secs = c.plan_refresh_secs.clamp(300, 86_400);
         c
     }
 
@@ -1590,6 +1612,10 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut last_metrics = Instant::now() - Duration::from_secs(3600);
     let mut metrics_ok_logged = false;
     let mut metrics_err_logged = false;
+    // Vendor plan auto-fetch (UAC/OAuth2 gm=6, opt-in).
+    let mut last_plan = Instant::now() - Duration::from_secs(24 * 3600);
+    let mut plan_ok_logged = false;
+    let mut plan_err_logged = false;
     let mut ident: Option<Identity> = None;
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
@@ -1810,6 +1836,46 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                 }
             }
         }
+        // Emaldo cloud plan auto-fetch through the app's user-auth UAC path.
+        // Independent of the device-plane login above; uses the seeded UAC
+        // refresh token and records the normalised plan for the selectable
+        // "Emaldo cloud" planner.
+        if cfg.plan_fetch && last_plan.elapsed() >= Duration::from_secs(cfg.plan_refresh_secs) {
+            last_plan = Instant::now();
+            let mut dev = ident.clone();
+            if dev.device_id.is_empty() {
+                if let Some(s) = &session {
+                    dev.device_id = s.dev_id.clone();
+                }
+            }
+            match uac::refresh_plan(&state_dir, &dev, &cfg.plan_refresh_token, unix_s()) {
+                Ok(changed) => {
+                    plan_err_logged = false;
+                    if changed || !plan_ok_logged {
+                        telem.add_event(
+                            "info",
+                            SOURCE,
+                            if changed {
+                                "Emaldo cloud plan refreshed via UAC and updated"
+                            } else {
+                                "Emaldo cloud plan refreshed via UAC (unchanged)"
+                            },
+                        );
+                    }
+                    plan_ok_logged = true;
+                }
+                Err(e) => {
+                    if !plan_err_logged {
+                        plan_err_logged = true;
+                        telem.add_event(
+                            "warn",
+                            SOURCE,
+                            format!("Emaldo cloud plan refresh failed: {e}"),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1906,6 +1972,9 @@ mod tests {
         assert_eq!(cfg.vendor_cloud.beacon_secs, 120);
         assert!(!cfg.vendor_cloud.metrics);
         assert_eq!(cfg.vendor_cloud.metrics_secs, 300);
+        assert!(!cfg.vendor_cloud.plan_fetch);
+        assert_eq!(cfg.vendor_cloud.plan_refresh_secs, 3600);
+        assert!(cfg.vendor_cloud.plan_refresh_token.is_empty());
     }
 
     #[test]
@@ -1926,9 +1995,17 @@ mod tests {
         let cfg = VendorCloudConfig {
             enabled: true,
             metrics_secs: 100_000,
+            plan_refresh_secs: 1,
             ..Default::default()
         };
         assert_eq!(cfg.sanitized().metrics_secs, 3600);
+        assert_eq!(cfg.sanitized().plan_refresh_secs, 300);
+        let cfg = VendorCloudConfig {
+            enabled: true,
+            plan_refresh_secs: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(cfg.sanitized().plan_refresh_secs, 86_400);
     }
 
     #[test]
@@ -2390,13 +2467,16 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         cfg.vendor_cloud.enabled = true;
         cfg.vendor_cloud.cloud_token = "secret-jwt".into();
+        cfg.vendor_cloud.plan_refresh_token = "secret-refresh".into();
         let m = crate::config::Store::masked(&cfg);
         assert_eq!(m.vendor_cloud.cloud_token, "********");
+        assert_eq!(m.vendor_cloud.plan_refresh_token, "********");
         // And a mask travels through serde unchanged (the PUT path compares
         // against the exact mask string to restore the stored secret).
         let round: crate::config::Config =
             serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
         assert_eq!(round.vendor_cloud.cloud_token, "********");
+        assert_eq!(round.vendor_cloud.plan_refresh_token, "********");
     }
 
     /// End-to-end against a fake local relay: the leg resumes the session

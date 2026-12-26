@@ -23,6 +23,10 @@ webpki-roots = "0.26"
 ring = "0.17"
 pbkdf2 = "0.12"
 sha2 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
+rsa = "0.10"
 tungstenite = "0.30"
 time = { version = "0.3", features = ["local-offset", "formatting", "parsing"] }
 
