@@ -841,8 +841,10 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             Some(vec![0u8; 24])
         }
         [0x07, 0xA0] => {
-            // Communication signal: no wifi/cellular, ethernet invalid.
-            Some(vec![0u8; 5])
+            // Communication signal: report strong wifi/cellular and a valid
+            // ethernet link, so the app does not try to walk the user through
+            // reconnecting the unit.
+            Some(vec![3, 3, 60, 60, 1])
         }
         [0x10, 0xA0] => {
             // get_advance_info: empty success payload (app falls back safely).
@@ -1499,6 +1501,10 @@ mod tests {
             let p = read_payload(cmd, &[], &ctx).expect("polling read answered");
             assert_eq!(p.len(), len, "cmd {cmd:02x?}");
         }
+        assert_eq!(
+            read_payload([0x07, 0xA0], &[], &ctx).unwrap(),
+            vec![3, 3, 60, 60, 1]
+        );
         let ai = read_payload([0x1B, 0xA0], &[], &ctx).unwrap();
         assert_eq!(ai, read_payload([0x92, 0xA0], &[], &ctx).unwrap());
         assert_eq!(ai[2], 1);
