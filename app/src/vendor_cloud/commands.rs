@@ -91,19 +91,30 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
         [0x30, 0xA0]
         | [0x02, 0xA0]
         | [0x65, 0xA0]
+        | [0x00, 0x10]
+        | [0x01, 0x10]
+        | [0x02, 0x10]
         | [0x05, 0x10]
         | [0x06, 0x10]
         | [0x04, 0x10]
+        | [0x07, 0xA0]
         | [0x0C, 0x10]
         | [0x0D, 0x10]
         | [0x0E, 0x10]
+        | [0x10, 0xA0]
+        | [0x11, 0xA0]
         | [0x16, 0xA0]
         | [0x71, 0xA0]
         | [0x17, 0xA0]
         | [0x93, 0xA0]
         | [0x1B, 0xA0]
         | [0x92, 0xA0]
-        | [0x20, 0xA0] => {
+        | [0x20, 0xA0]
+        | [0x25, 0xA0]
+        | [0x33, 0xA0]
+        | [0x43, 0xA0]
+        | [0x47, 0xA0]
+        | [0x52, 0xA0] => {
             if p.diagnostics {
                 Decision::Read
             } else {
@@ -821,6 +832,45 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
         )),
         [0x5C, 0xA0] => Some(peak_schedule_payload()),
         [0x20, 0xA0] => Some(ev_mode_payload()),
+        [0x00, 0x10] | [0x33, 0xA0] => {
+            // Global / view exception bitmaps: no exception flags (26 bytes).
+            Some(vec![0u8; 26])
+        }
+        [0x01, 0x10] | [0x02, 0x10] => {
+            // Inverter output / input info: 24-byte neutral snapshot.
+            Some(vec![0u8; 24])
+        }
+        [0x07, 0xA0] => {
+            // Communication signal: no wifi/cellular, ethernet invalid.
+            Some(vec![0u8; 5])
+        }
+        [0x10, 0xA0] => {
+            // get_advance_info: empty success payload (app falls back safely).
+            Some(Vec::new())
+        }
+        [0x11, 0xA0] => {
+            // get_chips_status: uptodate. (Same opcode is used for the app's
+            // reboot_inverter request; answering this read never reboots or
+            // actuates anything.)
+            Some(vec![0u8])
+        }
+        [0x25, 0xA0] => {
+            // Current EV advance status: off.
+            Some(vec![0u8])
+        }
+        [0x43, 0xA0] => {
+            // get_mode_v2: mode 1, policy 1, flag 0 (valid neutral enum values).
+            Some(vec![1, 0, 0])
+        }
+        [0x47, 0xA0] => {
+            // get_pv_dist: follow Emaldo AI for both preferences.
+            Some(vec![1, 1])
+        }
+        [0x52, 0xA0] => {
+            // get_all_support_features: PV customization supported, peak
+            // shaving unsupported (driver has no vendor peak-shaving path).
+            Some(vec![1, 0])
+        }
         _ => None,
     }
 }
@@ -1433,6 +1483,22 @@ mod tests {
         assert_eq!(f.state, 2);
         let rc = parse_reserve_config(&read_payload([0x5B, 0xA0], &[], &ctx).unwrap()).unwrap();
         assert_eq!((rc.smart_pct, rc.emergency_pct), (30, 10));
+        for (cmd, len) in [
+            ([0x00, 0x10], 26),
+            ([0x01, 0x10], 24),
+            ([0x02, 0x10], 24),
+            ([0x07, 0xA0], 5),
+            ([0x10, 0xA0], 0),
+            ([0x11, 0xA0], 1),
+            ([0x25, 0xA0], 1),
+            ([0x33, 0xA0], 26),
+            ([0x43, 0xA0], 3),
+            ([0x47, 0xA0], 2),
+            ([0x52, 0xA0], 2),
+        ] {
+            let p = read_payload(cmd, &[], &ctx).expect("polling read answered");
+            assert_eq!(p.len(), len, "cmd {cmd:02x?}");
+        }
         let ai = read_payload([0x1B, 0xA0], &[], &ctx).unwrap();
         assert_eq!(ai, read_payload([0x92, 0xA0], &[], &ctx).unwrap());
         assert_eq!(ai[2], 1);

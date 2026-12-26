@@ -214,8 +214,11 @@ folder): delete `app/src/vendor_cloud/` plus the
   battery, cabinet, inverter, power-flow and override/reserve/reward state
   reads are answered **from the driver's own telemetry**, in the vendor's
   wire format; the power flow is also pushed periodically (`push_secs`)
-  so the official app shows live values. This is read-only — building an
-  answer touches no hardware.
+  so the official app shows live values. The app's polling reads for
+  global/view exceptions, inverter input/output, link signal, advance info,
+  chip status, EV advance status, `get_mode_v2`, PV preference and feature
+  flags are answered with neutral/valid values so its screens do not wait
+  for timeouts. This is read-only — building an answer touches no hardware.
 - **Cloud data freshness** (`vendor_cloud.telemetry`, default on, and
   `vendor_cloud.metrics`, default **off**): the driver submits the
   gateway's own `submit-sync-24h` peripheral snapshot (every
