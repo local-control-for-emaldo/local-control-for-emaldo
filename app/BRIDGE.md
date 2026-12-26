@@ -1,20 +1,25 @@
-# Bridge role — cloud takeover inside `lce`
+# Bridge role — developer/research cloud takeover inside `lce`
+
+> **Developer-only compile-time feature.** The bridge is for developers and
+> reverse-engineering work, and is **disabled by default**: release binaries do
+> not compile it in. Build it explicitly with
+> `cargo build --release --features bridge --target armv7-unknown-linux-gnueabihf`.
+> Normal installations use the driver role.
 
 The bridge role keeps the **stock vendor app** (`/root/bin/app`) as the
 hardware controller and pins/redirects the endpoints that app talks to (its
 cloud) back to the box, so the battery runs locally while the vendor app
-believes it is online. It is one role of the single `lce` binary: it
-serves the vendor REST API on `:443`, the E2E relay on `:1050/:1051`, a local
-DNS resolver on `:53`, a control socket on `:1052`, and the operator UI on
-`:4443`.
+believes it is online. It serves the vendor REST API on `:443`, the E2E relay
+on `:1050/:1051`, a local DNS resolver on `:53`, a control socket on `:1052`,
+and the operator UI on `:4443`.
 
-Status: **running on the live Power Core** (unit `lce.service`,
-`mode local`). The module logs in, the E2E session comes up within seconds of a
-restart, the optimizer's `set_override` path works, and vendor egress is closed
-with `prohibit` routes.
+Status: **developer feature**. It was validated on the lab/live Power Core
+(`mode local`, unit `lce.service`) on older vendor app versions; the current
+release binaries omit it.
 
-Start it with the bridge command words — `run` (default), `mode`, `certs`,
-`config`, `lte`, `version` — see [`OPERATIONS.md`](OPERATIONS.md).
+In a `--features bridge` build, start it with the bridge command words — `run`
+(default), `mode`, `certs`, `config`, `lte`, `version` — see
+[`OPERATIONS.md`](OPERATIONS.md).
 
 ## Vendor app version compatibility
 
@@ -77,8 +82,8 @@ Cross-build for the module (i.MX6 ULL, ARMv7), from `app/`:
 
 ```sh
 rustup target add armv7-unknown-linux-gnueabihf
-cargo build --release --target armv7-unknown-linux-gnueabihf
-# -> target/armv7-unknown-linux-gnueabihf/release/lce
+cargo build --release --features bridge --target armv7-unknown-linux-gnueabihf
+# -> target/armv7-unknown-linux-gnueabihf/release/local-control-for-emaldo
 ```
 
 The target has to be given explicitly: `app/.cargo/config.toml` only carries

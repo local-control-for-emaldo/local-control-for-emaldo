@@ -13,6 +13,7 @@ from .exceptions import (
     EmaldoE2EProtocolError,
     EmaldoE2EDecryptError,
 )
+from .uac import UacError
 
 __all__ = [
     "EmaldoClient",
@@ -26,4 +27,5 @@ __all__ = [
     "EmaldoE2ESessionExpired",
     "EmaldoE2EProtocolError",
     "EmaldoE2EDecryptError",
+    "UacError",
 ]

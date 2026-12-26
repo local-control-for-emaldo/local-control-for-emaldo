@@ -15,24 +15,46 @@ import os
 import sys
 import time
 
-from emaldo import EmaldoClient
-from emaldo.const import (
-    DEFAULT_MARKER_HIGH,
-    DEFAULT_MARKER_LOW,
-    MIN_MARKER_GAP,
-    SLOT_CHARGE_DEFAULT,
-    SLOT_IDLE,
-    SLOT_NO_OVERRIDE,
-    decode_slot_action,
-    encode_override_action,
-    price_unit_for_timezone,
-)
-from emaldo.exceptions import (
-    EmaldoAPIError,
-    EmaldoAuthError,
-    EmaldoConnectionError,
-    EmaldoE2EError,
-)
+try:
+    from . import EmaldoClient
+    from .const import (
+        DEFAULT_MARKER_HIGH,
+        DEFAULT_MARKER_LOW,
+        MIN_MARKER_GAP,
+        SLOT_CHARGE_DEFAULT,
+        SLOT_IDLE,
+        SLOT_NO_OVERRIDE,
+        decode_slot_action,
+        encode_override_action,
+        price_unit_for_timezone,
+    )
+    from .exceptions import (
+        EmaldoAPIError,
+        EmaldoAuthError,
+        EmaldoConnectionError,
+        EmaldoE2EError,
+    )
+    from . import const as _const
+except ImportError:  # standalone `emaldo` package layout
+    from emaldo import EmaldoClient
+    from emaldo.const import (
+        DEFAULT_MARKER_HIGH,
+        DEFAULT_MARKER_LOW,
+        MIN_MARKER_GAP,
+        SLOT_CHARGE_DEFAULT,
+        SLOT_IDLE,
+        SLOT_NO_OVERRIDE,
+        decode_slot_action,
+        encode_override_action,
+        price_unit_for_timezone,
+    )
+    from emaldo.exceptions import (
+        EmaldoAPIError,
+        EmaldoAuthError,
+        EmaldoConnectionError,
+        EmaldoE2EError,
+    )
+    from emaldo import const as _const
 
 SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emaldo_session.json")
 
@@ -41,8 +63,7 @@ SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emaldo
 
 def _make_client(args, *, session: dict | None = None) -> EmaldoClient:
     """Create a client, passing --app-version if provided."""
-    from emaldo.const import get_default_app_version
-    app_version = getattr(args, "app_version", None) or get_default_app_version()
+    app_version = getattr(args, "app_version", None) or _const.get_default_app_version()
     return EmaldoClient(session=session, app_version=app_version)
 
 
@@ -109,7 +130,13 @@ def cmd_login(args):
         print("Error: --email or --phone required", file=sys.stderr)
         sys.exit(1)
     try:
-        data = client.login(identifier, args.password, use_phone=bool(args.phone))
+        data = client.login(
+            identifier,
+            args.password,
+            use_phone=bool(args.phone),
+            auth_mode="oauth" if getattr(args, "uac", False) else None,
+            turnstile_response=getattr(args, "turnstile", None),
+        )
         save_session(client)
         print(f"Login successful!")
         print(f"  User ID: {data.get('user_id', '')}")
@@ -406,6 +433,14 @@ def cmd_schedule(args):
     home_id = get_home_id(args, client)
     device_id, model = get_device_id(args, client, home_id)
     data = client.get_schedule(home_id, device_id, model)
+
+    if getattr(args, "export", None):
+        with open(args.export, "w") as f:
+            json.dump(data, f, indent=2)
+        print(f"Wrote schedule payload to {args.export}", file=sys.stderr)
+    if getattr(args, "json_output", False):
+        print(json.dumps(data, indent=2))
+        return
 
     if not isinstance(data, dict) or "hope_charge_discharges" not in data:
         print(json.dumps(data, indent=2))
@@ -897,12 +932,18 @@ def cmd_raw(args):
 
 
 def cmd_encrypt(args):
-    from emaldo.crypto import encrypt_field as _enc
+    try:
+        from .crypto import encrypt_field as _enc
+    except ImportError:
+        from emaldo.crypto import encrypt_field as _enc
     print(_enc(args.text))
 
 
 def cmd_decrypt(args):
-    from emaldo.crypto import decrypt_response as _dec
+    try:
+        from .crypto import decrypt_response as _dec
+    except ImportError:
+        from emaldo.crypto import decrypt_response as _dec
     print(_dec(args.hex))
 
 
@@ -1875,11 +1916,10 @@ Examples:
     parser.add_argument("--home-id", help="Home ID (auto-detected if omitted)")
     parser.add_argument("--device-id", help="Device ID (auto-detected if omitted)")
     parser.add_argument("--model", help="Device model (auto-detected if omitted)")
-    from emaldo.const import get_default_app_version
     parser.add_argument(
         "--app-version",
-        default=get_default_app_version(),
-        help=f"App version to report (default: {get_default_app_version()})",
+        default=_const.get_default_app_version(),
+        help=f"App version to report (default: {_const.get_default_app_version()})",
     )
 
     sub = parser.add_subparsers(dest="command", help="Command")
@@ -1888,6 +1928,16 @@ Examples:
     p_login.add_argument("--email", help="Email address")
     p_login.add_argument("--phone", help="Phone number (alternative to email)")
     p_login.add_argument("--password", required=True, help="Password")
+    p_login.add_argument(
+        "--uac",
+        action="store_true",
+        help="Use UAC/OAuth2 login (uac.emaldo.com) instead of legacy /user/login/",
+    )
+    p_login.add_argument(
+        "--turnstile",
+        metavar="TOKEN",
+        help="Cloudflare Turnstile token for login-protected while captcha_required is true",
+    )
 
     p_homes = sub.add_parser("homes", help="List homes")
     p_homes.add_argument("--select", type=int, metavar="N", help="Select home by number")
@@ -1907,7 +1957,12 @@ Examples:
     p_rev.add_argument("--offset", type=int, default=0, help="Day offset")
 
     sub.add_parser("fcr", help="FCR predicted revenue")
-    sub.add_parser("schedule", help="Charge/discharge schedule")
+    p_sched = sub.add_parser("schedule", help="Charge/discharge schedule")
+    p_sched.add_argument("--json", dest="json_output", action="store_true",
+                         help="Output the raw schedule payload as JSON")
+    p_sched.add_argument("--export", metavar="FILE",
+                         help="Write the raw schedule payload to FILE (feed it to "
+                              "vendor_cloud_plan_input.json on the driver box)")
     sub.add_parser("power", help="Realtime power (grid, battery, load)")
 
     p_pe2e = sub.add_parser("power-e2e", help="Realtime power flow via E2E protocol (most accurate)")

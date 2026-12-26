@@ -738,6 +738,10 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
       <div hidden><label>Reserve (%)</label><input id="p_reserve" type="number" value="15"></div>
       <div hidden><label>Absolute min (%)</label><input id="p_absmin" type="number" value="10" title="Hard floor, always defended: at or below it the battery is held and the house is bought from the grid"></div>
     </div>
+    <div id="p_planner_settings_wrap" style="display:none">
+      <div class="muted small" style="margin-top:8px">Planner options</div>
+      <div class="sgrid" id="p_planner_settings" style="display:none"></div>
+    </div>
     <div class="muted small" id="p_mode_explain">
       <p><b>Auto</b> — the battery follows its own built-in behaviour; this software does not plan around prices. Your limits and reserve still apply.</p>
       <p><b>Manual schedule</b> — you decide what the battery does in each quarter-hour, on the Schedule tab. No planner runs; quarter-hours you leave empty follow the battery's own behaviour.</p>
@@ -837,8 +841,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
 
   <div class="card" data-pane="driver" data-admin>
     <h2>Programme settings</h2>
+    <p class="muted small">Grid rewards is enabled together with the Emaldo cloud connection under
+      <b>Base information → Integrations</b>.</p>
     <div class="row">
-      <label>Enable grid rewards <input id="gr_enabled" type="checkbox"></label>
       <label>Reward mode
         <select id="gr_reward_mode">
           <option value="traditional">Traditional (scheduled windows)</option>
@@ -1350,6 +1355,17 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_mqtt_dprefix">Discovery prefix</label><div class="f"><input id="cfg_mqtt_dprefix"></div>
           <div class="help" id="cfg_mqtt_hint"></div></div>
       </div>
+      <h3>Emaldo cloud, official app and Grid rewards</h3>
+      <div class="sgrid">
+        <div class="srow"><label>Status</label><div class="f"><span id="emaldo_status" class="small">…</span></div>
+          <div class="help">One switch enables the connection that keeps the official Emaldo app online and the Grid rewards feature together. It is off by default. Turning it on requires connecting your Emaldo account once with email and password so the driver can sign in to Emaldo's user authentication (UAC).</div></div>
+        <div class="srow"><label for="emaldo_email">Emaldo email</label><div class="f"><input id="emaldo_email" type="email" autocomplete="username"></div></div>
+        <div class="srow"><label for="emaldo_password">Emaldo password</label><div class="f"><input id="emaldo_password" type="password" autocomplete="current-password"></div>
+          <div class="help">Used only for the one-time sign-in. The password is never stored or logged; only the revocable OAuth refresh token is kept in a 0600 state file on this device.</div></div>
+      </div>
+      <p data-admin><button id="emaldo_enable" class="primary">Connect and enable</button>
+        <button id="emaldo_disable" class="ghost" hidden>Disable</button>
+        <span class="muted small" id="emaldo_msg"></span></p>
     </div>
 
     <!-- Expert -->

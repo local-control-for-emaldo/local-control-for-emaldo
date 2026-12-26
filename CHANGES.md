@@ -1,3 +1,88 @@
+## Unreleased
+
+- **Driver-only release binaries; the bridge role is now a developer-only
+  compile-time feature.** The `bridge` Cargo feature is off by default, so the
+  bridge modules, its command words and its web/role plumbing are not compiled
+  into the binaries shipped in GitHub releases. Developers build it explicitly
+  with `cargo build --release --features bridge`; the bridge docs and
+  `DECISIONS.md` now frame it as a research/developer tool. The driver's
+  command-line surface was reviewed and documented: `lce --help` / `-h` prints
+  the production flags (`--config`, `--read-only`, `--rollback`,
+  `--zero-setpoint`, `--reset-web-password`, `--version`) and the maintenance
+  probes separately; the obsolete `--grid-rewards-ui` flag and
+  `LCE_GRID_REWARDS_UI` environment override are gone. Shared HTTPS/LAN helpers
+  moved out of the bridge folder into `https.rs` / `util.rs` so driver builds
+  no longer depend on bridge modules.
+
+- **Emaldo cloud and Grid rewards share one opt-in switch, enabled by a
+  one-time UAC sign-in.** `driver.vendor_cloud.enabled` is now the single
+  setting for both features; the separate `gridrewards.enabled`,
+  `gridrewards.ui_enabled` and runtime UI flags were removed, and the Grid
+  rewards tab follows the same switch (`GET /api/v1/role` → `emaldo_enabled`).
+  Under **Base information → Integrations → Emaldo cloud, official app and
+  Grid rewards**, enter the Emaldo email and password once and press **Connect
+  and enable**: the driver signs in at `uac.emaldo.com/api/v1/auth/login-protected`,
+  stores only the revocable OAuth refresh token in the 0600 state file
+  `vendor_cloud_uac.json` (never the password), and turns on the cloud leg,
+  metrics uplink and automatic Emaldo-cloud plan fetch together. Enabling via
+  the config API without an account sign-in is refused; **Disable** turns both
+  features off without deleting the token.
+
+- **Planner-specific options are editable and previewable on the Plan tab.**
+  Options declared by the selected planner (for example the **Emaldo cloud**
+  planner's *Sleep inverters in quiet slots*) now appear under the Plan page
+  Mode selector. Changing them redraws the preview immediately, and
+  `/api/v1/preview` accepts the unsaved option values so the effect is visible
+  before **Apply policy** saves the planner and its options together.
+
+- **Takeover documentation is USB-only.** The Wi-Fi/network `dc_act` takeover
+  route is not currently working, so its guide was removed and the takeover
+  manual, index and install instructions now only describe the USB method;
+  `ACCESS.md` marks the old `dc_act` bootstrap as historical.
+
+- **The vendor-cloud leg is a removable seam and now answers diagnostics
+  and reward commands.** Like the Grid rewards folder, everything lives in
+  `app/src/vendor_cloud/`; every touch point outside it (the `mod` line and
+  `start()` call in main.rs, the config field + token masking, the
+  `https_post_headers` helper) is marked `// [vendor_cloud] seam`, so the
+  whole feature can be cut out in one commit when Emaldo is gone. Beyond
+  presence, the leg now: answers diagnostic/state reads (battery, cabinet,
+  inverter, power flow — also pushed every `push_secs` — override/reserve/
+  reward state) from the driver's own telemetry in the vendor's wire
+  format; dispatches vendor control (override table 0x1A, the vendor
+  FCR/mFRR schedule verbs) into the driver's own command funnel behind
+  `vendor_cloud.commands.control` (**default off**; the same derating,
+  hard-limit and write-enable gates apply as to every other command);
+  records-but-never-actuates VPP/selling-protection toggles; and
+  acknowledges firmware/upgrade commands as installed (`ack_ota`, default
+  on) while **never downloading or flashing anything**. Unchanged rails:
+  compile-time REST allowlist, no MQTT/general dp-plane polling, and
+  reboot/reset/`dc_act` are never answered under any flag. 8 new policy/round-trip tests (all
+  payload encoders are validated through the lce-proto parsers the vendor
+  clients use) + the fake-relay end-to-end test now proves a read gets a
+  real data reply.
+
+- **Opt-in vendor-cloud presence leg** (`driver.vendor_cloud.enabled`, in
+  the `driver` sub-object of config.json; **off by default**, no web UI
+  switch). When enabled, the driver holds the unit's presence at the
+  official Emaldo servers — the gateway login (`e2e-bmt-login`), the
+  presence beacon (`iot-online`) and the E2E relay keepalive
+  (`alive`/`heartbeat`/`wake` every 7 s) — which is what vendor-side grid
+  rewards bookkeeping keys on. Only those two REST endpoints exist in the
+  module (no OTA manifest, no upgrade logs, no MQTT, no dp polling). The
+  identity is read from the vendor gateway's own `/root/config.toml`
+  (`cloud_token`, `home_id`), with per-key overrides in the config block
+  (`cloud_token` is masked in the settings API like other secrets).
+  Session secrets are persisted 0600 next to config.json; a restart
+  resumes without a login, and a relay silent for ~90 s triggers one
+  (paced: 30 s minimum spacing, 30 s→30 min backoff, re-login cadence
+  default 600 s). Cadences are clamped so a config typo cannot cause a
+  login storm. See `docs/DRIVER_OPERATION.md` → "Vendor cloud presence"
+  for the config keys and the reasoning; the investigation behind the
+  wire format and
+  the proven 2026-11 cadences is `bucket/driver-vendor-cloud.md`
+  (untracked).
+
 ## v0.36.2 — 2026-12-25
 
 - **The Optimal (DP) planner ordered a standby-compensation charge (typically

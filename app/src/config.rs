@@ -1887,6 +1887,12 @@ pub struct Config {
     pub external_pv: ExternalPvConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    // [vendor_cloud] seam: opt-in leg to the official Emaldo servers
+    // (vendor_cloud.rs): presence, diagnostics reads from our own state,
+    // control writes behind `commands.control` (default off). Remove this
+    // field with the app/src/vendor_cloud/ directory.
+    #[serde(default)]
+    pub vendor_cloud: crate::vendor_cloud::VendorCloudConfig,
     // [gridrewards] seam: self-contained grid-rewards settings.
     #[serde(default)]
     pub gridrewards: crate::gridrewards::Config,
@@ -2832,9 +2838,12 @@ impl crate::policy::PolicySource for Store {
     }
     // [gridrewards] seam
     fn balancing_windows(&self, now: i64) -> Vec<lce_planner_api::BalancingWindow> {
+        let cfg = self.get();
+        let mut gr = cfg.gridrewards;
+        gr.enabled = cfg.vendor_cloud.enabled;
         crate::gridrewards::optimize::windows_for_planner(
             &self.gridrewards.list(),
-            &self.get().gridrewards,
+            &gr,
             &self.policy(),
             now,
         )
@@ -3312,6 +3321,13 @@ impl Store {
         if !m.gridrewards.uplink.bearer_token.is_empty() {
             m.gridrewards.uplink.bearer_token = "********".into();
         }
+        // [vendor_cloud] seam
+        if !m.vendor_cloud.cloud_token.is_empty() {
+            m.vendor_cloud.cloud_token = "********".into();
+        }
+        if !m.vendor_cloud.plan_refresh_token.is_empty() {
+            m.vendor_cloud.plan_refresh_token = "********".into();
+        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -3332,6 +3348,13 @@ impl Store {
         // [gridrewards] seam
         if cfg.gridrewards.uplink.bearer_token == "********" {
             cfg.gridrewards.uplink.bearer_token = cur.gridrewards.uplink.bearer_token.clone();
+        }
+        // [vendor_cloud] seam
+        if cfg.vendor_cloud.cloud_token == "********" {
+            cfg.vendor_cloud.cloud_token = cur.vendor_cloud.cloud_token.clone();
+        }
+        if cfg.vendor_cloud.plan_refresh_token == "********" {
+            cfg.vendor_cloud.plan_refresh_token = cur.vendor_cloud.plan_refresh_token.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }
@@ -3403,6 +3426,7 @@ mod shared_doc_tests {
         assert!(!hw.display_clear_on_start);
     }
 
+    #[cfg(feature = "bridge")]
     #[test]
     fn the_driver_writes_by_default_and_the_bridge_does_not() {
         // The driver owns the hardware it runs on; the bridge leaves the
@@ -3445,6 +3469,7 @@ mod shared_doc_tests {
         assert_eq!(o.planner, "greedy");
     }
 
+    #[cfg(feature = "bridge")]
     #[test]
     fn the_bridge_store_reads_a_true_gate_from_the_file() {
         let dir = std::env::temp_dir().join(format!("emaldo-gate-{}", std::process::id()));

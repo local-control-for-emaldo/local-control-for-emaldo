@@ -13,7 +13,7 @@ bus. Two claimants run the module the same way, so they cannot coexist:
 |---|---|---|
 | vendor stack | `monitor.service`, `monitor-dog.service` (`/root/bin/app`) | MCU, CAN, display, cloud |
 | our driver | `lce-driver.service` | MCU, CAN, display, MQTT |
-| our bridge | `lce.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** |
+| our bridge (developer build only) | `lce.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** Not in release binaries. |
 
 `lce-driver.service` declares `Conflicts=lce.service
 monitor.service`, so starting it stops the other two automatically. That is
@@ -192,6 +192,204 @@ is reported once in the local log (`warn [otlp] post to … failed`) and again
 when shipping resumes. Lines printed directly rather than through
 `add_event` (the startup banner, `ev:`, `can listener:`) stay local only.
 
+## Emaldo cloud and Grid rewards (one opt-in switch, off by default)
+
+`app/src/vendor_cloud/` can hold the unit's presence at the **official
+Emaldo servers** while the driver owns the hardware: the cloud keeps seeing
+an online gateway, which is what the vendor's grid-rewards bookkeeping keys
+on, and the official phone app treats the unit as reachable. It exists for
+reward/participation reasons only — and it is meaningless if the vendor
+cloud disappears, so it is built as a removable seam (like the Grid rewards
+folder): delete `app/src/vendor_cloud/` plus the
+`[vendor_cloud] seam`-marked lines in `main.rs`, `config.rs` and
+`https.rs` and nothing else changes.
+
+**One switch for both features.** Grid rewards and the vendor-cloud leg share
+one setting, `driver.vendor_cloud.enabled` (default **false**). There is no
+separate `gridrewards.enabled`, `gridrewards.ui_enabled`, CLI flag or env
+override; the Grid rewards tab is shown exactly while this switch is on. The
+web UI exposes it once under **Base information → Integrations → Emaldo cloud,
+official app and Grid rewards** and requires a one-time Emaldo account sign-in:
+
+- Enter the Emaldo **email and password** and press **Connect and enable**
+  (`POST /api/v1/emaldo/connect`). The driver signs in through Emaldo's UAC
+  endpoint (`/api/v1/auth/login-protected`), stores only the revocable OAuth
+  refresh token in the 0600 state file `<state_dir>/vendor_cloud_uac.json`,
+  and sets `vendor_cloud.enabled`, `plan_fetch` and `metrics` on together.
+  The password is never stored or logged.
+- Enabling the switch through the config API before any account sign-in is
+  refused. **Disable** turns the feature off without deleting the refresh
+  token, so enabling again does not ask for the password a second time.
+
+**What it does, in order of aggressiveness (all behind
+`driver.vendor_cloud.enabled`, default false):**
+
+- **Presence** (always, when enabled): gateway login (`e2e-bmt-login`),
+  presence beacon (`iot-online`), relay keepalive (`alive`/`heartbeat`/
+  `wake` every 7 s).
+- **Diagnostics reads** (`vendor_cloud.commands.diagnostics`, default on):
+  battery, cabinet, inverter, power-flow and override/reserve/reward state
+  reads are answered **from the driver's own telemetry**, in the vendor's
+  wire format; the power flow is also pushed periodically (`push_secs`)
+  so the official app shows live values. The app's polling reads for
+  global/view exceptions, inverter input/output, link signal, advance info,
+  chip status, EV advance status, `get_mode_v2`, PV preference and feature
+  flags are answered with neutral/valid values so its screens do not wait
+  for timeouts. This is read-only — building an answer touches no hardware.
+- **Cloud data freshness** (`vendor_cloud.telemetry`, default on, and
+  `vendor_cloud.metrics`, set on by the one-time UI enable): the driver submits the
+  gateway's own `submit-sync-24h` peripheral snapshot (every
+  `sync24h_secs`, default 6 h) and, when `metrics` is enabled, the
+  `submit-v2` metrics uplink on `dp.emaldo.com` (every `metrics_secs`,
+  default 300 s). The metrics samples fill the vendor's `/bmt/stats/*`
+  plane — the charts and the online/grid-rewards verdict in the official
+  phone app come from there. Only values derived from the driver's own
+  telemetry are sent (powers in the vendor's 100 W units, SoC, grid
+  frequency, per-pack cycle/health/temperature aggregates); unverified
+  arrays are neutral zeroes. The `submit-v2` envelope, schema and slot
+  map were recovered from the v2.36.8 gateway binary and validated live
+  against the cloud (see `bucket/vendor-cloud-re/RE-HANDOFF.md`).
+- **Control writes** (`vendor_cloud.commands.control`, **default off**):
+  - the vendor's 15-minute override table (`0x1A 0xA0`, and the clustering
+    twin `0x91 0xA0` sent by the multi-device screen) is mapped to the
+    driver's own `set_override` table — the same 96/192-slot scheduler the
+    web UI, MQTT and HA use (honoured in every mode, including optimize,
+    and keeping the unit awake while active). The app's AI schedule read
+    (`get_custom_schedulemode_ai`, clustering `0x92 0xA0`) reports AI as
+    enabled and the active override table; a save whose enable byte is 0
+    but whose slots contain actions is treated as an override table, while
+    an all-`0x80` table is a clear. The table uses the driver process's
+    local timezone (`hardware.display_timezone`, e.g. Europe/Berlin; the
+    same local clock as the Schedule tab), not the OS shell's UTC;
+  - the app's Battery strategy selection (Scheduled Mode / Emaldo AI,
+    `0x19 0xA0` / clustering `0x68 0xA0`) is recorded for the app display
+    but pinned to **Emaldo AI**; it never changes the driver's own planner
+    or mode;
+  - emergency charge (`0x01 0xA0`, clustering `0x64 0xA0`; state read back
+    on `0x02 0xA0` / `0x65 0xA0`) starts/stops the driver's manual "charge
+    now" boost window (`boost.rs`): charging while active, with the
+    previous planner/mode restored automatically when it turns off or
+    expires. It never changes the selected planner setting;
+  - the vendor FCR/mFRR schedule verbs (`set_fcr_schedule` family — the
+    same verbs the vendor's MQTT channel uses, which the driver's Grid
+    rewards engine natively implements) are dispatched into the driver's
+    Grid rewards engine.
+  All of these go through the driver's own command funnel and safety gates
+  (reserve/absolute-minimum, fuse guard, derate, hard limits, write-enable).
+  A grid-rewards directive still overrides **every** planner and boost while
+  fresh. VPP/selling-protection toggles are recorded and reported but never
+  actuate hardware. EV and peak-shaving writes stay ignored even with
+  control on.
+- **Recorded Emaldo cloud plan** (`app/src/vendor_cloud/plan.rs`,
+  `[vendor_cloud] seam`): incoming CloudConn server commands are captured
+  passively (logged to `<state_dir>/vendor_cloud_server.jsonl`, destructive/
+  remote commands omitted) and any payload carrying the vendor's
+  `hope_charge_discharges` plan is normalised to
+  `<state_dir>/planners/emaldo/vendor_cloud_plan.json` — it is **never**
+  executed directly. The plan is offered as the selectable **"Emaldo
+  cloud"** planner in the web UI; it converts charge-to/discharge-to slots
+  into the driver's normal plan intents, still subject to reserve/limits/
+  safety, and falls back to Quick when the plan is missing, stale or ended.
+  Its planner setting **"Sleep inverters in quiet slots"** explicitly
+  overlays the driver's sleep mode on long idle, PV-free runs (default off).
+  The device cloud token cannot call the user-auth stats endpoint
+  (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so
+  there are two user-session paths:
+  - **Automatic** (`vendor_cloud.plan_fetch`, set on by the one-time UI
+    enable): the REST thread refreshes the UAC/OAuth2 refresh token from
+    that interactive sign-in at `uac.emaldo.com` (`/api/v1/auth/refresh`)
+    and polls the read-only plan endpoint on `dp.emaldo.com` with `gm=6` +
+    JWE + `Authorization: Bearer` (issue #62), every `plan_refresh_secs`
+    (clamped 300–86400 s, default 3600). The rotated refresh token/access
+    expiry are kept in the same 0600 state file
+    `<state_dir>/vendor_cloud_uac.json`; an advanced bootstrap token can
+    still be supplied as `plan_refresh_token` (masked in the settings API).
+    This is the only user-auth path and only ever calls that one read-only
+    plan endpoint; it never calls `/home/e2e-login/` or
+    `/bmt/e2e-user-login/`.
+  - **Manual fallback**: `emaldo_re schedule --export plan.json` (phone/user
+    session) → drop at `<state_dir>/vendor_cloud_plan_input.json`; the REST
+    thread ingests it on modification.
+- **OTA** (`vendor_cloud.commands.ack_ota`, default on): firmware/upgrade
+  commands are acknowledged as installed and **nothing is installed** —
+  no vendor firmware is ever downloaded, flashed or applied; our software
+  cannot be replaced through this leg.
+
+**Rails enforced by construction** (not by policy):
+
+- REST calls are limited to a compile-time allowlist: the device-plane
+  endpoints `/bmt/e2e-bmt-login/`, `/bmt/iot-online/`,
+  `/bmt/submit-sync-24h/` and `/bmt/metrics/auth/submit-v2/` (the last on
+  `dp.emaldo.com`), plus the UAC account calls `/api/v1/auth/login-protected`
+  and `/api/v1/auth/refresh` on `uac.emaldo.com` and the single read-only
+  plan endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
+  `dp.emaldo.com`. The OTA manifest endpoint (`get-latest-ver-url`), upgrade
+  logs, the MQTT broker and the rest of the dp data plane are never touched.
+- Destructive vendor commands (reboot/reset family) and the vendor's
+  reverse-SSH diag channel (`dc_act`) are **never answered under any flag
+  combination** — rebooting or resetting hardware under driver control
+  cannot be triggered from the vendor side, and the diag channel has no
+  answering path at all.
+- Turning the feature off (`vendor_cloud.enabled = false`, the default)
+  produces exactly zero vendor traffic; the two background threads idle.
+
+Configuration lives in the `driver` sub-object of config.json; this is the
+state written when the web UI switch enables the feature:
+
+    "driver": {
+      "vendor_cloud": {
+        "enabled": true,
+        "login_interval_secs": 600,
+        "beacon_secs": 120,
+        "keepalive_secs": 7,
+        "push_secs": 10,
+        "telemetry": true,
+        "sync24h_secs": 21600,
+        "metrics": true,
+        "metrics_secs": 300,
+        "plan_fetch": true,
+        "plan_refresh_secs": 3600,
+        "commands": { "diagnostics": true, "control": false, "ack_ota": true }
+      }
+    }
+
+- The **identity** comes from the vendor gateway's own `/root/config.toml`
+  (`cloud_token`, `home_id`; optional `device_id`/`model`), so an
+  already-registered unit needs nothing else. `cloud_token`/`home_id`/
+  `device_id`/`model` can be overridden in the `vendor_cloud` block instead
+  (for units that lost their config.toml); the `cloud_token` override is
+  masked like other secrets in the settings API. `base_url`/`data_url` in
+  config.toml are deliberately ignored — on a takeover box they are pinned
+  to the unit itself, and this leg always uses the real vendor hosts.
+- **Cadences** are the values proven live in 2026-11 (`bucket/driver-
+  vendor-cloud.md`): re-login every `login_interval_secs` (600 s — every
+  successful login rotates the vendor-side session identity, and the
+  vendor's unbind threshold is ~20 min; raise to 3600 s if the official
+  phone app is in active use and you prefer its session stability over
+  login freshness), beacon every 120 s, relay keepalive every 7 s (the
+  relay session TTL is ~30 s), sync-24h snapshot every `sync24h_secs`
+  (clamped to 1–24 h), metrics every `metrics_secs` (clamped 60–3600 s;
+  the cloud averages samples into 5-minute stats buckets). Cadences are
+  clamped to safe ranges so a typo cannot become a login storm.
+- **Restart behaviour:** the session secrets are persisted in
+  `<state_dir>/vendor_cloud_session.json` (0600). A restarted driver
+  resumes the stored session without a fresh login and only re-logins when
+  the relay stays silent for ~90 s — vendor-side identity rotations happen
+  only when they must.
+- Failures back off 30 s doubling to 30 min and land in the event log
+  (`vendor_cloud` source), including the vendor's rejection message.
+  Answered/ignored command traffic is summarised every 10 min.
+
+What this does **not** do: no direct hardware setpoint path exists outside
+the driver's own funnel (even with `control` on, a vendor write is just
+another external directive the same safety gates apply to), no OTA is
+fetched, and the driver's own Nordpool/Open-Meteo feeds and local planner
+are unaffected. If the vendor cloud ever disappears (the working assumption
+of this project), the leg simply fails to log in and retries quietly in the
+background; nothing local depends on it — and the seam can be cut out in
+one commit.
+
+
 ## Capability: driver versus vendor app + bridge
 
 "Vendor + bridge" is the shop configuration: the vendor app owns the hardware
@@ -209,7 +407,7 @@ Home Assistant integration expects.
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
 | Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
-| Vendor cloud | blocked | blocked (bridge pins it to the unit) |
+| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in seam** (`driver.vendor_cloud.enabled`, default off): presence + diagnostics reads answered from its own telemetry + reward-state reporting + cloud freshness (sync-24h, optional `metrics` uplink filling `/bmt/stats/*`) + passive capture of the Emaldo cloud plan as a selectable planner (`Emaldo cloud`, explicit sleep overlay); control writes behind `commands.control` (default off: override table, emergency charge → manual boost, FCR/mFRR) go through the same safety funnel as every other command; OTA is acknowledged, never installed; removable as a unit (like gridrewards) — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
 | Survives reboot without a person | yes — enabled at boot | yes |
 | Custom schedulers, price/solar forecast | **yes** — on-box optimizer with Nordpool prices + PV forecast | bridge side only |
 

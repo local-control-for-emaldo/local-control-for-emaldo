@@ -10,32 +10,27 @@ will have:
    battery is controlled locally.
 
 You do **not** need to know programming to follow this. You do need to be
-comfortable copying a few commands into a terminal, and — for one of the two
-methods — comfortable opening the battery.
+comfortable copying a few commands into a terminal and opening the battery.
 
 > **These instructions are unofficial and community-made.** They are not
 > endorsed by Emaldo (a trademark of Dinsafer Innovation Co., Ltd.). Anything
-> you do to the unit is at your own risk. Read the whole guide for your chosen
-> method before starting, and keep a way to undo your changes.
+> you do to the unit is at your own risk. Read the whole guide before starting,
+> and keep a way to undo your changes.
 
-## The two ways in
+## The way in: the USB method
 
-There are two ways to bring a battery under local control. **Pick the one that fits your
-situation.** Both end in the same place: SSH access plus our driver installed.
+The supported route is the **USB method** ([USB.md](USB.md)). It works on every
+vendor app version seen so far and does not depend on the vendor's servers
+still being reachable.
 
-| | **USB method** ([USB.md](USB.md)) | **Wi-Fi method** ([WIFI.md](WIFI.md)) |
-|---|---|---|
-| Physical access needed | Yes — open the case with a screwdriver | No — done over the network |
-| Works when the unit has never been online / is unresponsive | Yes | No — needs the unit online and its cloud session |
-| Tools on your computer | A USB-C **data** cable, Linux | Your computer + an SSH jump host you control + the unit's cloud credentials |
-| How access is obtained | USB-C port exposes the unit's disk; you edit files to enable SSH, then boot normally | The vendor's own `dc_act` remote-support signal opens a reverse SSH tunnel |
-| Difficulty | Moderate (hardware, Linux host) | Moderate (network/credentials) |
-| Best for | First takeover, units that will not boot, dead-cloud recovery | Units already online whose owner has the captured cloud identity |
-| Vendor app version | Any seen so far (v2.31.1 … v2.36.8) | **Up to the v2.35.x line** — v2.35.7+ broke the `dc_act` command, and Finnish/Swedish units currently run v2.35.7+ |
-
-If you are unsure, **start with the USB method** — it is the one that always
-works, regardless of the vendor app version, and does not depend on the
-vendor's servers still being reachable.
+| | **USB method** ([USB.md](USB.md)) |
+|---|---|
+| Physical access needed | Yes — open the case with a screwdriver |
+| Works when the unit has never been online / is unresponsive | Yes |
+| Tools on your computer | A USB-C **data** cable, Linux |
+| How access is obtained | USB-C port exposes the unit's disk; you edit files to enable SSH, then boot normally |
+| Difficulty | Moderate (hardware, Linux host) |
+| Best for | First takeover and recovery |
 
 ## What is inside the battery (so the photos make sense)
 
@@ -60,7 +55,7 @@ The module has, along one edge:
 > **Never** connect the USB-C port to a charger. It is a data port. Use a real
 > **data** USB-C cable — a charge-only cable will not be seen by your computer.
 
-## What you will need for both methods
+## What you will need
 
 - A computer running **Linux** (a live USB stick or a virtual machine is fine).
   macOS and Windows can *diagnose* but cannot finish the job because the files
@@ -72,25 +67,21 @@ The module has, along one edge:
   [GitHub Releases](https://github.com/johanneswilm/local-control-for-emaldo/releases)
   page.
 - The battery's **LAN address** (for logging in over SSH once access is set up)
-  and a network cable, or the unit's Wi-Fi.
+  and a network connection.
+- The rescue bootloader image
+  ([`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx), checked into
+  this tutorial, built per [USB.md](USB.md)).
 
-The **USB method** additionally needs the rescue bootloader image
-([`images/u-boot-2024.01-ums.imx`](images/u-boot-2024.01-ums.imx), checked into
-this tutorial, built per [USB.md](USB.md)); the **Wi-Fi method**
-additionally needs the unit's cloud credentials and a jump host you control.
+## The finish line
 
-## The shared finish line
-
-Both methods get you **SSH access** to the module. From there the last part is
-identical — install your SSH key for good, stop the vendor app, install and
-start our driver. That common part is written once in
-**[INSTALL.md](INSTALL.md)** so the two method guides stay short.
+The USB method gets you **SSH access** to the module. From there the last part
+is written once in **[INSTALL.md](INSTALL.md)**: install your SSH key for good,
+stop the vendor app, install and start our driver.
 
 ## Reading order
 
-1. Pick your method above.
-2. Follow [USB.md](USB.md) **or** [WIFI.md](WIFI.md) to get **SSH access**.
-3. Follow [INSTALL.md](INSTALL.md) to install the driver and switch the battery
+1. Follow [USB.md](USB.md) to get **SSH access**.
+2. Follow [INSTALL.md](INSTALL.md) to install the driver and switch the battery
    over to it.
 
 ## If something goes wrong

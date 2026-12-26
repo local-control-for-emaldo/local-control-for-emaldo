@@ -11,7 +11,9 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 
-use rustls::{pki_types::ServerName, ServerConfig, StreamOwned};
+use rustls::{ServerConfig, StreamOwned};
+
+pub use crate::https::https_post;
 
 pub struct Req {
     pub method: String,
@@ -301,135 +303,10 @@ fn write_response(tls: &mut Tls, resp: Resp) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Resolve a host for the optional vendor leg.
-///
-/// The on-device binary is statically linked, and a statically linked glibc
-/// `getaddrinfo` needs the shared libraries of the glibc it was linked against
-/// at runtime — which the battery does not have. So an in-process lookup that
-/// fails falls back to the system resolver (`getent`), which is always correct
-/// for the running system.
-fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
-    if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-        if let Some(a) = addrs.next() {
-            return Ok(a);
-        }
-    }
-    let out = std::process::Command::new("getent")
-        .args(["ahostsv4", host])
-        .output()
-        .map_err(|e| {
-            format!("dns {host}: in-process lookup failed and no system resolver is available: {e}")
-        })?;
-    if !out.status.success() {
-        return Err(format!("dns {host}: the system resolver has no answer"));
-    }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let ip = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().next())
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .ok_or(format!("dns {host}: unparsible resolver output"))?;
-    Ok(SocketAddr::new(ip, port))
-}
-
-/// Plain-HTTPS POST client (used by the optional vendor leg). TLS verification
-/// uses the platform roots compiled into rustls' webpki provider, which is what
-/// a vendor call needs.
-pub fn https_post(url: &str, body: &[u8], content_type: &str) -> Result<Vec<u8>, String> {
-    let (host, port, path) = split_url(url)?;
-    let ip_hack = host.parse::<std::net::IpAddr>().ok();
-    if ip_hack.is_some() {
-        return Err(format!(
-            "vendor URL {url} has an IP host; TLS name verification impossible"
-        ));
-    }
-    let addr = resolve(&host, port)?;
-    let name: ServerName<'_> = host
-        .as_str()
-        .try_into()
-        .map_err(|e: rustls::pki_types::InvalidDnsNameError| e.to_string())?;
-    let mut roots = rustls::RootCertStore::empty();
-    // Load the platform trust store (hashed PEM links under /etc/ssl/certs on
-    // Debian); a vendor call must verify against real roots.
-    let mut loaded = 0usize;
-    for dir in ["/etc/ssl/certs", "/etc/pki/tls/certs"] {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("pem") {
-                    continue;
-                }
-                if let Ok(pem) = std::fs::read(&p) {
-                    for c in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {
-                        if roots.add(c).is_ok() {
-                            loaded += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if loaded == 0 {
-        return Err("no TLS root certificates found in /etc/ssl/certs".into());
-    }
-    rustls_rustcrypto::provider().install_default().ok();
-    let cfg = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-        &rustls::version::TLS13,
-    ])
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), name.to_owned())
-        .map_err(|e: rustls::Error| e.to_string())?;
-    let tcp = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(15))
-        .map_err(|e| e.to_string())?;
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(20)))
-        .map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(std::time::Duration::from_secs(20)))
-        .map_err(|e| e.to_string())?;
-    let mut tls: StreamOwned<rustls::ClientConnection, TcpStream> = StreamOwned::new(conn, tcp);
-
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\n\
-         Content-Length: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
-        body.len()
-    );
-    tls.write_all(req.as_bytes())
-        .map_err(|e: std::io::Error| e.to_string())?;
-    tls.write_all(body)
-        .map_err(|e: std::io::Error| e.to_string())?;
-    tls.flush().map_err(|e: std::io::Error| e.to_string())?;
-
-    let mut all = Vec::new();
-    tls.read_to_end(&mut all)
-        .map_err(|e: std::io::Error| e.to_string())?;
-    let split = find_headers_end(&all).ok_or("malformed HTTP response")?;
-    Ok(all[split..].to_vec())
-}
-
-fn find_headers_end(b: &[u8]) -> Option<usize> {
-    b.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
-}
-
-fn split_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("only https:// supported: {url}"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().map_err(|_| "bad port")?),
-        None => (authority.to_string(), 443),
-    };
-    Ok((host, port, path.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::https::find_headers_end;
 
     struct H;
     impl Handler for H {

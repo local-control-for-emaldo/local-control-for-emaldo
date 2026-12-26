@@ -75,6 +75,33 @@ payload = {"email": "user@example.com", "password": "secret", "gmtime": gmtime}
 encrypted = rc4(APP_SECRET, json.dumps(payload).encode()).hex()
 ```
 
+### UAC/OAuth2 (app 3.0.1+, issue #62)
+
+App 3.0.1 moved user auth to `uac.emaldo.com` and authenticated resource
+calls to `gm=6` + JWE + `Authorization: Bearer`. The legacy `gm=1` RC4 path
+still works during the vendor's grace period; `EmaldoClient` supports both:
+
+- `EmaldoClient.login_uac(email, password, turnstile_response=None)` →
+  `POST https://uac.emaldo.com/api/v1/auth/login-protected` (plain JSON,
+  `client_id="emaldo_app"`). The optional `CF-Turnstile-Response` header is
+  only needed while `password_login_status()` reports `captcha_required`.
+- `EmaldoClient.refresh_uac()` → `POST /api/v1/auth/refresh` (headless, no
+  Turnstile/password; rotates the refresh token) and
+  `EmaldoClient.logout_uac()`.
+- `EmaldoClient.password_login_status()` reads the
+  `/user/password-login-status/` kill switch from `api.emaldo.com`.
+- Once a session is UAC-authenticated, `api_request()` sends
+  `gm=6&json=<compact JWE>` with `Authorization: Bearer <access_token>`.
+  Request JWE: `RSA-OAEP-256` + `A128CBC-HS256`, `kid=blackhole-app-body`,
+  with the normal payload plus a 32-byte `resp_key`; response `Result` is a
+  `dir`/`A128CBC-HS256` JWE under that key (the same JSON as the legacy
+  endpoint). `login(..., auth_mode="oauth")` or `EMALDO_AUTH_MODE=oauth`
+  selects this path; the CLI has `login --uac`.
+
+Implementation: `emaldo_re/uac.py` (no live network in the offline tests;
+`tests/test_uac.py` covers JWE round-trips, token rotation, expiry refresh,
+401 retry, logout and the kill-switch watcher).
+
 #### Encrypting the auth token
 
 1. Concatenate: `<token>_<gmtime>`

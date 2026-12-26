@@ -338,7 +338,7 @@ sudo chmod 644 /mnt/emaldo-root/etc/ssh/sshd_config
 > `sshd` under a different unit name with `Restart=always`, so stopping
 > `ssh.service` does not take the port down. ([INSTALL.md]
 > (INSTALL.md#keep-ssh-alive--the-watchdog-service) installs the same unit
-> from the shell for takeovers done without the USB route.)
+> from the shell if you are already logged in.)
 
 > If you are unsure whether a file is immutable, run `lsattr` on it. A capital
 > `i` in the attribute list means it is; clear it with `chattr -i` before

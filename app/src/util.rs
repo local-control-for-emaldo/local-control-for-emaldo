@@ -75,6 +75,72 @@ pub fn hash_password(pw: &str, salt_b64: &str) -> String {
     b64_encode(&out)
 }
 
+/// True when `ip` may reach the operator UI/API: loopback always, anything else
+/// only inside one of `cidrs` (IPv4 CIDR notation or an exact address).
+pub fn lan_allowed(cidrs: &[String], ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    cidrs.iter().any(|spec| cidr_match(spec, ip))
+}
+
+fn cidr_match(spec: &str, ip: std::net::IpAddr) -> bool {
+    let (net, bits) = match spec.split_once('/') {
+        Some((n, b)) => (n, b.parse::<u32>().ok()),
+        None => (spec, None),
+    };
+    let Ok(net_ip) = net.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let bits = match bits {
+        Some(b) => b,
+        None => return net_ip == ip,
+    };
+    // Compare the prefix bit by bit on the octet representation, v4 only: the
+    // battery's LAN is IPv4 and v6 prefixes are not used by this deployment.
+    let (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) = (net_ip, ip) else {
+        return false;
+    };
+    if bits > 32 {
+        return false;
+    }
+    let mask: u32 = if bits == 0 { 0 } else { (!0u32) << (32 - bits) };
+    a.to_bits() & mask == b.to_bits() & mask
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::lan_allowed;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn lan_prefixes_gate_the_operator_ui() {
+        let cidrs = ["192.168.240.0/24".to_string(), "10.7.1.9".to_string()];
+        assert!(lan_allowed(&cidrs, ip("192.168.240.1")));
+        assert!(lan_allowed(&cidrs, ip("192.168.240.254")));
+        assert!(lan_allowed(&cidrs, ip("127.0.0.1")));
+        assert!(lan_allowed(&cidrs, ip("10.7.1.9")));
+        // The battery's LTE address and the wider 10/8 must not sneak in.
+        assert!(!lan_allowed(&cidrs, ip("10.124.196.176")));
+        assert!(!lan_allowed(&cidrs, ip("192.168.51.9")));
+        assert!(!lan_allowed(&cidrs, ip("203.0.113.7")));
+        assert!(!lan_allowed(&cidrs, ip("fe80::2")));
+        // A malformed prefix never grants access.
+        assert!(!lan_allowed(
+            &["192.168.240.0/33".to_string()],
+            ip("192.168.240.5")
+        ));
+        assert!(!lan_allowed(
+            &["not-a-prefix".to_string()],
+            ip("192.168.240.5")
+        ));
+    }
+}
+
 /// Stable identity used by MQTT discovery and the web UI.
 ///
 /// `/root/.device_id` is the id the vendor app itself carries, so the local

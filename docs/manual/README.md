@@ -199,7 +199,11 @@ so you can compare Quick and Optimal side by side on your own prices before
 committing. A short note under the chart says which model you are previewing
 and that it is not applied yet. **Auto** has no price-driven plan, so its
 space says *"This model doesn't allow for predicted outcomes"* instead of a
-chart. When you have found the model you want, press **Apply policy**.
+chart. If the chosen planner declares its own options (for example **Emaldo
+cloud** has *Sleep inverters in quiet slots*), they appear right under the
+Mode selector; changing them redraws the preview at once without applying
+anything. When you have found the model and options you want, press **Apply
+policy** (both are saved together).
 
 The chart shows the whole story at a glance: the day-ahead electricity
 price per quarter hour, the plan (green bars = charge, orange bars =
@@ -412,6 +416,8 @@ The settings you are likely to touch:
   - *(advanced)* *Optimizer: max charge to SOC (%)* — upper charge target.
 - **Planner**
   - *Planner* — Quick or Optimal (the same choice as on the Plan tab, §3).
+    Planner-specific options are also shown on the Plan tab under the Mode
+    selector and can be previewed there before pressing *Apply policy*.
   - *Wear cost (EUR/kWh)* — a per-kWh cost for cycling the battery, so the
     optimizer does not cycle it for amounts too small to beat wear.
   - *Don't discharge into the car* (default on) — when a car is detected
@@ -429,6 +435,13 @@ The settings you are likely to touch:
   appears if your household fuse is unset or smaller than their combined
   maximum current. See `docs/EV_CHARGER.md` for the OCPP wallbox details.
 - **MQTT / Home Assistant** — broker address and credentials (§9).
+- **Emaldo cloud, official app and Grid rewards** — one switch under
+  **Base information → Integrations**. Off by default. To turn it on, enter
+  your Emaldo email and password once and press **Connect and enable**; the
+  driver signs in to Emaldo's user authentication, keeps only the revocable
+  OAuth refresh token on the device (never the password), and enables the
+  cloud connection and Grid rewards together. **Disable** turns both off
+  without deleting the token.
 - **Password** — change the admin password.
 
 ## 8. Updates & Logs tab (advanced)
@@ -436,8 +449,9 @@ The settings you are likely to touch:
 ![Updates & Logs tab](images/system.png)
 
 Visible with the **Advanced** toggle on. Which role the box runs (driver =
-this software owns the hardware; bridge = the vendor app owns it), the raw
-configuration, and the **Events** log — price fetches, plan changes, every
+this software owns the hardware; bridge is a developer-only research build
+that is not part of release binaries), the raw configuration, and the **Events**
+log — price fetches, plan changes, every
 write to the hardware, and warnings all show up here. This is the first
 place to look when something seems off.
 
@@ -452,8 +466,8 @@ is a read-only scan of the RS-485 bus that probes each device address
 ("slave id") to see which inverters/meters answer — useful after rewiring
 or when a device seems missing.
 
-When the box runs the bridge role instead, one extra tab appears:
-**Logs** (the raw log file of the vendor-facing bridge).
+In a developer `--features bridge` build that runs the bridge role instead,
+one extra tab appears: **Logs** (the raw log file of the vendor-facing bridge).
 
 ## 9. Home Assistant
 

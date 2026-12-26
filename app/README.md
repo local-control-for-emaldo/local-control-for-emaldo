@@ -1,19 +1,20 @@
-# lce (Rust) — one binary, two roles
+# lce (Rust) — driver first; developer bridge feature
 
-`lce` runs on the Power Core module in one of two roles:
+`lce` runs on the Power Core module. The released role is the **driver**:
 
 | role | how you start it | what it is |
 |---|---|---|
-| **bridge** | `lce run --config /root/emaldo-local/config.json` (unit `lce.service`, `Before=monitor.service`) | the vendor front: REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; the vendor Go app stays the hardware controller with no cloud egress. Details: [`BRIDGE.md`](BRIDGE.md), operations: [`OPERATIONS.md`](OPERATIONS.md) |
-| **driver** | `lce driver [--config PATH]` (unit `lce-driver.service`) | this driver: Modbus/CAN/MCU/meter telemetry, TLS web UI `:4443`, MQTT/Home Assistant discovery; the vendor app and its supervisor are parked when it controls the hardware |
+| **driver** (released) | `lce driver [--config PATH]` (unit `lce-driver.service`) | this driver: Modbus/CAN/MCU/meter telemetry, TLS web UI `:4443`, MQTT/Home Assistant discovery; the vendor app and its supervisor are parked when it controls the hardware |
+| **bridge** (developer-only build) | build with `cargo build --features bridge`, then `lce run --config /root/emaldo-local/config.json` (unit `lce.service`, `Before=monitor.service`) | developer/research role: the vendor front on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; the vendor Go app stays the hardware controller with no cloud egress. Details: [`BRIDGE.md`](BRIDGE.md), operations: [`OPERATIONS.md`](OPERATIONS.md). **Not compiled into release binaries.** |
 
-The role is chosen by the leading word — `run|mode|certs|config|lte|version` go
-to the bridge, `driver` (or any driver flag) to the driver — before any TLS
-provider is installed, so the existing unit lines and docs keep working. Both
-roles share one `/root/emaldo-local/config.json` (the driver's settings live in
-its `driver` sub-object), one web document, and the `telemetry::State` model;
-the decision behind the single-binary layout is recorded in
-[`../docs/DECISIONS.md`](../docs/DECISIONS.md).
+Release builds are driver-only: the bridge modules and its command words are
+behind the off-by-default `bridge` Cargo feature. With that feature enabled,
+the leading word chooses the role — `run|mode|certs|config|lte|version` go to
+the bridge, `driver` (or any driver flag) to the driver — before any TLS
+provider is installed. Both roles share one `/root/emaldo-local/config.json`
+(the driver's settings live in its `driver` sub-object), one web document, and
+the `telemetry::State` model; the decision behind the single-package layout is
+recorded in [`../docs/DECISIONS.md`](../docs/DECISIONS.md).
 
 The rest of this file documents the driver role.
 
@@ -24,8 +25,10 @@ on the emulator and live. Phase 2 (policy engine + control writes) is
 implemented and bench-validated; **bus writes are ON by default in the driver
 role** (it owns the bus) and OFF in the bridge role (the vendor app controls).
 `--read-only` or `control.writes_enabled=false` turns every command into a
-validated, journaled dry-run instead. No OTA, no vendor cloud,
-vendor app and identity files untouched.
+validated, journaled dry-run instead. No OTA; the optional Emaldo cloud /
+Grid rewards integration is off by default (see
+[`../docs/DRIVER_OPERATION.md`](../docs/DRIVER_OPERATION.md)); the vendor app
+and identity files are untouched.
 
 Context and constraints: register map and live-hardware operation are in
 [`../docs/REGISTERS.md`](../docs/REGISTERS.md) and
@@ -82,11 +85,15 @@ sudo apt-get install gcc-arm-linux-gnueabihf
 ```
 
 ```bash
-cd driver
+cd app
 cargo test                                            # unit + PTY fake-slave tests (host)
 cargo build --release --target armv7-unknown-linux-gnueabihf
-# -> target/armv7-unknown-linux-gnueabihf/release/emaldo-driver
-#    static ARMv7 ELF, ~2.2 MB
+# -> target/armv7-unknown-linux-gnueabihf/release/local-control-for-emaldo
+#    static ARMv7 ELF; driver-only, the bridge role is not compiled in
+
+# developer/research only: include the bridge role and its tests
+cargo test --release --features bridge
+cargo build --release --features bridge --target armv7-unknown-linux-gnueabihf
 ```
 
 The binary is fully static (glibc `crt-static`); it runs on the Debian 11
@@ -94,17 +101,42 @@ module and on the emulator guest unchanged. Hostname resolution uses the
 built-in DNS client (`src/dns.rs`); static glibc's NSS is only a fallback,
 so prefer IP literals for the MQTT broker.
 
-## Run
+## Run and command-line options
 
 ```bash
 lce driver [--config /root/emaldo-local/config.json]   # default path shown
+lce --help                                             # the same options, printed
+```
 
+Production/driver options are deliberately small:
+
+| option | purpose |
+|---|---|
+| `--config PATH` | config file (default `/root/emaldo-local/config.json`) |
+| `--read-only` | observe only; every write is journaled as `WOULD-WRITE` |
+| `--rollback` | restore the last setpoint snapshot and exit |
+| `--zero-setpoint` | write 0 to the battery setpoint(s) and exit (fail-safe) |
+| `--reset-web-password` | clear the web admin password (service stopped) |
+| `--help`, `--version` | usage / version |
+
+The remaining flags are maintenance and manufacturing probes (keep the driver
+stopped; they are not needed for normal operation): `lce probe
+mcu|mcu-reset|can|can-reset|rs485|prices|solar|switches|state|dump|ev`,
+`lce ev start|stop|probe|ac-enable|set-current N`, `lce cmd <name> [json]`,
+`lce backlight [N|on|off]`, plus the legacy `--mcu-probe`, `--mcu-raw-dump`,
+`--can-probe`, `--rs485-probe`, `--prices-probe`, `--solar-probe`,
+`--switches-probe`, `--state-dump`, `--write-probe`, `--heat-film-test`,
+`--ev-*` flags they normalise. `--grid-rewards-ui` and the bridge command
+words (`run`, `mode`, `certs`, `config`, `lte`) are not part of release
+binaries; bridge commands exist only in the developer build.
+
+```bash
 # read-only diagnostics (never write setpoints; safe to run while the
 # vendor app owns the MCU only if the port is free):
-emaldo-driver --mcu-probe [--mcu-port /dev/mcu1] [--mcu-timeout-ms N]
-emaldo-driver --mcu-raw-dump SECS [--mcu-port /dev/mcu1]
-emaldo-driver --can-probe [--can-iface can0] [--can-seconds N]
-emaldo-driver [--config PATH] --prices-probe
+lce --mcu-probe [--mcu-port /dev/mcu1] [--mcu-timeout-ms N]
+lce --mcu-raw-dump SECS [--mcu-port /dev/mcu1]
+lce --can-probe [--can-iface can0] [--can-seconds N]
+lce [--config PATH] --prices-probe
 ```
 
 `--mcu-probe` sends the vendor app's read-only Bmtp set (0x1000/1001/1002/

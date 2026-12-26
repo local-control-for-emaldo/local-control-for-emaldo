@@ -1,8 +1,8 @@
 # Install the driver and switch the battery over to it
 
-You have reached this page from **both** methods ([USB.md](USB.md) and
-[WIFI.md](WIFI.md)). By now you should have **SSH access** to the battery. This
-page turns that access into the end state:
+You have reached this page from the [USB method](USB.md). By now you should
+have **SSH access** to the battery. This page turns that access into the end
+state:
 
 - your own SSH key is installed so access survives reboots, and
 - **our driver (`lce`) is installed, enabled at boot, and running in place of
@@ -355,9 +355,8 @@ systemctl is-active monitor monitor-dog            # both active
 - **No telemetry in the web app** → check `hardware.*` settings live under the
   `driver` sub-object of `/root/emaldo-local/config.json` (a top-level block is
   ignored by the driver role). See [../DRIVER_OPERATION.md](../DRIVER_OPERATION.md).
-- **Lost SSH** → you still have the route you came in by: repeat
-  [USB.md](USB.md) (file edit) or [WIFI.md](WIFI.md) (tunnel). Physical recovery:
-  [../TAKEOVER_RUNBOOK.md](../TAKEOVER_RUNBOOK.md).
+- **Lost SSH** → repeat the USB route in [USB.md](USB.md) to restore access.
+  Physical recovery: [../TAKEOVER_RUNBOOK.md](../TAKEOVER_RUNBOOK.md).
 
 Background:
 [../DRIVER_OPERATION.md](../DRIVER_OPERATION.md) (exact stop order, capability

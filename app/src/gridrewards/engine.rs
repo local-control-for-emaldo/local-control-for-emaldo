@@ -448,9 +448,9 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// Spawn the controller thread. When `driver.gridrewards.enabled` is false
-    /// the loop still runs (cheap 1 s check) so enabling via config/MQTT/REST
-    /// takes effect without a restart.
+    /// Spawn the controller thread. When the shared Emaldo switch
+    /// (`driver.vendor_cloud.enabled`) is false the loop still runs (cheap 1 s
+    /// check) so enabling takes effect without a restart.
     pub fn start(
         cfg: Arc<ConfigStore>,
         telem: Arc<TelemStore>,
@@ -508,6 +508,9 @@ impl Controller {
     pub fn step(&self, now: i64, now_frac: f64) -> EngineOutput {
         let dcfg: DriverConfig = self.cfg.get();
         let mut gr_cfg = dcfg.gridrewards.clone();
+        // Single user-facing switch: enabling the Emaldo integration enables
+        // its cloud leg and Grid rewards together.
+        gr_cfg.enabled = dcfg.vendor_cloud.enabled;
         gr_cfg.clamp();
         let st = self.telem.current();
         let mut tasks = self.store.list();
@@ -828,7 +831,7 @@ mod tests {
             r#"{"driver": {
                 "control": {"writes_enabled": true, "min_write_interval_ms": 0, "inverter_timeout_ms": 500},
                 "policy": {"mode": "auto", "fuse_guard": {"enabled": false}, "derate": {"enabled": false}},
-                "gridrewards": {"enabled": true}
+                "vendor_cloud": {"enabled": true}
             }}"#,
         )
         .unwrap();
@@ -996,7 +999,8 @@ mod tests {
             r#"{"driver": {
                 "control": {"writes_enabled": true, "min_write_interval_ms": 5000, "max_writes_per_minute": 2, "fast_verify_secs": 60, "inverter_timeout_ms": 500, "skip_noop_writes": true},
                 "policy": {"mode": "optimize", "fuse_guard": {"enabled": false}, "derate": {"enabled": false}},
-                "gridrewards": {"enabled": true, "allow_fast_fcr": true, "fast_tick_ms": 250}
+                "vendor_cloud": {"enabled": true},
+                "gridrewards": {"allow_fast_fcr": true, "fast_tick_ms": 250}
             }}"#,
         )
         .unwrap();

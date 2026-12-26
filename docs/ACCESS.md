@@ -1,11 +1,13 @@
 # Access & isolation runbook
 
-How to (1) get the **first** shell on a stock module (section 1 — the `dc_act`
-bootstrap, no OTA needed), (2) get and keep normal SSH access, and (3) shut the
-Emaldo vendor out of the box — cut its cloud **and** its remote-access tunnel.
-Shared by both approaches ([driver](../driver/) and
-[bridge](../bridge/)); each needs shell access to the module, and both change
-what the module can reach.
+How to get and keep normal SSH access and shut the Emaldo vendor out of the
+box — cut its cloud **and** its remote-access tunnel. The supported way to
+obtain the first shell and take over a battery is the **USB method** in
+[`takeover/USB.md`](takeover/USB.md).
+
+> **Old network route:** the `dc_act` cloud bootstrap in section 1 is kept only
+> as reverse-engineering history; it is **not currently working** on current
+> vendor firmware (v2.35.7+ / v2.36.8). Use the USB method instead.
 
 Facts here were verified on the live unit on 2026-11-25 and are the only
 values this document asserts. Subnet/node details are one installation's;
@@ -26,11 +28,15 @@ adapt them to yours.
 
 ---
 
-## 1. How the first shell was obtained — the `dc_act` bootstrap
+## 1. Historical: the `dc_act` bootstrap (network route not currently working)
+
+> The supported route for the first shell is [takeover/USB.md](takeover/USB.md).
+> This section documents how the `dc_act` cloud command worked in the lab; the
+> current vendor firmware does not allow this takeover route.
 
 On a fresh, stock module there is **no LAN SSH yet**: `sshd` is not running and
-no key you own is installed. The vendor's own support mechanism is the way in,
-and it works **without OTA or any firmware change**. It is the firmware's
+no key you own is installed. On the older firmware the vendor's own support
+mechanism was a way in without OTA or any firmware change. It is the firmware's
 `internal/diagchan`: an on-demand **reverse SSH tunnel** triggered by a cloud
 command called **`dc_act`** (diag activate). Sending `dc_act` makes the module:
 

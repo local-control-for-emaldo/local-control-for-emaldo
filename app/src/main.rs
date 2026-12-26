@@ -18,6 +18,7 @@ mod backtest;
 #[allow(dead_code)] // exercised once the BMS frame layout is captured (docs/REGISTERS.md)
 mod bms;
 mod boost;
+#[cfg(feature = "bridge")]
 mod bridge;
 mod bus;
 mod can;
@@ -49,6 +50,7 @@ mod gridrewards;
 mod hardlimits;
 mod hardware;
 mod history;
+mod https;
 mod iot_button;
 mod loadforecast;
 mod logship;
@@ -91,6 +93,9 @@ mod timectl;
 mod tls;
 mod update;
 mod util;
+// [vendor_cloud] seam: official-server leg (presence + diagnostics + gated
+// control). Remove with the app/src/vendor_cloud/ directory.
+mod vendor_cloud;
 mod web;
 
 use std::path::PathBuf;
@@ -103,13 +108,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// are what the existing systemd unit and the operator docs already use), so
 /// the unified binary recognises them and hands the whole command line over.
 enum Role {
+    #[cfg(feature = "bridge")]
     Bridge,
     Driver,
-    /// No role word and no bridge command: decided at start-up (see
-    /// [`detect_role`]).
+    /// No role word: decided at start-up (see [`detect_role`]).
     Auto,
 }
 
+#[cfg(feature = "bridge")]
 const BRIDGE_COMMANDS: [&str; 8] = [
     "bridge",
     "run",
@@ -121,6 +127,7 @@ const BRIDGE_COMMANDS: [&str; 8] = [
     "version",
 ];
 
+#[cfg(feature = "bridge")]
 fn role_of(argv: &[String]) -> Role {
     // Global options may precede the command word (`lce --config X
     // mode status`), so the command is the first token that is neither an
@@ -148,9 +155,34 @@ fn role_of(argv: &[String]) -> Role {
     }
 }
 
-/// No command word: run whichever role the machine needs. The vendor app is
-/// the hardware controller while it runs, so its presence means the bridge
-/// (stand in front of its cloud path); without it the hardware is ours.
+#[cfg(not(feature = "bridge"))]
+fn role_of(argv: &[String]) -> Role {
+    // Release builds are driver-only; honour an explicit leading `driver`
+    // even after global options, and otherwise let the driver parser decide.
+    const VALUE_OPTS: [&str; 2] = ["--config", "--state-dir"];
+    let mut i = 0;
+    while i < argv.len() {
+        let w = argv[i].as_str();
+        if VALUE_OPTS.contains(&w) {
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    match argv.get(i).map(String::as_str) {
+        Some("driver") => Role::Driver,
+        _ => Role::Auto,
+    }
+}
+
+/// No command word: run whichever role the machine needs. With the bridge
+/// developer feature compiled in, the vendor app's presence means the bridge
+/// (stand in front of its cloud path); without it, every build is a driver.
+#[cfg(feature = "bridge")]
 fn detect_role(argv: &[String]) -> Role {
     let explicit = argv
         .iter()
@@ -165,6 +197,11 @@ fn detect_role(argv: &[String]) -> Role {
         eprintln!("lce: vendor app not running -> driver role");
         Role::Driver
     }
+}
+
+#[cfg(not(feature = "bridge"))]
+fn detect_role(_argv: &[String]) -> Role {
+    Role::Driver
 }
 
 /// `pgrep -f /root/bin/app`, the same check the mode switch uses.
@@ -215,6 +252,7 @@ pub(crate) fn cabinet_bridge_running() -> bool {
 /// The bridge's own argument list: everything except a leading `bridge` word.
 /// Global options (`--config`, `--state-dir`) stay where the operator put them;
 /// the bridge parser accepts them on either side of the command word.
+#[cfg(feature = "bridge")]
 fn bridge_args(argv: &[String]) -> &[String] {
     if argv.first().map(String::as_str) == Some("bridge") {
         &argv[1..]
@@ -222,6 +260,31 @@ fn bridge_args(argv: &[String]) -> &[String] {
         argv
     }
 }
+
+const DRIVER_USAGE: &str = "\
+local-control-for-emaldo (lce) — local driver for the Emaldo Power Core
+
+usage: lce driver [options]
+       lce [options]
+
+driver options:
+  --config PATH          config file (default /root/emaldo-local/config.json)
+  --read-only            observe only: journal WOULD-WRITE instead of writing
+  --rollback             restore the last setpoint snapshot and exit
+  --zero-setpoint        write 0 to the battery setpoint(s) and exit
+  --reset-web-password   clear the web admin password (service stopped)
+  --help, -h             show this help
+  --version              print the version
+
+maintenance probes (manufacturing/debug; keep the driver stopped):
+  probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|ev [opts]
+  ev start|stop|probe|ac-enable|set-current N
+  cmd <name> [json]      run one command through the local dispatcher
+  backlight [N|on|off]   read or set the front-panel backlight
+
+The bridge role is a developer-only build option and is not part of release
+binaries. Build it explicitly with: cargo build --features bridge
+";
 
 /// Rewrite tidy subcommands into the legacy flag form so both work:
 ///   `probe <what>` -> the matching `--<what>-probe` flag
@@ -590,6 +653,22 @@ fn main() {
     // Dispatch before any TLS provider is installed: each role installs the
     // crypto provider it is built and tested with.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(feature = "bridge"))]
+    if let Some(w) = argv.first().map(String::as_str) {
+        if matches!(
+            w,
+            "bridge" | "run" | "mode" | "certs" | "hash-password" | "config" | "lte"
+        ) {
+            eprintln!(
+                "lce: the bridge role is a developer-only build option and is not included in this binary (build with --features bridge)"
+            );
+            std::process::exit(2);
+        }
+    }
+    if argv.first().map(String::as_str) == Some("version") {
+        println!("local-control-for-emaldo {VERSION}");
+        return;
+    }
     if argv.first().map(String::as_str) == Some("panel-probe") {
         std::process::exit(panel::probe());
     }
@@ -611,10 +690,17 @@ fn main() {
     if argv.first().map(String::as_str) == Some("evtap") {
         std::process::exit(evtap::run(&argv[1..]));
     }
+    #[cfg(feature = "bridge")]
     let role = match role_of(&argv) {
         Role::Auto => detect_role(&argv),
         r => r,
     };
+    #[cfg(not(feature = "bridge"))]
+    let _role = match role_of(&argv) {
+        Role::Auto => detect_role(&argv),
+        r => r,
+    };
+    #[cfg(feature = "bridge")]
     if let Role::Bridge = role {
         let code = bridge::run::cli(bridge_args(&argv));
         std::process::exit(if code == std::process::ExitCode::SUCCESS {
@@ -630,7 +716,6 @@ fn main() {
     let mut cfg_path = PathBuf::from("/root/emaldo-local/config.json");
     let mut rollback_mode = false;
     let mut read_only = false;
-    let mut grid_rewards_ui_cli = false;
     let mut mcu_probe = false;
     let mut mcu_port: Option<String> = None;
     let mut mcu_timeout_ms: Option<u64> = None;
@@ -692,11 +777,13 @@ fn main() {
                     i += 1;
                 }
             }
+            "--help" | "-h" => {
+                eprintln!("{DRIVER_USAGE}");
+                return;
+            }
             "--rollback" => rollback_mode = true,
             // The driver writes by default; this makes a run observe only.
             "--read-only" => read_only = true,
-            // Show the Grid rewards tab in the web UI for this run.
-            "--grid-rewards-ui" => grid_rewards_ui_cli = true,
             "--mcu-probe" => mcu_probe = true,
             "--mcu-send" => {
                 // --mcu-send HEXCMD[:HEXDATA]  e.g. --mcu-send ff11
@@ -918,7 +1005,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: lce [--config PATH] [--rollback] [--grid-rewards-ui]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)
+                    "unknown argument {other:?}\nusage: lce driver [--config PATH] [--read-only] [--rollback] [--help]\n       lce ev start|stop|probe|ac-enable|set-current N\n       lce probe mcu|mcu-reset|can|rs485|prices|solar|switches|state|dump|can-poke|ev [opts]\n       (legacy flags still accepted: --ev-start, --mcu-probe, ...)\n       lce [--config PATH] --mcu-probe [--mcu-port PATH] [--mcu-timeout-ms N]\n       lce probe mcu-reset INDEX|mcu [--mcu-port PATH] [--mcu-timeout-ms N]   (Bmtp 0x000b ResetModule: soft-reset a stuck battery pack by 0-based index (0..=255 -> 01 <idx>, e.g. CAN seat 2 -> index 1) or the housekeeping MCU (00 00); vendor app and lce-driver must be stopped)
        lce probe can-reset CAB SEAT [--can-iface IF]   (non-Bmtp seat power-cycle via CAN type-2 set-battery-status: off 5s / on 7s + re-poll; requires writes_enabled, vendor app + cabinet bridge + lce-driver stopped)\n       lce [--config PATH] --mcu-raw-dump SECS [--mcu-port PATH]\n       lce --can-probe [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --can-poll [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --state-dump [--can-iface IF] [--can-seconds N]\n       lce [--config PATH] --prices-probe\n       lce [--config PATH] --solar-probe\n       lce [--config PATH] --plan-probe SOC\n       lce [--config PATH] --switches-probe\n       lce --write-probe WATTS   (WRITE_PORT/WRITE_SLAVE/WRITE_REG/WRITE_HOLD env; app must be stopped)\n       lce --rs485-probe [--rs485-ports P1,P2] [--rs485-bauds B1,B2] [--rs485-slaves HEX,...] [--rs485-sniff SECS]\n       lce --rs485-read \"[fc:]addr:count[,...]\" [--rs485-ports P1,P2] [--rs485-slaves N]   (reads only, 9600)\n       lce probe dump [--rs485-ports P1,P2] [--rs485-slaves N] [--rs485-read \"...\"] [--can-iface IF] [--can-seconds N]   (family-aware register+CAN snapshot for register mapping; app must be stopped)\n       lce probe can-poke CAB SEAT [--can-iface IF] [--can-seconds N]   (read-only: discovery + 7C 01 to one seat, reports if it answers; app must be stopped)\n       lce --zero-setpoint   (fail-safe: write 0 to the battery setpoint and exit; family-aware HiSolar 0x0FD8 / BST 0xFE1D)\n       lce --ev-probe | --ev-set-current A | --ev-start | --ev-stop   (needs hardware.ev_enabled; app must be stopped)\n       lce [--config PATH] --reset-web-password   (clear the web admin password; service must be stopped)"
                 );
                 std::process::exit(2);
@@ -2458,6 +2545,14 @@ fn main() {
             .expect("spawn mqtt-snapshot thread");
     }
 
+    // [vendor_cloud] seam: opt-in presence leg to the official Emaldo
+    // servers (grid rewards and similar). Both threads idle while
+    // `driver.vendor_cloud.enabled` is false, so the config switch works
+    // without a restart. Reads are answered from state, control writes are
+    // gated behind `commands.control`, destructive vendor commands are
+    // never answered, OTA is only ever acknowledged, never installed.
+    vendor_cloud::start(store.clone(), telem.clone(), ctrl.clone());
+
     // ---- Hardware ----
     let cfg0 = store.get();
     // The sleep controller comes up before the poller: the poller's
@@ -2674,20 +2769,10 @@ fn main() {
     let ocpp_hub = ev_driver::EvHub::start(store.clone(), telem.clone());
     let server = web::WebServer::new(store.clone(), telem.clone(), tls_cfg);
     server.set_ocpp(ocpp_hub);
-    // Grid rewards UI is hidden by default; shown only when explicitly
-    // enabled by config (`gridrewards.ui_enabled`) — NOT by `gridrewards.enabled`,
-    // CLI flag or env (`LCE_GRID_REWARDS_UI=1`). Follows config changes.
-    let grid_rewards_env = std::env::var("LCE_GRID_REWARDS_UI")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let grid_rewards_forced = grid_rewards_ui_cli || grid_rewards_env;
-    let gr_ui_initial = grid_rewards_forced || store.get().gridrewards.ui_enabled;
-    server.set_grid_rewards_ui(gr_ui_initial);
+    // One switch (`vendor_cloud.enabled`) enables both the official Emaldo
+    // cloud leg and Grid rewards; the Grid rewards tab is shown while it is on.
+    // Follows config changes live.
+    server.set_emaldo_enabled(store.get().vendor_cloud.enabled);
     server.set_on_config_change(Arc::new({
         let telem = telem.clone();
         let start_mqtt = start_mqtt.clone();
@@ -2697,7 +2782,7 @@ fn main() {
             telem.add_event("info", "config", "configuration updated");
             if let Some(srv) = server_weak.upgrade() {
                 let cfg = cfg_store.get();
-                srv.set_grid_rewards_ui(grid_rewards_forced || cfg.gridrewards.ui_enabled);
+                srv.set_emaldo_enabled(cfg.vendor_cloud.enabled);
             }
             start_mqtt();
         }
@@ -2784,7 +2869,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bridge"))]
 mod role_tests {
     use super::*;
 
