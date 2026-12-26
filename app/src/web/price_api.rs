@@ -20,19 +20,20 @@ pub fn range_json(
     let prices = &cfg.prices;
     let shown = prices.shown_currency();
     let tariff = &cfg.policy.optimizer.tariff;
+    let offset = prices.tz_offset_now();
     let (slots, missing) = if prices.enabled {
         crate::prices::range(
             dir,
             &prices.area,
             &prices.currency,
-            prices.tz_offset_secs,
+            offset,
             span,
             &mut fetcher,
         )
     } else {
         Default::default()
     };
-    let date_of = |start: i64| crate::timectl::date_string(start, prices.tz_offset_secs);
+    let date_of = |start: i64| crate::timectl::date_string(start, offset);
     let rates = if shown == prices.currency {
         Default::default()
     } else {

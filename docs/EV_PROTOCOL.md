@@ -355,9 +355,10 @@ default (`hardware.ev_enabled`). The read path has run against the real gun
   b-sensor. Auto starts are additionally restricted to `ev_window` (local
   time, `HH:MM-HH:MM`, overnight ranges allowed). Manual starts skip the
   window but not the rest.
-- **Main-fuse protection (`ev_grid_fuse_a`, 0 = off).** The house load plus
-  the EV must never exceed the mains fuse (Sweden is often 16 A; the charger
-  tops out at 16 A anyway). The limiter uses the headroom
+- **Main-fuse protection (`policy.fuse_guard`, `main_fuse_a` 0 = off).** The
+  same main fuse guard as the battery charge guard caps the house load plus
+  the EV (Sweden is often 16 A; the charger tops out at 16 A anyway). The
+  limiter uses the headroom
   `fuse_w − (grid.net_w − ev.charging_w)` (grid import already includes the
   EV's own draw), converts it to amperes, and: in **auto** mode caps the
   tracked current to it; in **manual** mode sets the running current every
@@ -366,22 +367,18 @@ default (`hardware.ev_enabled`). The read path has run against the real gun
   is below the 6 A minimum; and the start gate refuses (and the watchdog
   stops) a session when the house alone is already at the fuse. Requires the
   b-sensor (grid meter) reading.
-- **Safety margin (`ev_fuse_reserve_a`, default 2 A).** The fuse reaction has
-  a lag: the grid meter updates a few seconds apart and the car ramps its
-  current down over a few seconds. A sudden house load that lands in that gap
-  can briefly push the total over the fuse before the next throttle takes
-  effect (seen live: a 12 A fuse transiently hit ~13.8 A/phase). The reserve
-  keeps the EV at `fuse − reserve`, so that transient fits under the fuse.
-  Each amp of margin costs ~0.69 kW of charge speed on 3-phase. 2 A is the
-  default so an ordinary appliance step (kettle/oven, ~2–4 A/phase) fits; a
-  user who knows their fuse (e.g. a slow Swedish smältsäkring, "trög i
-  överströmsområdet") can lower it. 0 turns it off. Note the fuse type: a
+- **Safety margin (`policy.fuse_guard.limit_percent`, default 80 %).** The
+  fuse reaction has a lag: the grid meter updates a few seconds apart and the
+  car ramps its current down over a few seconds. A sudden house load that
+  lands in that gap can briefly push the total over the fuse before the next
+  throttle takes effect (seen live: a 12 A fuse transiently hit ~13.8 A/phase).
+  The one fuse-guard limit keeps the EV at `main_fuse_a × limit_percent`, so
+  that transient fits under the fuse (16 A × 80 % = 12.8 A). Lower the
+  percentage for more margin; 100 % removes it. The fuse type matters: a
   thermal plug fuse tolerates a several-second overload without blowing, so
   the brief transient during a big step is not itself a hazard — the limiter
-  guarantees the *sustained* current stays at `fuse − reserve`. (A future
-  optimisation is to have the battery absorb the transient for those few
-  seconds, but the fuse must stay protected even with an empty or busy
-  battery, so the reserve is the primary mechanism.)
+  guarantees the *sustained* current stays under the chosen share of the fuse.
+  (The optional transient battery assist uses the same guard limit.)
 - **Auto mode** (`ev_auto`): charges with the measured grid surplus, at
   `floor(surplus / (voltage × phases))` amperes clamped to 6–16 A **and capped
   by the fuse headroom**, and stops after two consecutive ticks below the 6 A

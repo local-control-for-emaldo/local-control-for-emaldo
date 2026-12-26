@@ -220,7 +220,7 @@ impl Renderer {
 
     fn run(&self) {
         let cfg = self.cfg.get();
-        apply_display_timezone(&cfg.hardware.display_timezone);
+        apply_timezone(&cfg.hardware.display_timezone);
         if cfg.hardware.display_backend == "spidev" {
             self.run_spidev(&cfg);
             return;
@@ -664,7 +664,7 @@ impl Renderer {
 /// Panel clock timezone: an IANA name ("Europe/Berlin"); "UTC" is the
 /// default and leaves the process timezone untouched. Setting TZ once in
 /// this process is deliberate — log timestamps in local time too.
-fn apply_display_timezone(tz: &str) {
+pub fn apply_timezone(tz: &str) {
     if tz == "UTC" {
         return;
     }

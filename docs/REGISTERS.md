@@ -120,9 +120,10 @@ Writes go through `writeRegister` (single, big-endian value) /
 **Live-verified:** FC03 `0x0FD8 x6` answers on all three
 inverters; the live block read `[0, 3600, 560, 3600, 0, 0]` (max_power,
 mppt_max, charge_V=56.0 V, ?, ?, bat_max=0) confirms the power registers
-are **plain watts**, so the setpoint is written unscaled — `control.power_scale`
-is deprecated and ignored (it used to divide the setpoint by 10, which made a
-"Max charge 10000 W" command charge at 1000 W, issue #20). The wider
+are **plain watts**, so the setpoint is written unscaled. The old
+`control.power_scale` field was removed (it used to divide the setpoint by 10,
+which made a "Max charge 10000 W" command charge at 1000 W, issue #20, and is
+now ignored if present in an old config file). The wider
 span `0x0FD3 x14` does NOT read (0x0FD3 is the write-only AC toggle), so
 the driver's pre-write snapshot covers `0x0FD8 x6` only and skips
 unverifiable registers rather than restoring fabricated zeros. An FC16

@@ -1021,6 +1021,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The one driver timezone setting drives prices, schedule/EV windows,
+    // the panel clock and log timestamps.
+    display::apply_timezone(&store.get().hardware.display_timezone);
 
     if reset_web_password {
         // Forgotten admin password: clear the stored hash so the web UI
@@ -2176,7 +2179,7 @@ fn main() {
                 prices::Refresher {
                     area: c.prices.area.clone(),
                     currency: c.prices.currency.clone(),
-                    offset: (!c.prices.tz_auto).then_some(c.prices.tz_offset_secs),
+                    offset: None,
                     refresh_secs: c.prices.refresh_secs,
                     keep_days: c.paths.price_cache_days,
                     profile_days: c.policy.optimizer.price_profile_days,
@@ -2590,7 +2593,7 @@ fn main() {
             prices::Refresher {
                 area: cfg0.prices.area.clone(),
                 currency: cfg0.prices.currency.clone(),
-                offset: (!cfg0.prices.tz_auto).then_some(cfg0.prices.tz_offset_secs),
+                offset: None,
                 refresh_secs: cfg0.prices.refresh_secs,
                 keep_days: cfg0.paths.price_cache_days,
                 profile_days: cfg0.policy.optimizer.price_profile_days,
@@ -2780,8 +2783,9 @@ fn main() {
         let cfg_store = store.clone();
         move || {
             telem.add_event("info", "config", "configuration updated");
+            let cfg = cfg_store.get();
+            display::apply_timezone(&cfg.hardware.display_timezone);
             if let Some(srv) = server_weak.upgrade() {
-                let cfg = cfg_store.get();
                 srv.set_emaldo_enabled(cfg.vendor_cloud.enabled);
             }
             start_mqtt();

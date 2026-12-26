@@ -87,13 +87,14 @@ gun since: there was no car at the charger during the live tests of
   is still waking (`ev.session == "waking"`).
 - After the window the meter's reading carries the car;
   a plugged-in but full/unplugged car reserves nothing.
-- The fixed `ev_fuse_reserve_a` (default 2 A) remains as before.
+- The main fuse guard's `limit_percent` (default 80 %) remains the fixed
+  margin below the main fuse.
 
 To confirm on the first real EV session: the battery charge should give up
 room only while the car ramps (not for a full car), and no phase should
 exceed the fuse limit as the car starts. Failing that, set
-`ev_ramp_reserve_secs: 0` to disable the window and fall back to the fixed
-reserve.
+`ev_ramp_reserve_secs: 0` to disable the window and fall back to the fuse
+guard's percentage margin.
 
 ## 6. Inverter Modbus writes are serial across the three inverters
 

@@ -632,16 +632,14 @@ pub fn dual_charger_warning(cfg: &crate::config::Config) -> Option<String> {
     };
     let ocpp_max = oc.max_current_a;
     let sum = gun_max + ocpp_max;
-    let gun_fuse = hw.ev_grid_fuse_a;
-    let sys_fuse = cfg.policy.fuse_guard.main_fuse_a;
-    if gun_fuse == 0 && sys_fuse == 0 {
+    let fuse = cfg.policy.fuse_guard.main_fuse_a;
+    if fuse == 0 {
         return Some(
             "Both chargers may run at the same time, but no household main fuse is set. \
-             Set your main fuse (A) in EV charger settings so both chargers are limited safely."
+             Set your main fuse (A) under Base information → Battery and planner → Main fuse guard so both chargers are limited safely."
                 .into(),
         );
     }
-    let fuse = if gun_fuse > 0 { gun_fuse } else { sys_fuse };
     if fuse < sum {
         return Some(format!(
             "Both chargers may draw up to {sum} A per phase together (built-in {gun_max} A + OCPP {ocpp_max} A), \
@@ -1752,8 +1750,7 @@ mod tests {
         // Larger household fuse (40 A): no warning.
         cfg.policy.fuse_guard.main_fuse_a = 40;
         assert_eq!(dual_charger_warning(&cfg), None);
-        // Explicitly unset both fuses: warns about missing fuse limit.
-        cfg.hardware.ev_grid_fuse_a = 0;
+        // Explicitly unset the fuse: warns about missing fuse limit.
         cfg.policy.fuse_guard.main_fuse_a = 0;
         let w = dual_charger_warning(&cfg).expect("unset fuse warns");
         assert!(w.contains("no household main fuse is set"), "{w}");

@@ -38,7 +38,7 @@ pub const IDLE: u8 = 0x00;
 
 /// UNIX time of the local midnight that owns today's 96 slots. The module's
 /// table is day-indexed in *its* local time, which is the SoC's timezone (the
-/// same one `config.json`'s `prices.tz_offset_secs` describes).
+/// same one `hardware.display_timezone` describes).
 pub fn day_start_unix(now: i64) -> i64 {
     unsafe {
         let t = now as libc::time_t;

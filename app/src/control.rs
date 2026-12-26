@@ -1334,7 +1334,6 @@ impl Controller {
         phases: i32,
     ) -> Result<(i32, Option<String>), String> {
         use crate::regs::hs_control::BAT_MAX_POWER;
-        let cfg = self.cfg.get();
         let limits = self.cfg.limits();
         // Family-aware setpoint register: hardcoding HiSolar 0x0FD8 here
         // refused every BST 0xFE1D setpoint as "locked by the hard limits".
@@ -1343,13 +1342,8 @@ impl Controller {
         } else {
             "hisolar"
         });
-        // Register units -> whole-bank watts.
-        let scale = cfg.control.power_scale.max(1);
-        let per_unit = if req.system_watts {
-            scale
-        } else {
-            scale.saturating_mul(phases)
-        };
+        // Register values are plain watts (system-wide or per phase).
+        let per_unit = if req.system_watts { 1 } else { phases };
         match req.register {
             r if r == max_power_reg => {
                 let soc = crate::hardlimits::usable_soc(

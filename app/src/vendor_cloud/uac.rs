@@ -105,14 +105,14 @@ fn save_state(state_dir: &Path, s: &UacState) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
-pub fn has_credentials(state_dir: &Path, seed_refresh_token: &str) -> bool {
-    !seed_refresh_token.trim().is_empty() || !load_state(state_dir).refresh_token.trim().is_empty()
+pub fn has_credentials(state_dir: &Path) -> bool {
+    !load_state(state_dir).refresh_token.trim().is_empty()
 }
 
-pub fn status(state_dir: &Path, seed_refresh_token: &str) -> UacStatus {
+pub fn status(state_dir: &Path) -> UacStatus {
     let st = load_state(state_dir);
     UacStatus {
-        connected: has_credentials(state_dir, seed_refresh_token),
+        connected: has_credentials(state_dir),
         email: st.email,
         expires_at: st.expires_at,
     }
@@ -391,21 +391,13 @@ fn request_plan(access_token: &str, ident: &Identity) -> Result<Value, String> {
 
 /// Fetch the current Emaldo cloud plan, refresh the UAC token as needed, and
 /// record it for the selectable "Emaldo cloud" planner. Returns whether the
-/// recorded plan content changed. The refresh token is seeded once by the
-/// operator (state file or `vendor_cloud.plan_refresh_token`) and rotated
-/// tokens are saved back to the 0600 state file.
-pub fn refresh_plan(
-    state_dir: &Path,
-    ident: &Identity,
-    seed_refresh_token: &str,
-    now: u64,
-) -> Result<bool, String> {
+/// recorded plan content changed. The refresh token comes only from the 0600
+/// state file written by the one-time web sign-in; rotated tokens are saved
+/// back there.
+pub fn refresh_plan(state_dir: &Path, ident: &Identity, now: u64) -> Result<bool, String> {
     let mut state = load_state(state_dir);
-    if state.refresh_token.is_empty() && !seed_refresh_token.trim().is_empty() {
-        state.refresh_token = seed_refresh_token.trim().to_string();
-    }
     if state.refresh_token.is_empty() {
-        return Err("no UAC refresh token seeded".into());
+        return Err("no UAC account connected".into());
     }
     let need_refresh = state.access_token.is_empty()
         || state.expires_at <= now.saturating_add(120)

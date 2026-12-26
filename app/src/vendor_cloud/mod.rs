@@ -230,17 +230,12 @@ pub struct VendorCloudConfig {
     pub metrics_secs: u64,
     /// Auto-fetch the vendor's charge/discharge plan through the app's
     /// user-auth UAC OAuth2 path (gm=6 + JWE; issue #62) and record it for
-    /// the selectable "Emaldo cloud" planner. Off by default: needs a UAC
-    /// refresh token seeded once (config `plan_refresh_token` or the 0600
-    /// `<state_dir>/vendor_cloud_uac.json`). Rotated refresh tokens are
-    /// persisted back to the state file, never the config.
+    /// the selectable "Emaldo cloud" planner. Needs the UAC account connected
+    /// once from the web UI; the OAuth refresh token lives only in the 0600
+    /// `<state_dir>/vendor_cloud_uac.json` state file.
     pub plan_fetch: bool,
     /// Plan polling cadence (clamped 300..86400 s; default 1 h).
     pub plan_refresh_secs: u64,
-    /// Optional one-time bootstrap UAC refresh token (masked in the settings
-    /// API). After the first refresh the rotated token lives in the state
-    /// file; an existing state file wins over this value.
-    pub plan_refresh_token: String,
     /// Vendor command policy (see vendor_cloud/commands.rs).
     #[serde(default)]
     pub commands: CommandsConfig,
@@ -291,7 +286,6 @@ impl Default for VendorCloudConfig {
             metrics_secs: 300,
             plan_fetch: false,
             plan_refresh_secs: 3600,
-            plan_refresh_token: String::new(),
             commands: CommandsConfig::default(),
         }
     }
@@ -1852,7 +1846,7 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                     dev.device_id = s.dev_id.clone();
                 }
             }
-            match uac::refresh_plan(&state_dir, &dev, &cfg.plan_refresh_token, unix_s()) {
+            match uac::refresh_plan(&state_dir, &dev, unix_s()) {
                 Ok(changed) => {
                     plan_err_logged = false;
                     if changed || !plan_ok_logged {
@@ -1978,7 +1972,6 @@ mod tests {
         assert_eq!(cfg.vendor_cloud.metrics_secs, 300);
         assert!(!cfg.vendor_cloud.plan_fetch);
         assert_eq!(cfg.vendor_cloud.plan_refresh_secs, 3600);
-        assert!(cfg.vendor_cloud.plan_refresh_token.is_empty());
     }
 
     #[test]
@@ -2471,16 +2464,13 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         cfg.vendor_cloud.enabled = true;
         cfg.vendor_cloud.cloud_token = "secret-jwt".into();
-        cfg.vendor_cloud.plan_refresh_token = "secret-refresh".into();
         let m = crate::config::Store::masked(&cfg);
         assert_eq!(m.vendor_cloud.cloud_token, "********");
-        assert_eq!(m.vendor_cloud.plan_refresh_token, "********");
         // And a mask travels through serde unchanged (the PUT path compares
         // against the exact mask string to restore the stored secret).
         let round: crate::config::Config =
             serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
         assert_eq!(round.vendor_cloud.cloud_token, "********");
-        assert_eq!(round.vendor_cloud.plan_refresh_token, "********");
     }
 
     /// End-to-end against a fake local relay: the leg resumes the session

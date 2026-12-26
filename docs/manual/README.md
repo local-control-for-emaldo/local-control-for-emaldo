@@ -379,7 +379,10 @@ reserve and the limits, and never discharges into a charging car.
 
 The settings you are likely to touch:
 
-- **Prices** — market area (e.g. `SE4` for southern Sweden) and currency.
+- **Prices** — market area (e.g. `SE4` for southern Sweden), currency, and
+  the one **Time zone** (IANA name, e.g. `Europe/Berlin`; `UTC` by default)
+  used for prices, the schedule and EV windows, the plan, the panel clock and
+  logs.
 - **PV array** — location and panel strings, feeding the solar forecast
   the optimizer plans with.
   - *Find address → set lat/long* looks the coordinates up from an address
@@ -428,12 +431,14 @@ The settings you are likely to touch:
   charger (RS485 gun)** or **External car charger (OCPP 1.6J)** is ticked in
   **Base information → General**. The **EV charging** tab shows live status,
   Start/Stop, current, and **Charge now (N h)** for each enabled charger; the
-  **EV charger** tab holds the household fuse limit, charge modes (Manual,
-  PV excess, or scheduled/cheapest hours), min/max current, phases, and
-  night-window/price rules. If both chargers are enabled, **Allow both
-  chargers at once** (off by default) lets them run simultaneously; a warning
-  appears if your household fuse is unset or smaller than their combined
-  maximum current. See `docs/EV_CHARGER.md` for the OCPP wallbox details.
+  **EV charger** tab holds the charge modes (Manual, PV excess, or
+  scheduled/cheapest hours), min/max current, phases, and night-window/price
+  rules. Both the built-in gun and an external OCPP charger are capped by the
+  one **Main fuse guard** under **Base information → Battery and planner**
+  (its fuse rating and percentage limit also protect battery charging). If
+  both chargers are enabled, **Allow both chargers at once** (off by default)
+  lets them run simultaneously; a warning appears if the household fuse is
+  unset or smaller than their combined maximum current. See `docs/EV_CHARGER.md` for the OCPP wallbox details.
 - **MQTT / Home Assistant** — broker address and credentials (§9).
 - **Emaldo cloud, official app and Grid rewards** — one switch under
   **Base information → Integrations**. Off by default. To turn it on, enter

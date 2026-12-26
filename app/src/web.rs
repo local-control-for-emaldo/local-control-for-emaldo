@@ -1616,8 +1616,7 @@ impl WebServer {
 
     fn emaldo_status_json(&self) -> serde_json::Value {
         let cfg = self.cfg.get();
-        let st =
-            crate::vendor_cloud::uac::status(&self.cfg.dir(), &cfg.vendor_cloud.plan_refresh_token);
+        let st = crate::vendor_cloud::uac::status(&self.cfg.dir());
         serde_json::json!({
             "enabled": cfg.vendor_cloud.enabled,
             "connected": st.connected,
@@ -1631,10 +1630,7 @@ impl WebServer {
     fn apply_emaldo_switch(&self, on: bool) -> Result<serde_json::Value, (u16, String)> {
         let mut cfg = self.cfg.get();
         if on {
-            if !crate::vendor_cloud::uac::has_credentials(
-                &self.cfg.dir(),
-                &cfg.vendor_cloud.plan_refresh_token,
-            ) {
+            if !crate::vendor_cloud::uac::has_credentials(&self.cfg.dir()) {
                 return Err((
                     400,
                     "Enter your Emaldo email and password to connect the account first.".into(),
@@ -1957,10 +1953,7 @@ impl WebServer {
         // token is kept on the device).
         if in_cfg.vendor_cloud.enabled
             && !self.cfg.get().vendor_cloud.enabled
-            && !crate::vendor_cloud::uac::has_credentials(
-                &self.cfg.dir(),
-                &in_cfg.vendor_cloud.plan_refresh_token,
-            )
+            && !crate::vendor_cloud::uac::has_credentials(&self.cfg.dir())
         {
             let _ = respond_json(
                 stream,

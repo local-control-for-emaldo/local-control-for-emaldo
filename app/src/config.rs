@@ -283,25 +283,11 @@ pub struct HardwareConfig {
     pub ev_phases: u32,
     #[serde(default)]
     pub ev_max_grid_import_w: u32,
-    /// Main-fuse current (A per phase). House load **plus** EV must never
-    /// exceed this: the EV current is continuously capped to the headroom so
-    /// the mains fuse does not trip. 0 disables the limiter. Sweden is often
-    /// 16 A; the charger itself tops out at 16 A.
-    #[serde(default)]
-    pub ev_grid_fuse_a: u32,
-    /// Safety margin (A per phase) kept below the main fuse. The EV is limited
-    /// to `fuse − reserve`, so a sudden house load that lands between grid
-    /// meter updates (and while the car is still ramping its current down)
-    /// stays under the fuse instead of briefly overshooting it. Default 2 A;
-    /// users with a known fuse type (e.g. a slow Swedish smältsäkring) may
-    /// lower it. 0 = no margin.
-    #[serde(default = "default_ev_fuse_reserve")]
-    pub ev_fuse_reserve_a: u32,
     /// Seconds the fuse guard holds back the unmet part of the car's target
     /// current after a start or a raised target, so the battery charge does
     /// not run into a car that is still ramping up. After the window the
     /// meter's own reading holds the car. Default 45 s; 0 disables the
-    /// window (the fixed `ev_fuse_reserve_a` margin still applies).
+    /// window (the main fuse guard's `limit_percent` margin still applies).
     #[serde(default = "default_ev_ramp_reserve_secs")]
     pub ev_ramp_reserve_secs: u32,
     #[serde(default)]
@@ -375,17 +361,6 @@ pub struct HardwareConfig {
     /// earlier renderer only go away when something clears them.
     #[serde(default)]
     pub display_clear_on_start: bool,
-    /// Legacy knob, now off by default (0 = off). The forced full-inversion
-    /// black flash it used to enable was the *cause* of the black-bar
-    /// desync: the vendor fbtft driver submits a full-display update per
-    /// fsync and gives up on the BUSY line after a hardcoded 2 s, while
-    /// UC8276 full-refresh waveforms run 2–4 s — the controller ignores
-    /// commands while busy, so the framebuffer and the panel desynced
-    /// (365 `busy signal timeout` dmesg lines while it was on, zero during
-    /// diff-only operation). Kept for config compatibility only; the flash
-    /// path has been removed from the display code.
-    #[serde(default = "default_display_flash_every")]
-    pub display_flash_every: u32,
     /// Panel transport: "fb" (default) drives /dev/fb0 through the kernel's
     /// vendor fb_uc8276 driver (mmap + fsync); "spidev" takes over spi3.0
     /// with our userspace UC8276 driver (app/src/panel.rs) — unbinds the
@@ -445,10 +420,6 @@ fn default_display_backend() -> String {
 
 fn default_display_full_every() -> u64 {
     900
-}
-
-fn default_display_flash_every() -> u32 {
-    0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -543,16 +514,10 @@ pub struct PolicyConfig {
     /// Discharge power limit in watts (0 = no policy limit).
     #[serde(default)]
     pub discharge_limit_w: i32,
-    /// Main-fuse current (A per phase) used by the EV transient assist: when the
-    /// car is charging and grid import would exceed `fuse_limit_a −
-    /// fuse_margin_a`, the battery briefly discharges the shortfall so the house
-    /// stays under the fuse while the EV current ramps down. 0 = no assist.
-    #[serde(default)]
-    pub fuse_limit_a: f64,
-    /// Safety margin (A per phase) kept below `fuse_limit_a` for the assist.
-    #[serde(default = "default_fuse_margin")]
-    pub fuse_margin_a: f64,
-    /// Enable the EV transient battery assist (see `fuse_limit_a`).
+    /// Enable the EV transient battery assist: when the car is charging and
+    /// grid import would exceed the main fuse guard's limit (`fuse_guard`),
+    /// the battery briefly discharges the shortfall so the house stays under
+    /// the fuse while the EV current ramps down.
     #[serde(default)]
     pub ev_fuse_assist: bool,
     /// Anti-reflux: cap battery discharge when grid export would exceed
@@ -1239,8 +1204,6 @@ pub struct OptimizerConfig {
     /// display SOC, MCU 0x102E), so a 100% target is practically
     /// unreachable and only buys a phantom top-up — default 95.
     pub max_soc_percent: f64,
-    /// Prefer using PV surplus to charge before grid.
-    pub prefer_solar: bool,
     /// Housekeeping bleed of the power electronics (W the battery loses at
     /// setpoint 0). 0 = measure it live (EMA of -battery power at setpoint
     /// 0, shown as policy.self_consumption_w); >0 = fixed override. The
@@ -1368,7 +1331,6 @@ impl Default for OptimizerConfig {
             round_trip_eff: 0.90,
             reserve_margin_percent: 0.0,
             max_soc_percent: 95.0,
-            prefer_solar: true,
             self_consumption_w: 0.0,
             full_charge_interval_days: default_full_charge_interval(),
             full_charge_last: 0,
@@ -1414,11 +1376,6 @@ pub struct ControlConfig {
     /// the serde default stays false for the bridge's own `Default`).
     #[serde(default)]
     pub writes_enabled: bool,
-    /// DEPRECATED and ignored: `0x0FD8` holds plain signed watts (live
-    /// verified), so a setpoint is never divided. Kept only so configs that
-    /// still carry the field (from the old 10 W/unit bench model) parse.
-    #[serde(default = "default_power_scale")]
-    pub power_scale: i32,
     /// Minimum interval between writes to the same register.
     #[serde(default = "default_min_write_ms")]
     pub min_write_interval_ms: u64,
@@ -1493,9 +1450,6 @@ fn default_marker_low() -> u8 {
 fn default_override_default() -> u8 {
     0x80
 }
-fn default_power_scale() -> i32 {
-    1
-}
 fn default_min_write_ms() -> u64 {
     5000
 }
@@ -1525,8 +1479,6 @@ impl Default for PolicyConfig {
             absolute_min_percent: default_absolute_min(),
             charge_limit_w: 0,
             discharge_limit_w: 0,
-            fuse_limit_a: 0.0,
-            fuse_margin_a: default_fuse_margin(),
             ev_fuse_assist: false,
             grid_limit_w: 0,
             override_slots: Vec::new(),
@@ -1555,7 +1507,6 @@ impl Default for ControlConfig {
         ControlConfig {
             // The driver's default; the bridge constructor sets `false`.
             writes_enabled: true,
-            power_scale: default_power_scale(),
             min_write_interval_ms: default_min_write_ms(),
             max_writes_per_minute: default_max_writes(),
             fast_verify_secs: default_fast_verify_secs(),
@@ -1617,13 +1568,6 @@ pub struct PricesConfig {
     /// area. Display only; `currency` above is what the planner calculates in.
     #[serde(default)]
     pub display_currency: String,
-    /// Local UTC offset in seconds used to key delivery days (+3600 = CET/WET+1).
-    /// Only used with `tz_auto` off.
-    pub tz_offset_secs: i64,
-    /// Follow the system time zone, summer time included (the same clock the
-    /// schedule's quarter-hours use) instead of the fixed `tz_offset_secs`.
-    #[serde(default = "default_true")]
-    pub tz_auto: bool,
     /// Background refresh interval (seconds); day-ahead changes once a day.
     pub refresh_secs: u64,
     /// Price forecast for the quarters the day-ahead auction has not
@@ -1649,14 +1593,10 @@ impl PricesConfig {
         }
     }
 
-    /// The local UTC offset now: the system's (summer time included) unless
-    /// `tz_auto` is off.
+    /// The local UTC offset now (summer time included), from the process time
+    /// zone set to `hardware.display_timezone` — the single timezone setting.
     pub fn tz_offset_now(&self) -> i64 {
-        if self.tz_auto {
-            crate::timectl::local_offset_secs(crate::timectl::now_unix())
-        } else {
-            self.tz_offset_secs
-        }
+        crate::timectl::local_offset_secs(crate::timectl::now_unix())
     }
 }
 
@@ -1667,8 +1607,6 @@ impl Default for PricesConfig {
             area: "SE4".into(),
             currency: "EUR".into(),
             display_currency: String::new(),
-            tz_offset_secs: 3600,
-            tz_auto: true,
             refresh_secs: 6 * 3600,
             forecast: String::new(),
         }
@@ -2008,9 +1946,6 @@ fn default_meter_baud() -> u32 {
 fn default_meter_slave() -> u8 {
     1
 }
-fn default_fuse_margin() -> f64 {
-    1.0
-}
 fn default_meter_interval() -> u64 {
     2
 }
@@ -2031,9 +1966,6 @@ fn default_ev_voltage() -> u32 {
 }
 fn default_ev_phases() -> u32 {
     1
-}
-fn default_ev_fuse_reserve() -> u32 {
-    2
 }
 fn default_ev_ramp_reserve_secs() -> u32 {
     45
@@ -2311,8 +2243,6 @@ impl Default for HardwareConfig {
             ev_voltage_v: default_ev_voltage(),
             ev_phases: default_ev_phases(),
             ev_max_grid_import_w: 0,
-            ev_grid_fuse_a: 0,
-            ev_fuse_reserve_a: default_ev_fuse_reserve(),
             ev_ramp_reserve_secs: default_ev_ramp_reserve_secs(),
             ev_window: String::new(),
             ev_require_inverters: default_ev_require_inverters(),
@@ -2332,7 +2262,6 @@ impl Default for HardwareConfig {
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
             display_clear_on_start: true,
-            display_flash_every: 0,
             display_backend: default_display_backend(),
             display_full_every: default_display_full_every(),
             display_ups_installed: false,
@@ -3325,9 +3254,6 @@ impl Store {
         if !m.vendor_cloud.cloud_token.is_empty() {
             m.vendor_cloud.cloud_token = "********".into();
         }
-        if !m.vendor_cloud.plan_refresh_token.is_empty() {
-            m.vendor_cloud.plan_refresh_token = "********".into();
-        }
         m.admin.password_hash = String::new();
         m.admin.password_salt = String::new();
         m
@@ -3352,9 +3278,6 @@ impl Store {
         // [vendor_cloud] seam
         if cfg.vendor_cloud.cloud_token == "********" {
             cfg.vendor_cloud.cloud_token = cur.vendor_cloud.cloud_token.clone();
-        }
-        if cfg.vendor_cloud.plan_refresh_token == "********" {
-            cfg.vendor_cloud.plan_refresh_token = cur.vendor_cloud.plan_refresh_token.clone();
         }
         cfg.admin = cur.admin.clone(); // never via API
     }
@@ -3577,18 +3500,10 @@ mod shared_doc_tests {
     }
 
     #[test]
-    fn tz_offset_now_honours_the_follow_system_zone_switch() {
+    fn tz_offset_now_follows_the_process_time_zone() {
         let saved = crate::timectl::tests::saved_tz();
         let _g = crate::timectl::tests::TZ_LOCK.lock().unwrap();
-        let mut p = PricesConfig {
-            tz_offset_secs: 7200,
-            ..Default::default()
-        };
-        // tz_auto off: the configured fixed offset, whatever the system zone.
-        p.tz_auto = false;
-        assert_eq!(p.tz_offset_now(), 7200);
-        // tz_auto on: the system's offset, so it follows summer time too.
-        p.tz_auto = true;
+        let p = PricesConfig::default();
         crate::timectl::tests::set_tz(Some("UTC"));
         assert_eq!(p.tz_offset_now(), 0);
         crate::timectl::tests::set_tz(Some("Europe/Stockholm"));

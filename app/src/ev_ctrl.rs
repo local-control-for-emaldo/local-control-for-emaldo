@@ -161,16 +161,21 @@ pub fn watts_per_amp(hw: &crate::config::HardwareConfig) -> f64 {
 /// minus the EV's own draw; the EV may draw up to the rest of the fuse budget.
 /// The result is capped at `fuse − reserve` and the charger maximum. Returns
 /// `None` when no fuse limit is configured.
-pub fn fuse_headroom_amps(hw: &crate::config::HardwareConfig, st: &telemetry::State) -> Option<u8> {
-    if hw.ev_grid_fuse_a == 0 {
+pub fn fuse_headroom_amps(
+    fuse: &crate::config::FuseGuardConfig,
+    hw: &crate::config::HardwareConfig,
+    st: &telemetry::State,
+) -> Option<u8> {
+    if fuse.main_fuse_a == 0 {
         return None;
     }
-    // Keep a safety margin below the fuse so a sudden house load that lands
-    // between meter updates (while the car is still ramping down) does not
-    // push the total over the fuse. The EV is capped at `fuse − reserve`.
-    let usable = hw.ev_grid_fuse_a.saturating_sub(hw.ev_fuse_reserve_a);
-    let cap = usable.min(ev::MAX_CURRENT_A as u32) as f64;
-    let fuse_w = usable as f64 * watts_per_amp(hw);
+    // One main-fuse guard for battery charging and both chargers: the usable
+    // current is the configured share (`limit_percent`) of the main fuse.
+    let usable = fuse.limit_a().min(ev::MAX_CURRENT_A as f64);
+    if usable <= 0.0 {
+        return Some(0);
+    }
+    let fuse_w = usable * watts_per_amp(hw);
     // The household load is total consumption minus the EV's own draw. Use the
     // derived `load` (PV + grid − battery), NOT `grid − ev`: when the battery
     // discharges, grid import drops below the EV's draw and `grid − ev` goes
@@ -198,7 +203,7 @@ pub fn fuse_headroom_amps(hw: &crate::config::HardwareConfig, st: &telemetry::St
         return Some(0);
     }
     let amps = (headroom_w / watts_per_amp(hw)).floor();
-    Some(amps.clamp(0.0, cap) as u8)
+    Some(amps.clamp(0.0, usable) as u8)
 }
 
 /// The user's absolute current cap (`ev_max_current_a`, 0 = no cap), never
@@ -210,8 +215,12 @@ fn user_cap_amps(hw: &crate::config::HardwareConfig) -> Option<u8> {
 
 /// Everything that limits the car's current: the fuse headroom and the user's
 /// cap. `None` when neither applies.
-pub fn amps_ceiling(hw: &crate::config::HardwareConfig, st: &telemetry::State) -> Option<u8> {
-    match (fuse_headroom_amps(hw, st), user_cap_amps(hw)) {
+pub fn amps_ceiling(
+    fuse: &crate::config::FuseGuardConfig,
+    hw: &crate::config::HardwareConfig,
+    st: &telemetry::State,
+) -> Option<u8> {
+    match (fuse_headroom_amps(fuse, hw, st), user_cap_amps(hw)) {
         (Some(head), Some(cap)) => Some(head.min(cap)),
         (head, cap) => head.or(cap),
     }
@@ -220,14 +229,18 @@ pub fn amps_ceiling(hw: &crate::config::HardwareConfig, st: &telemetry::State) -
 /// Auto-mode current: charge from PV/grid surplus, then cap to the fuse
 /// headroom so house + EV never exceeds the main fuse. If the house alone is
 /// already near the fuse, this returns 0 (the caller stops the session).
-pub fn desired_amps(hw: &crate::config::HardwareConfig, st: &telemetry::State) -> u8 {
+pub fn desired_amps(
+    fuse: &crate::config::FuseGuardConfig,
+    hw: &crate::config::HardwareConfig,
+    st: &telemetry::State,
+) -> u8 {
     let surplus = -st.grid.net_w;
     let from_surplus = if surplus <= 0.0 {
         0
     } else {
         ((surplus / watts_per_amp(hw)).floor() as u8).min(ev::MAX_CURRENT_A)
     };
-    match amps_ceiling(hw, st) {
+    match amps_ceiling(fuse, hw, st) {
         Some(head) => from_surplus.min(head),
         None => from_surplus,
     }
@@ -278,6 +291,7 @@ fn inverters_healthy(st: &telemetry::State, expected: usize) -> bool {
 }
 
 fn gate(
+    fuse: &crate::config::FuseGuardConfig,
     hw: &crate::config::HardwareConfig,
     tz_offset_secs: i32,
     st: &telemetry::State,
@@ -310,7 +324,7 @@ fn gate(
     // draw) is already at or over the fuse, no EV current is safe — refuse to
     // start and stop an active session. Use the derived `load`, not
     // `grid − ev` (the battery discharge makes grid < ev otherwise).
-    if hw.ev_grid_fuse_a > 0 {
+    if fuse.main_fuse_a > 0 {
         if !st.meter.available {
             return Err("no grid meter reading".into());
         }
@@ -320,11 +334,12 @@ fn gate(
             st.grid.net_w
         };
         let house_w = total - st.ev.charging_w;
-        let fuse_w = hw.ev_grid_fuse_a as f64 * watts_per_amp(hw);
+        let limit_a = fuse.limit_a();
+        let fuse_w = limit_a * watts_per_amp(hw);
         if house_w >= fuse_w {
             return Err(format!(
-                "house load {:.0} W already at the {} A fuse ({:.0} W)",
-                house_w, hw.ev_grid_fuse_a, fuse_w
+                "house load {:.0} W already at the {:.1} A fuse limit ({:.0} W)",
+                house_w, limit_a, fuse_w
             ));
         }
     }
@@ -375,6 +390,10 @@ impl Ctx {
         self.cfg.get().hardware.clone()
     }
 
+    fn fuse(&self) -> crate::config::FuseGuardConfig {
+        self.cfg.get().policy.fuse_guard
+    }
+
     fn tz(&self) -> i32 {
         self.cfg.get().prices.tz_offset_now() as i32
     }
@@ -417,7 +436,9 @@ impl Ctx {
             .as_ref()
             .and_then(|g| g.power_w())
             .unwrap_or(0.0);
-        let hw = self.cfg.get().hardware.clone();
+        let app_cfg = self.cfg.get();
+        let hw = app_cfg.hardware.clone();
+        let fuse = app_cfg.policy.fuse_guard;
         self.telem.update(|st| {
             let id = reading.identity.clone().unwrap_or_default();
             let status = reading.status.clone().unwrap_or_default();
@@ -488,7 +509,7 @@ impl Ctx {
                 // Surface the main-fuse headroom in every mode so the operator
                 // (and the UI) can see how much the fuse allows right now, not
                 // just in auto mode via `desired_current_a`.
-                st.ev.fuse_headroom_a = fuse_headroom_amps(&hw, st).unwrap_or(0);
+                st.ev.fuse_headroom_a = fuse_headroom_amps(&fuse, &hw, st).unwrap_or(0);
             }
         });
     }
@@ -625,6 +646,7 @@ fn handle_command(
     source: &str,
 ) -> Result<String, String> {
     let hw = ctx.hw();
+    let fuse = ctx.fuse();
     if !hw.ev_enabled {
         return Err("ev disabled (hardware.ev_enabled is false)".into());
     }
@@ -696,7 +718,7 @@ fn handle_command(
                         s.deadline =
                             Some(telemetry::now_unix() + u64::from(hw.ev_charge_now_hours) * 3600);
                     }
-                    let send_amps = match amps_ceiling(&hw, &st) {
+                    let send_amps = match amps_ceiling(&fuse, &hw, &st) {
                         Some(head) => amps.min(head).max(min_amps(&hw)),
                         None => amps,
                     };
@@ -719,7 +741,7 @@ fn handle_command(
                 }
             }
             if let Err(reason) = check_other_charger(&hw, &st)
-                .and_then(|_| gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false))
+                .and_then(|_| gate(&fuse, &hw, ctx.tz(), &st, ctx.vendor_app(), false))
             {
                 // Inverters asleep is expected: the gun is powered from the
                 // inverter rail and starting EV should wake it. Register the
@@ -764,15 +786,20 @@ fn handle_command(
 
 /// Decide, for the configured mode, whether to charge right now and at what
 /// current (already fuse-capped). `manual` never auto-charges.
-fn auto_target(hw: &crate::config::HardwareConfig, tz: i32, st: &telemetry::State) -> (bool, u8) {
+fn auto_target(
+    fuse: &crate::config::FuseGuardConfig,
+    hw: &crate::config::HardwareConfig,
+    tz: i32,
+    st: &telemetry::State,
+) -> (bool, u8) {
     let floor = min_amps(hw);
     // Fuse headroom and the user's absolute current cap, whichever is lower.
-    let cap = amps_ceiling(hw, st).unwrap_or(ev::MAX_CURRENT_A);
+    let cap = amps_ceiling(fuse, hw, st).unwrap_or(ev::MAX_CURRENT_A);
     match hw.ev_charge_mode.as_str() {
         "pv_excess" => {
             // Only PV surplus; never import for the car. The surplus-based
             // desired current already returns 0 when importing.
-            let amps = desired_amps(hw, st).min(cap);
+            let amps = desired_amps(fuse, hw, st).min(cap);
             (amps >= floor, amps)
         }
         "cheapest" => {
@@ -845,12 +872,13 @@ fn auto_step(
     mode: &str,
 ) -> Option<String> {
     let hw = ctx.hw();
+    let fuse = ctx.fuse();
     if mode == "manual" {
         return None;
     }
     match session.as_mut() {
         Some(s) if s.phase == Phase::Charging && !s.manual => {
-            if let Err(reason) = gate(&hw, ctx.tz(), st, ctx.vendor_app(), true) {
+            if let Err(reason) = gate(&fuse, &hw, ctx.tz(), st, ctx.vendor_app(), true) {
                 let sent = ctx.send_stop(&hw);
                 journal_send(ctx, "ev_gun_stop", 0, "policy", &sent, &reason);
                 s.phase = Phase::Stopping;
@@ -894,7 +922,7 @@ fn auto_step(
                 return None;
             }
             if let Err(reason) = check_other_charger(&hw, st)
-                .and_then(|_| gate(&hw, ctx.tz(), st, ctx.vendor_app(), true))
+                .and_then(|_| gate(&fuse, &hw, ctx.tz(), st, ctx.vendor_app(), true))
             {
                 return Some(reason);
             }
@@ -935,6 +963,7 @@ fn watchdog_stop(ctx: &Ctx, session: &mut Session, reason: &str, source: &str) -
 
 fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     let hw = ctx.hw();
+    let fuse = ctx.fuse();
     let reading = ev::read_once(
         &hw.ev_port,
         hw.ev_baud,
@@ -942,11 +971,11 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
     );
     let st = ctx.telem.current();
     let mode = hw.ev_charge_mode.clone();
-    let (auto_charge, auto_amps) = auto_target(&hw, ctx.tz(), &st);
+    let (auto_charge, auto_amps) = auto_target(&fuse, &hw, ctx.tz(), &st);
     // `desired` is what the UI shows as the target the policy wants. In auto
     // modes it is the mode's current; in manual it is the surplus view.
     let desired = if mode == "manual" {
-        desired_amps(&hw, &st)
+        desired_amps(&fuse, &hw, &st)
     } else if auto_charge {
         auto_amps
     } else {
@@ -1027,8 +1056,10 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                     s.phase = Phase::Stopping;
                     s.target_amps = 0;
                     blocked = Some("gave up waiting for inverters to power the EV gun".to_string());
-                } else if settled && gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok() {
-                    let start_amps = match amps_ceiling(&hw, &st) {
+                } else if settled
+                    && gate(&fuse, &hw, ctx.tz(), &st, ctx.vendor_app(), false).is_ok()
+                {
+                    let start_amps = match amps_ceiling(&fuse, &hw, &st) {
                         Some(head) => s.requested_amps.min(head.max(ev::MIN_CURRENT_A)),
                         None => s.requested_amps,
                     };
@@ -1051,7 +1082,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 }
             } else if *error_streak >= WATCHDOG_MISSES {
                 blocked = Some(watchdog_stop(ctx, s, "gun stopped answering", "watchdog"));
-            } else if let Err(reason) = gate(&hw, ctx.tz(), &st, ctx.vendor_app(), false) {
+            } else if let Err(reason) = gate(&fuse, &hw, ctx.tz(), &st, ctx.vendor_app(), false) {
                 blocked = Some(watchdog_stop(ctx, s, &reason, "watchdog"));
             } else if s.manual && s.phase == Phase::Charging {
                 // Manual sessions hold the current the user asked for, but must
@@ -1060,7 +1091,7 @@ fn tick(ctx: &Ctx, session: &mut Option<Session>, error_streak: &mut u32) {
                 // when the house load rises, back up to the requested current
                 // when it drops — and stops only when no room is left. (Auto
                 // sessions are handled in auto_step, tracking surplus/headroom.)
-                if let Some(head) = amps_ceiling(&hw, &st) {
+                if let Some(head) = amps_ceiling(&fuse, &hw, &st) {
                     if head < min_amps(&hw) {
                         let sent = ctx.send_stop(&hw);
                         journal_send(
@@ -1203,7 +1234,7 @@ pub fn start(
                                 &ctx.hw(),
                                 session.as_ref(),
                                 None,
-                                desired_amps(&ctx.hw(), &ctx.telem.current()),
+                                desired_amps(&ctx.fuse(), &ctx.hw(), &ctx.telem.current()),
                             );
                             ctx.publish_control(&view);
                         }
@@ -1239,6 +1270,14 @@ mod tests {
         crate::config::HardwareConfig::default()
     }
 
+    fn fuse(main_a: u32, limit_percent: u32) -> crate::config::FuseGuardConfig {
+        crate::config::FuseGuardConfig {
+            enabled: main_a > 0,
+            main_fuse_a: main_a,
+            limit_percent,
+        }
+    }
+
     fn st() -> telemetry::State {
         telemetry::State {
             ev: EvState {
@@ -1266,62 +1305,62 @@ mod tests {
     #[test]
     fn surplus_maps_to_amperes_and_is_capped() {
         let mut h = hw();
+        let f = fuse(0, 100);
         let mut s = st();
         s.grid.net_w = -230.0 * 10.0;
-        assert_eq!(desired_amps(&h, &s), 10);
+        assert_eq!(desired_amps(&f, &h, &s), 10);
         s.grid.net_w = -230.0 * 40.0;
-        assert_eq!(desired_amps(&h, &s), 16);
+        assert_eq!(desired_amps(&f, &h, &s), 16);
         s.grid.net_w = 100.0;
-        assert_eq!(desired_amps(&h, &s), 0);
+        assert_eq!(desired_amps(&f, &h, &s), 0);
         h.ev_phases = 3;
         s.grid.net_w = -690.0;
-        assert_eq!(desired_amps(&h, &s), 1);
+        assert_eq!(desired_amps(&f, &h, &s), 1);
     }
 
     #[test]
     fn the_max_current_cap_limits_every_ceiling_even_without_a_fuse() {
         let mut h = hw();
+        let none = fuse(0, 100);
         let s = st();
-        assert_eq!(amps_ceiling(&h, &s), None);
+        assert_eq!(amps_ceiling(&none, &h, &s), None);
         h.ev_max_current_a = 10;
-        assert_eq!(amps_ceiling(&h, &s), Some(10));
+        assert_eq!(amps_ceiling(&none, &h, &s), Some(10));
         h.ev_max_current_a = 3; // below the minimum current: never below it
-        assert_eq!(amps_ceiling(&h, &s), Some(6));
+        assert_eq!(amps_ceiling(&none, &h, &s), Some(6));
         h.ev_max_current_a = 10;
-        h.ev_grid_fuse_a = 16;
-        h.ev_fuse_reserve_a = 0;
+        let f = fuse(16, 100);
         let mut s = st();
         s.grid.net_w = -4600.0;
-        assert_eq!(desired_amps(&h, &s), 10);
+        assert_eq!(desired_amps(&f, &h, &s), 10);
     }
 
     #[test]
     fn fuse_headroom_caps_ev_so_house_plus_ev_stay_under_the_fuse() {
         // 1-phase 230 V, 16 A fuse = 3680 W. max_current default is 16.
-        let mut h = hw();
-        h.ev_grid_fuse_a = 16;
+        let h = hw();
+        let f = fuse(16, 100);
         let mut s = st();
-        h.ev_fuse_reserve_a = 0;
         // House drawing 10 A (2300 W), EV idle: 6 A of headroom.
         s.grid.net_w = 2300.0;
         s.ev.charging_w = 0.0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(6));
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(6));
         // Same house load, EV already drawing 5 A (1150 W): grid would be 10+5=15 A,
         // house-only = 3450-1150=2300 W -> still 6 A headroom.
         s.grid.net_w = 3450.0;
         s.ev.charging_w = 1150.0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(6));
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(6));
         // House alone at the fuse: no headroom, EV must not add current.
         s.grid.net_w = 3680.0;
         s.ev.charging_w = 0.0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(0));
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(0));
         // Auto desired is the min of surplus and fuse headroom.
         s.grid.net_w = -4600.0; // 20 A export surplus, but 16 A fuse
         s.ev.charging_w = 0.0;
-        assert_eq!(desired_amps(&h, &s), 16);
+        assert_eq!(desired_amps(&f, &h, &s), 16);
         // No fuse configured -> not limited.
-        h.ev_grid_fuse_a = 0;
-        assert_eq!(fuse_headroom_amps(&h, &s), None);
+        let none = fuse(0, 100);
+        assert_eq!(fuse_headroom_amps(&none, &h, &s), None);
     }
 
     #[test]
@@ -1333,8 +1372,7 @@ mod tests {
         let mut h = hw();
         h.ev_phases = 3;
         h.ev_voltage_v = 230;
-        h.ev_grid_fuse_a = 16;
-        h.ev_fuse_reserve_a = 2;
+        let f = fuse(16, 88);
         let mut s = st();
         s.meter.available = true;
         s.grid.net_w = 7255.0;
@@ -1342,8 +1380,8 @@ mod tests {
         s.load.derived = true;
         s.load.net_w = 7255.0 + 3350.0; // PV 0 + grid − battery(discharge)
         s.ev.charging_w = 9447.0;
-        // (16-2)*690 - 1158 = 8502 W -> floor 12 A (NOT 14 from the grid bug).
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(12));
+        // 16 A * 88 % = 14.08 A usable -> floor 12 A (NOT 14 from the grid bug).
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(12));
     }
 
     #[test]
@@ -1354,15 +1392,12 @@ mod tests {
         let mut h = hw();
         h.ev_phases = 3;
         h.ev_voltage_v = 230;
-        h.ev_grid_fuse_a = 16;
         let mut s = st();
         s.grid.net_w = 6961.0;
         s.ev.charging_w = 4042.0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(9)); // 2 A reserve (default)
-        h.ev_fuse_reserve_a = 1;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(10));
-        h.ev_fuse_reserve_a = 0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(11));
+        assert_eq!(fuse_headroom_amps(&fuse(16, 88), &h, &s), Some(9));
+        assert_eq!(fuse_headroom_amps(&fuse(16, 94), &h, &s), Some(10));
+        assert_eq!(fuse_headroom_amps(&fuse(16, 100), &h, &s), Some(11));
     }
 
     #[test]
@@ -1371,19 +1406,18 @@ mod tests {
         let mut h = hw();
         h.ev_phases = 3;
         h.ev_voltage_v = 230;
-        h.ev_grid_fuse_a = 12;
+        let f = fuse(12, 92);
         let mut s = st();
         // Net exporting -3.2 A/phase with the EV drawing 11 A: house is
-        // net-negative, so the EV may use the whole 12 A fuse - but never more.
-        h.ev_fuse_reserve_a = 1;
+        // net-negative, so the EV may use the whole usable budget.
         s.grid.net_w = -2200.0;
         s.ev.charging_w = 7500.0;
-        // usable = 12 - 1 = 11 A; never more than the usable budget.
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(11));
-        // Light house load (~1 A) -> floor(11 - 0.97) = 10 A.
+        // usable = 12 * 92 % = 11.04 A; never more than the usable budget.
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(11));
+        // Light house load (~1 A) -> floor(11.04 - 0.97) = 10 A.
         s.grid.net_w = 670.0;
         s.ev.charging_w = 0.0;
-        assert_eq!(fuse_headroom_amps(&h, &s), Some(10));
+        assert_eq!(fuse_headroom_amps(&f, &h, &s), Some(10));
     }
 
     #[test]
@@ -1404,15 +1438,17 @@ mod tests {
     #[test]
     fn gate_refuses_when_house_alone_is_at_the_fuse() {
         let mut h = hw();
-        h.ev_grid_fuse_a = 16;
         h.ev_require_inverters = false;
+        let f = fuse(16, 100);
         let mut s = st();
         s.meter.available = true;
         s.grid.net_w = 2000.0;
         s.ev.charging_w = 0.0;
-        assert!(gate(&h, 0, &s, false, false).is_ok());
+        assert!(gate(&f, &h, 0, &s, false, false).is_ok());
         s.grid.net_w = 3700.0; // house alone over 3680 W
-        assert!(gate(&h, 0, &s, false, false).unwrap_err().contains("fuse"));
+        assert!(gate(&f, &h, 0, &s, false, false)
+            .unwrap_err()
+            .contains("fuse"));
     }
 
     #[test]
@@ -1420,9 +1456,10 @@ mod tests {
         let mut h = hw();
         h.ev_require_inverters = true;
         h.ev_max_grid_import_w = 10_000;
+        let f = fuse(0, 100);
         let mut s = st();
         s.inverters = Vec::new();
-        let err = gate(&h, 0, &s, false, false).unwrap_err();
+        let err = gate(&f, &h, 0, &s, false, false).unwrap_err();
         assert_eq!(err, "inverters not healthy");
         s.inverters = (0..3)
             .map(|i| telemetry::InverterState {
@@ -1433,18 +1470,18 @@ mod tests {
             })
             .collect();
         s.meter.available = true;
-        assert!(gate(&h, 0, &s, false, false).is_ok());
+        assert!(gate(&f, &h, 0, &s, false, false).is_ok());
         s.inverters[1].faults.push("hot".into());
         assert_eq!(
-            gate(&h, 0, &s, false, false).unwrap_err(),
+            gate(&f, &h, 0, &s, false, false).unwrap_err(),
             "inverters not healthy"
         );
         s.inverters[1].faults.clear();
         s.grid.net_w = 12_000.0;
-        assert!(gate(&h, 0, &s, false, false)
+        assert!(gate(&f, &h, 0, &s, false, false)
             .unwrap_err()
             .contains("over limit"));
-        assert!(gate(&h, 0, &s, true, false)
+        assert!(gate(&f, &h, 0, &s, true, false)
             .unwrap_err()
             .contains("vendor app"));
     }
@@ -1453,9 +1490,10 @@ mod tests {
     fn grid_limit_without_meter_blocks_auto_and_manual() {
         let mut h = hw();
         h.ev_max_grid_import_w = 5_000;
+        let f = fuse(0, 100);
         let s = st();
-        assert!(gate(&h, 0, &s, false, false).is_err());
-        assert!(gate(&h, 0, &s, false, true).is_err());
+        assert!(gate(&f, &h, 0, &s, false, false).is_err());
+        assert!(gate(&f, &h, 0, &s, false, true).is_err());
     }
 
     /// A Ctx with a temp-dir config/state; `mcu_sysfs` points into the temp
@@ -1469,6 +1507,9 @@ mod tests {
         let mut c = cfg.get();
         c.hardware.ev_enabled = ev_enabled;
         c.hardware.mcu_sysfs = mcu.display().to_string();
+        // The command-path tests use no grid meter; disable the fuse cap so
+        // they exercise start/stop/session bookkeeping, not the fuse guard.
+        c.policy.fuse_guard.main_fuse_a = 0;
         cfg.set_runtime(c);
         let ctx = Ctx {
             cfg,

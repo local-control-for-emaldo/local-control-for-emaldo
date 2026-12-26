@@ -642,8 +642,9 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         </div>
       </div>
       <p class="muted small" id="ev_cn_left" style="margin:8px 0 0" hidden></p>
-      <p class="muted small" style="margin:8px 0 0">Main fuse, fuse safety margin, phases and charge modes are in
-        <a href="#" onclick="openTab('evcfg'); return false" title="EV charger">the EV charger tab</a>.</p>
+      <p class="muted small" style="margin:8px 0 0">Phases and charge modes are in
+        <a href="#" onclick="openTab('evcfg'); return false" title="EV charger">the EV charger tab</a>; the shared main fuse guard is under
+        <a href="#" onclick="openSettingsSection('battery'); return false" title="Battery and planner">Base information → Battery and planner</a>.</p>
       <p class="muted small" id="ev_msg" style="margin:12px 0 0"></p>
     </div>
 
@@ -1212,8 +1213,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_solar_lat">Latitude</label><div class="f"><input id="cfg_solar_lat" type="number" step="0.00001"></div></div>
         <div class="srow"><label for="cfg_solar_lon">Longitude</label><div class="f"><input id="cfg_solar_lon" type="number" step="0.00001"></div>
           <div class="help">Where the house stands; the address lookup fills these in.</div></div>
-        <div class="srow"><label>Time zone</label><div class="f"><span id="set_tz_text" class="small"></span></div>
-          <div class="help">Follows the battery's own clock, summer time included. A fixed offset can be set under Expert.</div></div>
+        <div class="srow"><label for="cfg_timezone">Time zone</label><div class="f"><input id="cfg_timezone" placeholder="Europe/Berlin or UTC"></div>
+          <div class="help">One time zone for the whole driver (IANA name, e.g. Europe/Berlin; UTC by default), summer time included: prices, the schedule and EV windows, the plan and the panel clock, and log timestamps.</div></div>
       </div>
       <h3>Spot prices</h3>
       <div class="sgrid">
@@ -1251,9 +1252,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <!-- Battery and planner -->
     <div class="set-sec" id="sec_battery" hidden>
       <div class="sgrid">
-        <div class="srow"><label>Planner</label><div class="f"><span id="set_planner_now" class="small"></span>
-            <select id="cfg_planner" hidden><option value="greedy">Quick</option><option value="dp">Optimal</option></select></div>
-          <div class="help">Chosen with <b>Mode</b> on the Plan tab, where you can preview each one.</div></div>
         <div class="srow"><label for="cfg_reserve">Reserve (%)</label><div class="f"><input id="cfg_reserve" type="number" value="15"></div>
           <div class="help">The battery never discharges below this to save money.</div></div>
         <div class="srow"><label for="cfg_absmin">Absolute minimum (%)</label><div class="f"><input id="cfg_absmin" type="number" value="10"></div>
@@ -1290,7 +1288,6 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
         <div class="srow"><label for="cfg_load_temp_below">Below outdoor temperature (°C)</label><div class="f"><input id="cfg_load_temp_below" type="number" step="0.5"></div>
           <div class="help">Above this outdoor temperature the house load no longer depends on it (no heating).</div></div>
       </div>
-      <div class="sgrid" id="cfg_planner_settings" style="display:none"></div>
       <p><button id="backtest-run" class="ghost" data-admin>Run backtest (no battery vs greedy vs DP)</button></p>
       <p class="muted small" id="backtest_msg"></p>
       <h3>Battery heating (heat film)</h3>
@@ -1307,11 +1304,11 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
           <div class="help">Rate limit so the guard does not chatter around the thresholds. The film draws up to ~200&nbsp;W per pack from the battery.</div></div>
       </div>
       <p class="muted small" id="heatfilm_status">–</p>
-      <h3>Main fuse guard (battery charging)</h3>
+      <h3>Main fuse guard (battery and both chargers)</h3>
       <div class="sgrid">
         <div class="srow"><label for="cfg_fuseguard_on">Limit charging to keep the main fuses</label><div class="f"><input id="cfg_fuseguard_on" type="checkbox"></div>
-          <div class="help">Lowers the charge power so no grid phase exceeds the chosen share of the main fuse. Needs the grid meter.</div></div>
-        <div class="srow"><label for="cfg_fuseguard_a">Main fuse (A per phase)</label><div class="f"><input id="cfg_fuseguard_a" type="number" min="6" max="125" step="1" value="16"></div></div>
+          <div class="help">One main fuse setting for the battery charge guard, the built-in EV charger and an external OCPP charger: no grid phase may exceed the chosen share of this fuse. Needs the grid meter.</div></div>
+        <div class="srow"><label for="cfg_fuseguard_a">Main fuse (A per phase, 0 = no limit)</label><div class="f"><input id="cfg_fuseguard_a" type="number" min="0" max="125" step="1" value="16"></div></div>
         <div class="srow"><label for="cfg_fuseguard_pct">Limit at (% of the fuse)</label><div class="f"><input id="cfg_fuseguard_pct" type="number" min="50" max="100" step="1" value="80"></div></div>
       </div>
       <p class="muted small" id="fuseguard_status">–</p>
@@ -1371,11 +1368,8 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <!-- Expert -->
     <div class="set-sec" id="sec_expert" hidden>
       <p class="muted small">Defaults suit most installations. Change these only for a reason.</p>
-      <h3>Time and prices</h3>
+      <h3>Prices</h3>
       <div class="sgrid">
-        <div class="srow"><label for="cfg_prices_tz_auto">Follow the system time zone</label><div class="f"><input id="cfg_prices_tz_auto" type="checkbox"></div></div>
-        <div class="srow"><label for="cfg_prices_tz">Fixed UTC offset (s)</label><div class="f"><input id="cfg_prices_tz" type="number" value="3600"></div>
-          <div class="help">Only used with the box above unticked; it does not follow summer time.</div></div>
         <div class="srow"><label for="cfg_prices_refresh">Price refresh (s)</label><div class="f"><input id="cfg_prices_refresh" type="number" value="21600"></div></div>
       </div>
       <h3>Planner tuning</h3>
@@ -1542,13 +1536,7 @@ body.viewer [data-admin], body.viewer #cfg_solar_strings button { display:none !
     <h2>EV charger</h2>
     <p class="muted small">Settings for the built-in EV gun and an external OCPP wallbox. Enable either or both under <b>Base information → General</b>; this tab and EV charging appear when at least one is enabled.</p>
     <div class="help warn" id="evcfg_dual_warn" hidden></div>
-    <h3>Household fuse (built-in gun limiter)</h3>
-    <div class="sgrid">
-      <div class="srow"><label for="cfg_grid_fuse">Main fuse / grid connection (A)</label><div class="f"><input id="cfg_grid_fuse" type="number" min="0" max="100" step="1" value="16"></div>
-        <div class="help">Your house's main fuse, per phase (e.g. 16 A in Sweden). House load plus the built-in gun never exceed it. 0 disables this limit (the external OCPP charger uses Setup → Battery fuse guard).</div></div>
-      <div class="srow"><label for="cfg_fuse_reserve">Fuse safety margin (A)</label><div class="f"><input id="cfg_fuse_reserve" type="number" min="0" max="10" step="1" value="2"></div>
-        <div class="help">Keep this many amps below the fuse so a sudden house load that lands between meter updates stays under the fuse. Default 2 A. These two fuse rows are saved by either Save button on this tab.</div></div>
-    </div>
+    <p class="muted small" id="ev_fuse_summary"></p>
 
     <div id="ev_gun_settings" hidden>
     <h3>Built-in EV gun (RS485)</h3>

@@ -302,11 +302,11 @@ official app and Grid rewards** and requires a one-time Emaldo account sign-in:
     JWE + `Authorization: Bearer` (issue #62), every `plan_refresh_secs`
     (clamped 300–86400 s, default 3600). The rotated refresh token/access
     expiry are kept in the same 0600 state file
-    `<state_dir>/vendor_cloud_uac.json`; an advanced bootstrap token can
-    still be supplied as `plan_refresh_token` (masked in the settings API).
-    This is the only user-auth path and only ever calls that one read-only
+    `<state_dir>/vendor_cloud_uac.json`. This is the only user-auth path and
+    only ever calls that one read-only
     plan endpoint; it never calls `/home/e2e-login/` or
-    `/bmt/e2e-user-login/`.
+    `/bmt/e2e-user-login/`. There is no config-file token field: the refresh
+    token exists only in the 0600 state file written by the web sign-in.
   - **Manual fallback**: `emaldo_re schedule --export plan.json` (phone/user
     session) → drop at `<state_dir>/vendor_cloud_plan_input.json`; the REST
     thread ingests it on modification.
@@ -536,9 +536,11 @@ counts on a cautious figure from the recent headroom, so a house load
 that has been leaving little room shortens the planned charge power
 rather than missing the target SOC. It is a software aid that reacts
 within seconds — not a replacement for the fuses or a certified load
-balancer. Setup → **Main fuse guard**. (The separate
-`hardware.ev_grid_fuse_a` setting is the EV-side limiter and is
-unchanged.)
+balancer. Setup → **Main fuse guard**. The same `policy.fuse_guard` is the
+single household-fuse setting for the battery charge guard, the built-in EV
+charger and an external OCPP charger (the old duplicate `ev_grid_fuse_a`,
+`ev_fuse_reserve_a`, `fuse_limit_a` and `fuse_margin_a` config fields were
+removed).
 
 ## External solar inverter
 

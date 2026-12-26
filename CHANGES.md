@@ -1,5 +1,29 @@
 ## v0.37.0 — 2026-12-26
 
+- **Settings cleanup: one place for each thing.**
+  - **Planner options live only on the Plan tab** now; the duplicate planner
+    selector and options block in Base information → Battery and planner (and
+    its hidden `cfg_planner` control) were removed.
+  - **One time zone setting:** `hardware.display_timezone` (editable under
+    Base information → Location and prices; `UTC` default) now drives prices,
+    schedule and EV windows, the plan and panel clock, and log timestamps.
+    The duplicate `prices.tz_auto` / `prices.tz_offset_secs` fields, their
+    Expert rows and the fixed-offset warning were removed.
+  - **One main fuse setting:** `policy.fuse_guard` (`main_fuse_a` +
+    `limit_percent`) now protects battery charging, the built-in EV charger,
+    an external OCPP charger and the EV transient battery assist. The
+    duplicate `hardware.ev_grid_fuse_a`, `hardware.ev_fuse_reserve_a`,
+    `policy.fuse_limit_a` and `policy.fuse_margin_a` fields and the duplicate
+    Household fuse rows on the EV charger tab were removed; that tab now shows
+    the shared fuse limit read-only with a link to the guard.
+  - **One Emaldo credential store:** the config-file
+    `vendor_cloud.plan_refresh_token` bootstrap field was removed; the OAuth
+    refresh token exists only in the 0600 `vendor_cloud_uac.json` state file
+    written by the web sign-in.
+  - **Removed dead/ignored settings:** `policy.optimizer.prefer_solar`,
+    `hardware.display_flash_every` and `control.power_scale` (old config files
+    carrying them still load; the fields are ignored).
+
 - **Driver-only release binaries; the bridge role is now a developer-only
   compile-time feature.** The `bridge` Cargo feature is off by default, so the
   bridge modules, its command words and its web/role plumbing are not compiled

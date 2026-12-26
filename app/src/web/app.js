@@ -37,7 +37,6 @@ let PLANNERS = [];        // GET /api/v1/planners: id, label, declared settings
 // The planner to mark "(recommended)": web.recommended_planner, sent with
 // /api/v1/planners. "dp" (its default) until that answer arrives.
 let RECOMMENDED = "dp";
-let PLANNER_VALUES = {};  // policy.optimizer.planner_settings being edited (Settings page)
 let PLAN_PLANNER_VALUES = {};  // draft planner settings on the Plan page
 
 // ---------------------------------------------------------------- plumbing
@@ -1920,17 +1919,26 @@ function dualEvWarningText() {
   const gunMax = Math.min(16, numOr("ev_max_a", hw.ev_max_current_a || 16) || 16);
   const ocppMax = numOr("cfg_ocpp_a", (OCPP && OCPP.max_current_a) || 16);
   const sum = gunMax + ocppMax;
-  const gunFuse = numOr("cfg_grid_fuse", hw.ev_grid_fuse_a || 0);
-  const sysFuse = numOr("cfg_fuseguard_a", fg.main_fuse_a || 0);
-  if (gunFuse === 0 && sysFuse === 0) {
-    return "Warning: both chargers may run at the same time, but no household main fuse is set. Set your main fuse (A) so both chargers are limited safely.";
+  const fuse = numOr("cfg_fuseguard_a", fg.main_fuse_a || 0);
+  if (fuse === 0) {
+    return "Warning: both chargers may run at the same time, but no household main fuse is set. Set your main fuse (A) under Base information → Battery and planner → Main fuse guard so both chargers are limited safely.";
   }
-  const fuse = gunFuse > 0 ? gunFuse : sysFuse;
   if (fuse < sum) {
     return "Warning: both chargers may draw up to " + sum + " A per phase together (built-in " + gunMax +
       " A + OCPP " + ocppMax + " A), which is above your " + fuse + " A household fuse. The fuse guard will throttle or pause them when household load is high.";
   }
   return "";
+}
+
+function renderEvFuseSummary() {
+  const el = $("ev_fuse_summary");
+  if (!el) return;
+  const fg = (CFG && CFG.policy && CFG.policy.fuse_guard) || {};
+  const a = $("cfg_fuseguard_a") ? (+$("cfg_fuseguard_a").value || 0) : (fg.main_fuse_a || 0);
+  const pct = $("cfg_fuseguard_pct") ? (+$("cfg_fuseguard_pct").value || 80) : (fg.limit_percent ?? 80);
+  el.textContent = a > 0
+    ? "The main fuse guard caps both EV chargers too: " + a + " A per phase at " + pct + " % (" + (a * pct / 100).toFixed(1) + " A). Change the main fuse or limit under Base information → Battery and planner → Main fuse guard."
+    : "No main fuse is set: the built-in charger is not capped by the main fuse. Set it under Base information → Battery and planner → Main fuse guard.";
 }
 
 function updateDualEvWarning() {
@@ -2048,9 +2056,6 @@ async function evSaveConfig() {
     ev_auto_start: true,
     ev_ready_by: $("ev_ready_by").value || "",
     ev_target_kwh: +$("ev_target_kwh").value || 0,
-    // The fuse rows shown above the built-in section belong to this save too.
-    ev_grid_fuse_a: $("cfg_grid_fuse") ? Math.max(0, +$("cfg_grid_fuse").value || 0) : (c.hardware || {}).ev_grid_fuse_a,
-    ev_fuse_reserve_a: $("cfg_fuse_reserve") ? Math.max(0, +$("cfg_fuse_reserve").value || 0) : (c.hardware || {}).ev_fuse_reserve_a,
     ev_min_current_a: Math.max(6, Math.min(16, +$("ev_min_a").value || 6)),
     ev_max_current_a: +$("ev_max_a").value || 0,
     ev_window: ($("ev_window").value || "").trim(),
@@ -2110,8 +2115,8 @@ function wireEv() {
   for (const id of ["cfg_ev_present", "cfg_ocpp_on", "cfg_ev_allow_both"]) {
     if ($(id)) $(id).addEventListener("change", updateEvTabs);
   }
-  for (const id of ["cfg_grid_fuse", "cfg_fuseguard_a", "ev_max_a", "cfg_ocpp_a"]) {
-    if ($(id)) $(id).addEventListener("input", updateDualEvWarning);
+  for (const id of ["cfg_fuseguard_a", "cfg_fuseguard_pct", "ev_max_a", "cfg_ocpp_a"]) {
+    if ($(id)) $(id).addEventListener("input", () => { renderEvFuseSummary(); updateDualEvWarning(); });
   }
 }
 
@@ -3958,7 +3963,7 @@ function fillSettingsFields(CFG) {
   $("cfg_prices_area").value = pr.area || "";
   $("cfg_prices_currency").value = pr.currency || "EUR";
   if ($("cfg_prices_display")) $("cfg_prices_display").value = pr.display_currency || "";
-  $("cfg_prices_tz").value = pr.tz_offset_secs ?? 3600;
+  if ($("cfg_timezone")) $("cfg_timezone").value = hw.display_timezone || "UTC";
   $("cfg_prices_refresh").value = pr.refresh_secs ?? 21600;
   if ($("cfg_prices_forecast")) $("cfg_prices_forecast").value = pr.forecast || "";
   $("cfg_solar_enabled").value = String(!!so.enabled);
@@ -4034,9 +4039,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_grid_company")) $("cfg_grid_company").value = tf.grid_company || "";
   $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
   $("cfg_tariff_export_floor").value = tf.export_floor_eur_kwh ?? 0;
-  PLANNER_VALUES = JSON.parse(JSON.stringify(op.planner_settings || {}));
   resetPlanPlannerValues();
-  loadPlanners(op.planner || "greedy");
   $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
   $("cfg_load_margin").value = op.load_margin_percent ?? 0;
   const lt = op.load_temp || {};
@@ -4055,8 +4058,6 @@ function fillSettingsFields(CFG) {
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
   $("cfg_inv_family").value = hw.inverter_family || "auto";
-  if ($("cfg_grid_fuse")) $("cfg_grid_fuse").value = hw.ev_grid_fuse_a ?? 0;
-  if ($("cfg_fuse_reserve")) $("cfg_fuse_reserve").value = hw.ev_fuse_reserve_a ?? 2;
   if ($("cfg_ev_phases")) $("cfg_ev_phases").value = String(hw.ev_phases || 1);
   if ($("cfg_ev_present")) $("cfg_ev_present").checked = hw.ev_enabled !== false;
   const pb = po.phase_balance || {};
@@ -4078,6 +4079,7 @@ function fillSettingsFields(CFG) {
   if ($("cfg_fuseguard_on")) $("cfg_fuseguard_on").checked = fg.enabled !== false;
   if ($("cfg_fuseguard_a")) $("cfg_fuseguard_a").value = fg.main_fuse_a ?? 16;
   if ($("cfg_fuseguard_pct")) $("cfg_fuseguard_pct").value = fg.limit_percent ?? 80;
+  renderEvFuseSummary();
   const xp = CFG.external_pv || {};
   if ($("cfg_extpv_on")) $("cfg_extpv_on").checked = !!xp.enabled;
   if ($("cfg_extpv_kind")) $("cfg_extpv_kind").value = xp.kind || "growatt";
@@ -4135,10 +4137,7 @@ function fillSettingsFields(CFG) {
   if ($("p_discharge")) $("p_discharge").value = po.discharge_limit_w ?? 0;
   if ($("cfg_charge_limit")) $("cfg_charge_limit").value = po.charge_limit_w ?? 0;
   if ($("cfg_discharge_limit")) $("cfg_discharge_limit").value = po.discharge_limit_w ?? 0;
-  if ($("cfg_prices_tz_auto")) $("cfg_prices_tz_auto").checked = pr.tz_auto !== false;
   if ($("cfg_grid_company")) $("cfg_grid_company").value = ((po.optimizer || {}).tariff || {}).grid_company || "";
-  if ($("set_tz_text")) $("set_tz_text").textContent = pr.tz_auto !== false
-    ? "Automatic" : "Fixed at UTC" + ((pr.tz_offset_secs || 0) >= 0 ? "+" : "") + ((pr.tz_offset_secs || 0) / 3600) + " (Expert)";
   // The fields above hold EUR; show them in the display currency.
   EUR_SETTINGS.forEach((id) => { const el = $(id); if (el) delete el.dataset.eur; });
   updateKrHints();
@@ -4220,8 +4219,6 @@ function renderSetupOverview() {
   if (pr.enabled && (!tf.enabled || (!(tf.import_markup_eur_kwh > 0) && !(tf.hourly_grid_eur || []).length)))
     checks.push(["prices", "The tariff adds nothing to the spot price, so the planner sees prices far below your bill."]);
   if ((po.reserve_percent ?? 15) < (po.absolute_min_percent ?? 10)) checks.push(["battery", "The reserve is below the absolute minimum."]);
-  if (pr.tz_auto === false && (pr.tz_offset_secs || 0) !== -new Date().getTimezoneOffset() * 60)
-    checks.push(["expert", "The fixed time-zone offset differs from this browser's clock (summer time?)."]);
   const ul = $("set_checks");
   ul.innerHTML = checks.length
     ? checks.map(([sec, t]) => "<li>" + esc(t) + " " + link(sec, "Fix") + "</li>").join("")
@@ -4477,8 +4474,6 @@ async function saveSettings() {
     enabled: b("cfg_prices_enabled"), area: $("cfg_prices_area").value,
     currency: $("cfg_prices_currency").value,
     display_currency: $("cfg_prices_display") ? $("cfg_prices_display").value : "",
-    tz_offset_secs: n("cfg_prices_tz", 3600),
-    tz_auto: $("cfg_prices_tz_auto") ? $("cfg_prices_tz_auto").checked : true,
     refresh_secs: n("cfg_prices_refresh", 21600),
     forecast: $("cfg_prices_forecast") ? $("cfg_prices_forecast").value : "",
   });
@@ -4537,7 +4532,6 @@ async function saveSettings() {
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: moneyEur("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
-    planner: $("cfg_planner").value,
     wear_eur_per_kwh: moneyEur("cfg_wear", 0),
     load_margin_percent: n("cfg_load_margin", 0),
     load_temp: {
@@ -4545,7 +4539,6 @@ async function saveSettings() {
       w_per_degree: Math.max(0, n("cfg_load_temp_w", 0)),
       below_c: n("cfg_load_temp_below", 15),
     },
-    planner_settings: PLANNER_VALUES,
     reserve_margin_percent: n("cfg_opt_margin", 0),
     ev_no_discharge: $("cfg_ev_no_discharge").checked,
     sell_from_battery: $("cfg_sell_from_battery").checked,
@@ -4565,14 +4558,13 @@ async function saveSettings() {
   c.hardware = Object.assign(c.hardware || {}, {
     profile: $("cfg_profile").value,
     inverter_family: $("cfg_inv_family").value || "auto",
+    display_timezone: ($("cfg_timezone") ? $("cfg_timezone").value.trim() : "") || "UTC",
     can_listen: b("cfg_can"), can_poll: b("cfg_can_poll"), meter_enabled: b("cfg_meter"),
     poll_interval_secs: n("cfg_poll", 5), display_enabled: b("cfg_display"),
     display_ups_installed: $("cfg_ups").checked,
     display_brightness: Math.max(0, Math.min(100, n("cfg_brightness", 50))),
     display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
-  if ($("cfg_grid_fuse")) c.hardware.ev_grid_fuse_a = Math.max(0, n("cfg_grid_fuse", 0));
-  if ($("cfg_fuse_reserve")) c.hardware.ev_fuse_reserve_a = Math.max(0, n("cfg_fuse_reserve", 2));
   if ($("cfg_ev_phases")) c.hardware.ev_phases = Math.max(1, n("cfg_ev_phases", 1));
   if ($("cfg_ev_present")) c.hardware.ev_enabled = $("cfg_ev_present").checked;
   if ($("cfg_ev_allow_both")) c.hardware.ev_allow_both = $("cfg_ev_allow_both").checked;
@@ -4738,22 +4730,6 @@ function applyTariffPreset() {
   msg("cfg_msg", "filled in typical " + $("cfg_tariff_preset").selectedOptions[0].text + " values — check them against your bill and save", "");
 }
 
-// Registered planners beyond the built-in options, and the settings the
-// selected one declares (Planner::settings in lce-planner-api).
-async function loadPlanners(selected) {
-  const sel = $("cfg_planner");
-  const r = await call("/api/v1/planners");
-  if (r.ok && r.j && Array.isArray(r.j.planners)) {
-    PLANNERS = r.j.planners;
-    if (typeof r.j.recommended === "string") RECOMMENDED = r.j.recommended;
-    for (const p of PLANNERS) {
-      if (![...sel.options].some((o) => o.value === p.id)) sel.add(new Option(p.label, p.id));
-    }
-  }
-  sel.value = selected;
-  renderPlannerSettings();
-}
-
 // Keep what was typed for the planner on show when switching or saving.
 function collectPlannerBox(box) {
   const vals = {};
@@ -4764,13 +4740,6 @@ function collectPlannerBox(box) {
     else vals[el.dataset.key] = el.value;
   });
   return vals;
-}
-
-function readPlannerSettings() {
-  const box = $("cfg_planner_settings");
-  const id = box && box.dataset.planner;
-  if (!id || box.style.display === "none") return;
-  PLANNER_VALUES[id] = collectPlannerBox(box);
 }
 
 // Same label | field grid as the rest of Settings, one row per declared
@@ -4805,7 +4774,7 @@ function fillPlannerBox(box, id, stored, onChange) {
       for (const a of ["min", "max", "step"]) if (s[a] != null) input[a] = s[a];
       input.value = v;
     }
-    input.id = (box.id === "p_planner_settings" ? "p_planner_" : "cfg_planner_") + s.key;
+    input.id = "p_planner_" + s.key;
     lab.htmlFor = input.id;
     input.dataset.key = s.key;
     if (onChange) {
@@ -4823,13 +4792,6 @@ function fillPlannerBox(box, id, stored, onChange) {
     }
     box.append(row);
   }
-}
-
-function renderPlannerSettings() {
-  const box = $("cfg_planner_settings");
-  if (!box) return;
-  const id = $("cfg_planner").value;
-  fillPlannerBox(box, id, PLANNER_VALUES[id] || {}, null);
 }
 
 // ---------------------------------------------------------------- setup guide
@@ -5008,7 +4970,7 @@ async function wzApply() {
   c.solar = c.solar || {};
   if (WZ.found) { c.solar.latitude = WZ.found.latitude; c.solar.longitude = WZ.found.longitude; }
   if ($("wz_addr").value.trim()) c.solar.address = $("wz_addr").value.trim();
-  c.prices = Object.assign(c.prices || {}, { enabled: true, area, currency: "EUR", display_currency: "", tz_auto: true });
+  c.prices = Object.assign(c.prices || {}, { enabled: true, area, currency: "EUR", display_currency: "" });
   const op = c.policy.optimizer = c.policy.optimizer || {};
   const tf = Object.assign(op.tariff || {}, TARIFF_PRESETS[dk ? "dk" : area.startsWith("SE") ? "se" : "fi"], { enabled: true });
   if (!dk) {
@@ -5130,7 +5092,6 @@ function wireDriverSettings() {
     await saveSettings();
     msg("evcfg_msg", "saved ✓");
   });
-  $("cfg_planner").addEventListener("change", () => { readPlannerSettings(); renderPlannerSettings(); });
   if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnableOrConnect);
   if ($("emaldo_disable")) $("emaldo_disable").addEventListener("click", emaldoDisable);
   if ($("emaldo_password")) $("emaldo_password").addEventListener("keydown", (e) => { if (e.key === "Enter") emaldoEnableOrConnect(); });
