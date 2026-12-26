@@ -81,10 +81,15 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
     match cmd {
         // -- diagnostics reads (real data from telemetry) --
         [0x30, 0xA0]
+        | [0x02, 0xA0]
         | [0x05, 0x10]
         | [0x06, 0x10]
         | [0x04, 0x10]
+        | [0x0C, 0x10]
         | [0x0D, 0x10]
+        | [0x0E, 0x10]
+        | [0x16, 0xA0]
+        | [0x17, 0xA0]
         | [0x1B, 0xA0]
         | [0x20, 0xA0] => {
             if p.diagnostics {
@@ -229,6 +234,33 @@ fn lp_string(s: &str) -> Vec<u8> {
     v
 }
 
+/// Live CAN packs, in the vendor app's stable pack order. The CAN layer
+/// seats are `(cabinet, position)` with positions starting at 1; the app
+/// indexes cabinets from 0 and its main cabinet has three slots (positions
+/// 0–2), so the reply builder maps them down when answering app reads.
+fn live_packs(st: &State) -> Vec<&crate::telemetry::CanBattery> {
+    let mut v: Vec<&crate::telemetry::CanBattery> = st
+        .can
+        .batteries
+        .iter()
+        .filter(|p| p.last_seen > 0 || p.voltage_mv > 0 || p.soc_percent > 0)
+        .collect();
+    v.sort_by_key(|p| (p.cabinet, p.position));
+    v
+}
+
+/// Per-pack usable capacity in Wh (same weight as `can::apply_bank`).
+fn pack_capacity_wh(p: &crate::telemetry::CanBattery) -> u16 {
+    let mv = if p.voltage_mv > 0 {
+        f64::from(p.voltage_mv)
+    } else {
+        51_200.0
+    };
+    (f64::from(p.full_charge) * mv / 100_000.0)
+        .round()
+        .clamp(0.0, u16::MAX as f64) as u16
+}
+
 /// `0x05` mode `0x10` battery-all-info record (29 bytes), the command behind
 /// the official app main screen's battery charge percentage. Decoder layout
 /// (app `module_bmt/cmd/b.java`, `GET_BATTERY_ALLINFO`):
@@ -236,14 +268,10 @@ fn lp_string(s: &str) -> Vec<u8> {
 ///   8 bmsHighTemp(u16), 10 electrodeLowTemp(u16), 12 electrodeHighTemp(u16),
 ///   14 soc(u16, %), 16 ampere(i32), 20 curPower(u16), 22 fullPower(u16),
 ///   24 remainTime(u16), 26 chargeTime(u16), 28 count(u8).
-/// Temperatures are deci-Celsius (`convertTempK` divides by 10).
+/// Temperatures are deci-Kelvin (`convertTempK` divides by 10, the app's
+/// `getTemperature` then converts K→°C).
 pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
-    let packs: Vec<&crate::telemetry::CanBattery> = st
-        .can
-        .batteries
-        .iter()
-        .filter(|p| p.last_seen > 0 || p.voltage_mv > 0 || p.soc_percent > 0)
-        .collect();
+    let packs = live_packs(st);
     let b = &st.battery;
     let high_mv = packs
         .iter()
@@ -257,11 +285,25 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
         .filter(|&v| v > 0)
         .min()
         .unwrap_or(b.cell_min_mv);
-    let total_mv: u32 = if packs.is_empty() {
-        (b.voltage_v * 1000.0).max(0.0) as u32
-    } else {
-        packs.iter().map(|p| u32::from(p.voltage_mv)).sum()
+    // The packs sit in parallel: the bank voltage is one pack's voltage (the
+    // same average `can::apply_bank` uses), never the sum of pack voltages.
+    let avg_mv = {
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        for p in &packs {
+            if p.voltage_mv > 0 {
+                sum += u64::from(p.voltage_mv);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            sum as f64 / n as f64
+        } else {
+            (b.voltage_v * 1000.0).max(0.0)
+        }
     };
+    let voltage_v = avg_mv / 1000.0;
+    let total_mv = avg_mv.round() as u32;
     let temps: Vec<f64> = packs
         .iter()
         .flat_map(|p| p.temps_c.iter().copied().filter(|t| t.is_finite()))
@@ -279,9 +321,9 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
             packs.iter().map(|p| p.temp_max_c).fold(b.temp_c, f64::max),
         )
     };
-    let dci = |c: f64| -> u16 {
+    let dk = |c: f64| -> u16 {
         if c.is_finite() {
-            (c * 10.0).round().clamp(0.0, 65535.0) as u16
+            celsius_to_dkelvin(c)
         } else {
             0
         }
@@ -290,7 +332,10 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
     let full_wh = if b.capacity_wh > 0.0 {
         b.capacity_wh.round() as u32
     } else {
-        packs.iter().map(|p| u32::from(p.full_charge)).sum::<u32>()
+        packs
+            .iter()
+            .map(|p| u32::from(pack_capacity_wh(p)))
+            .sum::<u32>()
     };
     let remain_wh = if b.remaining_wh > 0.0 {
         b.remaining_wh
@@ -309,7 +354,21 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
     } else {
         (0, 0)
     };
-    let cur_power = b.power_w.abs().round().clamp(0.0, u16::MAX as f64) as u32;
+    // The app multiplies `totalVolt/1000 * curPower/1000` to show Battery
+    // Balance (kWh), so these two 16-bit fields are charge in Ah (remaining
+    // and full), not watts.
+    let cur_ah = if voltage_v > 0.0 {
+        (remain_wh / voltage_v).round().clamp(0.0, u16::MAX as f64) as u32
+    } else {
+        0
+    };
+    let full_ah = if voltage_v > 0.0 {
+        (full_wh as f64 / voltage_v)
+            .round()
+            .clamp(0.0, u16::MAX as f64) as u32
+    } else {
+        0
+    };
     let count = if packs.is_empty() {
         0
     } else {
@@ -319,21 +378,26 @@ pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
     p.extend_from_slice(&u16le(high_mv.into()));
     p.extend_from_slice(&u16le(low_mv.into()));
     p.extend_from_slice(&u16le(total_mv));
-    p.extend_from_slice(&u16le(dci(temp_low).into()));
-    p.extend_from_slice(&u16le(dci(temp_high).into()));
-    p.extend_from_slice(&u16le(dci(temp_low).into()));
-    p.extend_from_slice(&u16le(dci(temp_high).into()));
+    p.extend_from_slice(&u16le(dk(temp_low).into()));
+    p.extend_from_slice(&u16le(dk(temp_high).into()));
+    p.extend_from_slice(&u16le(dk(temp_low).into()));
+    p.extend_from_slice(&u16le(dk(temp_high).into()));
     p.extend_from_slice(&u16le(soc));
     p.extend_from_slice(&((b.current_a * 1000.0) as i32).to_le_bytes());
-    p.extend_from_slice(&u16le(cur_power));
-    p.extend_from_slice(&u16le(full_wh));
+    p.extend_from_slice(&u16le(cur_ah));
+    p.extend_from_slice(&u16le(full_ah));
     p.extend_from_slice(&u16le(remain_min));
     p.extend_from_slice(&u16le(charge_min));
     p.push(count);
     p
 }
 
-/// `0x06` mode 0x10 battery record.
+/// `0x06` mode `0x10` battery record, matching the app's `get_battery_info`
+/// decoder (`module_bmt/cmd/b.java`): fixed header through `soh`, three
+/// length-prefixed strings (`idInfo`, `version`, `barcode`), then the
+/// trailing app fields `cabinetIndex`, `cabinetPositionIndex`, `index` and
+/// `capacity` (u16 LE, Wh). The trailing five bytes are required — without
+/// them the app decoder throws and marks every pack “Unknown”.
 #[allow(clippy::too_many_arguments)]
 pub fn battery_payload(
     voltage_mv: u32,
@@ -346,6 +410,10 @@ pub fn battery_payload(
     temp_c: f64,
     charging: bool,
     discharging: bool,
+    cabinet_index: u8,
+    position_index: u8,
+    index: u8,
+    capacity_wh: u16,
 ) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
     let flags: u16 = u16::from(discharging) | (u16::from(charging) << 1);
@@ -364,26 +432,78 @@ pub fn battery_payload(
     p.extend_from_slice(&lp_string("lce"));
     p.extend_from_slice(&lp_string(&format!("lce {}", crate::VERSION)));
     p.extend_from_slice(&lp_string(""));
+    p.push(cabinet_index);
+    p.push(position_index);
+    p.push(index);
+    p.extend_from_slice(&capacity_wh.to_le_bytes());
     p
 }
 
-/// Pack record convenience wrapper (the common case: a CAN pack exists).
-pub fn pack_payload(p: &crate::telemetry::CanBattery) -> Vec<u8> {
+/// Per-pack battery-info record for the cabinet overview. All fields come
+/// from the CAN pack telemetry; `cabinet_index`/`position_index`/`index`
+/// are the app's 0-based coordinates/count, not the CAN seat bytes.
+pub fn battery_info_payload(
+    p: &crate::telemetry::CanBattery,
+    cabinet_index: u8,
+    position_index: u8,
+    index: u8,
+) -> Vec<u8> {
     let charging = p.charging || p.current_ma > 100;
     let discharging = !charging && p.current_ma < -100;
-    let energy = (u32::from(p.full_charge) * u32::from(p.soc_percent) / 100).min(u16::MAX as u32);
+    let capacity_wh = pack_capacity_wh(p);
+    let soc = u32::from(p.soc_percent.min(100));
+    let remaining_wh = (f64::from(capacity_wh) * f64::from(soc) / 100.0)
+        .round()
+        .max(0.0) as u32;
+    let temps: Vec<f64> = p
+        .temps_c
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .collect();
+    let temp_c = if !temps.is_empty() {
+        temps.iter().sum::<f64>() / temps.len() as f64
+    } else {
+        (p.temp_min_c + p.temp_max_c) / 2.0
+    };
     battery_payload(
         u32::from(p.voltage_mv),
         p.current_ma,
-        u32::from(p.soc_percent),
-        energy,
-        u32::from(p.full_charge),
+        soc,
+        remaining_wh.min(u16::MAX as u32),
+        u32::from(capacity_wh),
         u32::from(p.discharges),
         u32::from(p.health_percent),
-        (p.temp_min_c + p.temp_max_c) / 2.0,
+        temp_c,
         charging,
         discharging,
+        cabinet_index,
+        position_index,
+        index,
+        capacity_wh,
     )
+}
+
+/// `0x0E` mode `0x10` cabinet-all-info: the app's cabinet page takes byte 0
+/// as the number of cabinets and builds that many pages (main cabinet has 3
+/// pack slots, expansion cabinets 5).
+pub fn cabinet_allinfo_payload(st: &State) -> Vec<u8> {
+    let packs = live_packs(st);
+    let mut cabs: Vec<u8> = packs.iter().map(|p| p.cabinet).collect();
+    cabs.sort_unstable();
+    cabs.dedup();
+    let count = if cabs.is_empty() {
+        1
+    } else {
+        cabs.len().min(255) as u8
+    };
+    vec![count]
+}
+
+/// `0x0C` mode `0x10` battery accessory state: `[availability, index]`,
+/// where availability 1 = heat available (off), 2 = heating.
+pub fn battery_accessory_payload(index: u8, heating: bool) -> Vec<u8> {
+    vec![if heating { 2 } else { 1 }, index]
 }
 
 /// `0x0D` cabinet state (healthy cabinet, our own firmware string).
@@ -437,6 +557,37 @@ pub fn manual_selling_payload() -> Vec<u8> {
     let mut p = vec![1u8, 0]; // first_use, disabled
     p.extend_from_slice(&0u32.to_le_bytes());
     p.extend_from_slice(&0u32.to_le_bytes());
+    p
+}
+
+/// `0x02` mode `0xA0` emergency-charge state (9 bytes): on, start u32,
+/// end u32 (unix seconds). The driver has no vendor emergency-charge timer.
+pub fn emergency_charge_payload(on: bool, start: u32, end: u32) -> Vec<u8> {
+    let mut p = vec![u8::from(on)];
+    p.extend_from_slice(&start.to_le_bytes());
+    p.extend_from_slice(&end.to_le_bytes());
+    p
+}
+
+/// `0x16` mode `0xA0` current reserve mode: `[wire_mode, price_tracking_ok]`.
+/// The app's `GET_CURRENT_RESERVE_MODE` decoder maps wire 1 -> scheduled
+/// (code 2), wire 2 -> AI adapter (code 3), and treats wire 0 as its default
+/// AI adapter; scheduled (wire 1) is the mode we can faithfully answer with
+/// `0x18` and `0x17` from the driver policy.
+pub fn reserve_mode_payload(wire_mode: u8, price_tracking_supported: bool) -> Vec<u8> {
+    vec![wire_mode, u8::from(price_tracking_supported)]
+}
+
+/// `0x17` mode `0xA0` price-track reserve thresholds, 11 bytes as decoded by
+/// the app (`smart`, `emergency`, `lowpowerAlert`, `batteryProtect`,
+/// c1..c3/s1..s2, `fullyReserve`, `plentyReserve`).
+pub fn price_track_payload(smart_pct: u8, emergency_pct: u8) -> Vec<u8> {
+    let lowpower_alert = 5u8.min(emergency_pct);
+    let battery_protect = 2u8.min(emergency_pct);
+    let mut p = vec![smart_pct, emergency_pct, lowpower_alert, battery_protect];
+    p.extend_from_slice(&[0u8; 5]); // c1, c2, c3, s1, s2
+    p.push(100); // fullyReserve
+    p.push(98); // plentyReserve
     p
 }
 
@@ -519,12 +670,23 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 bsensor_valid,
             ))
         }
+        [0x02, 0xA0] => Some(emergency_charge_payload(false, 0, 0)),
         [0x05, 0x10] => Some(battery_allinfo_payload(st)),
         [0x06, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
-            match st.can.batteries.get(idx as usize) {
-                Some(p) => Some(pack_payload(p)),
-                None if idx == 0 => {
+            let packs = live_packs(st);
+            let mut cabs: Vec<u8> = packs.iter().map(|p| p.cabinet).collect();
+            cabs.sort_unstable();
+            cabs.dedup();
+            match packs.get(idx as usize) {
+                Some(p) => {
+                    let cabinet_index =
+                        cabs.iter().position(|c| *c == p.cabinet).unwrap_or(0) as u8;
+                    let max_pos = if cabinet_index == 0 { 2 } else { 4 };
+                    let position_index = p.position.saturating_sub(1).min(max_pos);
+                    Some(battery_info_payload(p, cabinet_index, position_index, idx))
+                }
+                None if idx == 0 && packs.is_empty() => {
                     // No per-pack CAN data: report the bank aggregate once.
                     let b = &st.battery;
                     let full = b.capacity_wh as u32;
@@ -541,6 +703,10 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                         b.temp_c,
                         b.power_w > 50.0,
                         b.power_w < -50.0,
+                        0,
+                        0,
+                        0,
+                        b.capacity_wh.round().clamp(0.0, u16::MAX as f64) as u16,
                     ))
                 }
                 None => None,
@@ -555,7 +721,21 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 .unwrap_or(false);
             Some(inverter_payload(idx, running))
         }
+        [0x0C, 0x10] => {
+            let idx = req.first().copied().unwrap_or(0);
+            let heating = live_packs(st)
+                .get(idx as usize)
+                .map(|p| p.heat_film_heating)
+                .unwrap_or(false);
+            Some(battery_accessory_payload(idx, heating))
+        }
         [0x0D, 0x10] => Some(cabinet_state_payload(req.first().copied().unwrap_or(0))),
+        [0x0E, 0x10] => Some(cabinet_allinfo_payload(st)),
+        [0x16, 0xA0] => Some(reserve_mode_payload(1, true)),
+        [0x17, 0xA0] => Some(price_track_payload(
+            ctx.reserve_percent.round().clamp(0.0, 100.0) as u8,
+            ctx.absolute_min_percent.round().clamp(0.0, 100.0) as u8,
+        )),
         [0x1B, 0xA0] => {
             let (enabled, slots): (u8, Vec<u8>) = if ctx.override_active {
                 (1, ctx.override_slots.to_vec())
@@ -577,7 +757,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
             st.battery.capacity_wh as u32,
             ctx.absolute_min_percent.clamp(0.0, 100.0) as u8,
             ctx.reserve_percent.clamp(0.0, 100.0) as u8,
-            1,
+            2,
         )),
         [0x18, 0xA0] => Some(reserve_schedule_payload(
             st.battery.capacity_wh as u32,
@@ -673,10 +853,14 @@ mod tests {
         assert_eq!(u16_at(0), 3340);
         assert_eq!(u16_at(2), 3310);
         assert_eq!(u16_at(4), 52_000);
-        assert_eq!(u16_at(6), 180);
-        assert_eq!(u16_at(8), 220);
+        // Temperatures are deci-Kelvin on the wire; the app subtracts 273.1.
+        assert!((i64::from(u16_at(6)) - 2911).abs() <= 2);
+        assert!((i64::from(u16_at(8)) - 2951).abs() <= 2);
         assert_eq!(u16_at(14), 14);
-        assert_eq!(u16_at(22), 10_000);
+        // `curPower`/`fullPower` in this record are charge in Ah; the app
+        // computes Battery Balance = totalVolt(V) * curPower(Ah) / 1000.
+        assert_eq!(u16_at(20), 27);
+        assert_eq!(u16_at(22), 192);
         assert_eq!(p[28], 1);
         let p = user_decision([0x05, 0x10], &Policy::default());
         assert_eq!(p, Decision::Read);
@@ -684,7 +868,7 @@ mod tests {
 
     #[test]
     fn battery_record_roundtrips_and_passes_the_plausibility_gate() {
-        let p = pack_payload(&crate::telemetry::CanBattery {
+        let pack = crate::telemetry::CanBattery {
             voltage_mv: 52400,
             current_ma: -4200,
             soc_percent: 61,
@@ -695,17 +879,82 @@ mod tests {
             temp_max_c: 23.0,
             charging: false,
             ..Default::default()
-        });
+        };
+        let p = battery_info_payload(&pack, 0, 1, 1);
         let b = parse_battery_info(&p).expect("a plausible pack record");
         assert_eq!(b.soc, 61);
         assert_eq!(b.soh, 98);
-        assert_eq!(b.full_energy_wh, 9855);
+        assert_eq!(b.full_energy_wh, 5164);
+        assert_eq!(b.current_energy_wh, 3150);
         assert_eq!(b.cycle_count, 213);
         assert_eq!(b.voltage_mv, 52400);
         assert_eq!(b.current_ma, -4200);
         assert!(b.discharging && !b.charging);
         // 20 degC in deci-Kelvin round-trip.
         assert!((b.bms_temp_c - 20.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn cabinet_overview_answers_match_the_app_decoders() {
+        let pack = |position, soc: u16, heating| crate::telemetry::CanBattery {
+            cabinet: 1,
+            position,
+            voltage_mv: 52_000,
+            current_ma: -1000,
+            soc_percent: soc,
+            full_charge: 9855,
+            discharges: 7,
+            health_percent: 97,
+            temp_min_c: 18.0,
+            temp_max_c: 22.0,
+            last_seen: 1,
+            heat_film_heating: heating,
+            ..Default::default()
+        };
+        let mut st = State::default();
+        st.can.batteries = vec![pack(1, 22, false), pack(2, 27, true), pack(3, 14, false)];
+        let ctx = ReadCtx {
+            state: &st,
+            override_active: false,
+            override_high: 0,
+            override_low: 0,
+            override_slots: &[],
+            reserve_percent: 20.0,
+            absolute_min_percent: 10.0,
+            vpp_on: false,
+            selling: (false, 0),
+            now: 1,
+        };
+        // Cabinet count: one main cabinet holding the three packs.
+        assert_eq!(cabinet_allinfo_payload(&st), vec![1u8]);
+        // Pack count from 0x05 must match the number of 0x06 indexes.
+        assert_eq!(battery_allinfo_payload(&st)[28], 3);
+        // GET_BATTERY_INFO index 1 -> middle pack, app coordinates (0, 1, 1).
+        let reply = read_payload([0x06, 0x10], &[1], &ctx).expect("pack 1 answered");
+        let b = parse_battery_info(&reply).expect("pack record parses");
+        assert_eq!(b.soc, 27);
+        let mut i = 24usize;
+        for _ in 0..3 {
+            let n = reply[i] as usize;
+            i += 1 + n;
+        }
+        assert_eq!(reply[i], 0, "cabinetIndex");
+        assert_eq!(reply[i + 1], 1, "cabinetPositionIndex");
+        assert_eq!(reply[i + 2], 1, "index");
+        let cap = u16::from_le_bytes([reply[i + 3], reply[i + 4]]);
+        assert_eq!(cap, 5125, "pack capacity Wh");
+        // GET_BATTERY_ACCESSORYSTATE reflects heat-film state of pack 1.
+        let acc = read_payload([0x0C, 0x10], &[1], &ctx).unwrap();
+        assert_eq!(acc, vec![2u8, 1]);
+        assert_eq!(user_decision([0x0C, 0x10], &policy()), Decision::Read);
+        assert_eq!(user_decision([0x0E, 0x10], &policy()), Decision::Read);
+        assert_eq!(user_decision([0x02, 0xA0], &policy()), Decision::Read);
+        assert_eq!(user_decision([0x16, 0xA0], &policy()), Decision::Read);
+        assert_eq!(user_decision([0x17, 0xA0], &policy()), Decision::Read);
+        let pt = read_payload([0x17, 0xA0], &[], &ctx).unwrap();
+        assert_eq!((pt[0], pt[1]), (20, 10));
+        assert_eq!(read_payload([0x16, 0xA0], &[], &ctx).unwrap(), vec![1, 1]);
+        assert_eq!(read_payload([0x02, 0xA0], &[], &ctx).unwrap().len(), 9);
     }
 
     #[test]
@@ -762,8 +1011,17 @@ mod tests {
 
         assert!(parse_peak_schedule(&peak_schedule_payload()).is_some());
 
-        let ev = parse_ev_mode(&ev_mode_payload()).unwrap();
-        assert_eq!(ev.mode, 1);
+        assert_eq!(parse_ev_mode(&ev_mode_payload()).unwrap().mode, 1);
+
+        let ec = emergency_charge_payload(false, 0, 0);
+        assert_eq!(ec.len(), 9);
+        assert_eq!(ec[0], 0);
+        // The app reads wire 1 from 0x16 as reserveMode 2 (scheduled).
+        assert_eq!(reserve_mode_payload(1, true), vec![1u8, 1]);
+        let pt = price_track_payload(30, 10);
+        assert!(pt.len() >= 11);
+        assert_eq!(&pt[..4], &[30, 10, 5, 2]);
+        assert_eq!((pt[9], pt[10]), (100, 98));
     }
 
     #[test]
