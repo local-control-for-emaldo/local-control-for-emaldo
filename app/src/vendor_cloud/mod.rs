@@ -1217,7 +1217,8 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut last_login_attempt = Instant::now() - Duration::from_secs(3600);
     let mut backoff = Duration::ZERO;
     let mut last_beacon = Instant::now() - Duration::from_secs(3600);
-    let mut last_sync = Instant::now() - Duration::from_secs(3600);
+    // Fire the first telemetry snapshot right after the leg starts.
+    let mut last_sync = Instant::now() - Duration::from_secs(24 * 3600);
     let mut ident: Option<Identity> = None;
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
