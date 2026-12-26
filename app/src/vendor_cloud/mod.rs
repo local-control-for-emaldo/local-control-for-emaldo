@@ -693,6 +693,44 @@ fn push_frame(c: &Creds, receiver: Option<&str>, payload: &[u8]) -> Vec<u8> {
     msct::build(msct::HEAD_REQUEST, &opts, &ct)
 }
 
+/// Reply to an app-side `heartbeat`/`wake` frame, matching the real module's
+/// response captured from vendor-relay traffic (168 bytes for heartbeat):
+/// HEAD_RESPONSE, status 0, the request's msgid/method echoed, the device's
+/// own end_id, content-type `application/byte`, the app as receiver, the
+/// proxy flag and the group; empty body, no IV. The app's proxy channel stays
+/// in "connecting" without this reply and never sends its live-data polls.
+fn app_keepalive_reply(req: &Frame, session: &Session) -> Vec<u8> {
+    let mid = req
+        .msgid()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_else(|| format!("hs_{}", unix_ms() % 100_000));
+    let group = req
+        .group()
+        .map(|g| g.to_vec())
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| session.group_id.as_bytes().to_vec());
+    let mut opts = vec![
+        Opt::new(msct::OPT_STATUS, [0u8, 0u8]),
+        Opt::ascii(msct::OPT_MSGID, &mid),
+        Opt::ascii(
+            msct::OPT_METHOD,
+            &String::from_utf8_lossy(req.method().unwrap_or(b"heartbeat")),
+        ),
+        Opt::ascii(msct::OPT_END_ID, &session.end_id),
+        Opt::ascii(msct::OPT_CTYPE, "application/byte"),
+    ];
+    if let Some(sender) = req.sender() {
+        if !sender.is_empty() {
+            opts.push(Opt::new(msct::OPT_RECEIVER, sender.to_vec()));
+        }
+    }
+    if req.get(msct::OPT_PROXY).is_some() {
+        opts.push(Opt::new(msct::OPT_PROXY, [1u8]));
+    }
+    opts.push(Opt::new(msct::OPT_GROUP, group));
+    msct::build(msct::HEAD_RESPONSE, &opts, &[])
+}
+
 /// Reply to a SERVER `notice` frame, matching the real module's response
 /// captured from the vendor relay (113 bytes, empty body): status 0, the
 /// notice's msgid/method echoed, the device's own end_id, the group and a
@@ -1016,6 +1054,7 @@ pub fn classify_rx(d: &[u8]) -> Rx {
 
 struct Counters {
     acks: u64,
+    app_acks: u64,
     notices: u64,
     commands: u64,
     other: u64,
@@ -1039,6 +1078,7 @@ fn run_e2e(
     let mut target: Option<std::net::SocketAddr> = None;
     let mut counters = Counters {
         acks: 0,
+        app_acks: 0,
         notices: 0,
         commands: 0,
         other: 0,
@@ -1052,6 +1092,9 @@ fn run_e2e(
     // `receiver` of unsolicited pushes so the relay routes them to that
     // client (real module replies carry the requester as receiver).
     let mut last_app: Option<String> = None;
+    // App members announced online by the cloud (notice:member-online) and
+    // removed by member-offline: their e2e end ids are the push receivers.
+    let mut members: Vec<String> = Vec::new();
     loop {
         let cfg = store.get().vendor_cloud.sanitized();
         if !cfg.enabled {
@@ -1187,13 +1230,19 @@ fn run_e2e(
                 meter_fresh,
                 bsensor_valid,
             );
-            let receiver = last_app.as_deref().or(if cfg.home_end_id.is_empty() {
-                None
-            } else {
-                Some(cfg.home_end_id.as_str())
-            });
-            let frame = push_frame(&session.creds(), receiver, &payload);
-            let _ = sock.send_to(&frame, addr);
+            let mut receivers: Vec<String> = members.clone();
+            if receivers.is_empty() {
+                if let Some(r) = last_app.clone() {
+                    receivers.push(r);
+                } else if !cfg.home_end_id.is_empty() {
+                    receivers.push(cfg.home_end_id.clone());
+                }
+            }
+            let creds = session.creds();
+            for r in &receivers {
+                let frame = push_frame(&creds, Some(r.as_str()), &payload);
+                let _ = sock.send_to(&frame, addr);
+            }
         }
 
         // Drain and classify. Reads get real answers, writes only run behind
@@ -1206,10 +1255,79 @@ fn run_e2e(
                 Ok((n, from)) => {
                     last_rx.store(unix_s(), Ordering::Relaxed);
                     match classify_rx(&buf[..n]) {
-                        Rx::Ack => counters.acks += 1,
+                        Rx::Ack => {
+                            counters.acks += 1;
+                            let f = Frame::parse(&buf[..n]);
+                            let method = f.method().unwrap_or(b"");
+                            // An app's heartbeat/wake addressed to us gets a
+                            // real module-style response; without it the
+                            // app's proxy channel never finishes connecting.
+                            if (method == b"heartbeat" || method == b"wake")
+                                && f.sender() != Some(session.end_id.as_bytes())
+                            {
+                                counters.app_acks += 1;
+                                if let Some(sender) = f.sender() {
+                                    let s = String::from_utf8_lossy(sender).trim().to_string();
+                                    if !s.is_empty() {
+                                        if !members.contains(&s) {
+                                            members.push(s);
+                                        }
+                                        last_app = Some(
+                                            String::from_utf8_lossy(sender).trim().to_string(),
+                                        );
+                                        // Push fresh data right away too.
+                                        last_push =
+                                            Instant::now() - Duration::from_secs(cfg.push_secs + 1);
+                                    }
+                                }
+                                let _ = sock.send_to(&app_keepalive_reply(&f, session), from);
+                            }
+                        }
                         Rx::Notice => {
                             counters.notices += 1;
                             let f = Frame::parse(&buf[..n]);
+                            let mut chats = vec![session.chat_secret.clone()];
+                            if !session.prev_chat_secret.is_empty() {
+                                chats.push(session.prev_chat_secret.clone());
+                            }
+                            chats.push(session.end_secret.clone());
+                            let body = decrypt_body(&f, &chats)
+                                .map(|p| String::from_utf8_lossy(&p).into_owned());
+                            if let Some(body) = &body {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                    let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+                                    let list = v
+                                        .get("members")
+                                        .and_then(|m| m.as_array())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for m in list {
+                                        let Some(eid) = m.get("end_id").and_then(|e| e.as_str())
+                                        else {
+                                            continue;
+                                        };
+                                        if eid.is_empty() {
+                                            continue;
+                                        }
+                                        if cmd.eq_ignore_ascii_case("member-online") {
+                                            if !members.iter().any(|x| x == eid) {
+                                                members.push(eid.to_string());
+                                            }
+                                        } else if cmd.eq_ignore_ascii_case("member-offline") {
+                                            members.retain(|x| x != eid);
+                                        }
+                                    }
+                                    if cmd.eq_ignore_ascii_case("member-online") {
+                                        last_push =
+                                            Instant::now() - Duration::from_secs(cfg.push_secs + 1);
+                                    }
+                                }
+                            }
+                            telem.add_event(
+                                "info",
+                                SOURCE,
+                                format!("notice: {}", body.as_deref().unwrap_or("<undecrypted>")),
+                            );
                             let _ = sock.send_to(&notice_ack(&f, session), from);
                         }
                         Rx::Command(c) => {
@@ -1268,9 +1386,10 @@ fn run_e2e(
                 "info",
                 SOURCE,
                 format!(
-                    "relay traffic last 10 min: {} acks, {} notices acked, {} commands received \
-                     ({} answered: {detail}), {} other frames",
+                    "relay traffic last 10 min: {} acks ({} app keepalives), {} notices acked, \
+                     {} commands received ({} answered: {detail}), {} other frames",
                     counters.acks,
+                    counters.app_acks,
                     counters.notices,
                     counters.commands,
                     answered.counts.values().sum::<u64>(),
@@ -1278,6 +1397,7 @@ fn run_e2e(
                 ),
             );
             counters.acks = 0;
+            counters.app_acks = 0;
             counters.notices = 0;
             counters.commands = 0;
             counters.other = 0;
@@ -1813,6 +1933,53 @@ mod tests {
         // And the classification: relay ACKs carry the method name.
         assert_eq!(classify_rx(&alive), Rx::Ack);
         assert_eq!(classify_rx(&hb), Rx::Ack);
+    }
+
+    #[test]
+    fn app_keepalive_is_answered_like_the_captured_module() {
+        let session = Session {
+            dev_id: "d".into(),
+            end_id: "E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1".into(),
+            group_id: "G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1".into(),
+            end_secret: "endsecret_endsecret_32chars!!".into(),
+            chat_secret: "chatsecret_chatsecret_32chars!".into(),
+            prev_chat_secret: String::new(),
+            relay_host: "e2e2.emaldo.com:1050".into(),
+            util_host: String::new(),
+            last_login: 1,
+        };
+        let app_end = "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1";
+        let mid = msct::app_msgid();
+        let req = msct::heartbeat(
+            &Creds {
+                end_id: app_end.into(),
+                group_id: session.group_id.clone(),
+                end_secret: "es".into(),
+                chat_secret: session.chat_secret.clone(),
+                app_id: params::APP_ID.into(),
+            },
+            &session.end_id,
+            &msct::nonce(),
+            &mid,
+        );
+        let reply = app_keepalive_reply(&Frame::parse(&req), &session);
+        let f = Frame::parse(&reply);
+        assert_eq!(f.head, msct::HEAD_RESPONSE);
+        assert_eq!(f.get(msct::OPT_STATUS), Some(&[0u8, 0u8][..]));
+        assert_eq!(f.msgid(), Some(mid.as_bytes()));
+        assert_eq!(f.method(), Some(b"heartbeat".as_slice()));
+        assert_eq!(
+            f.sender().map(|v| v.to_vec()),
+            Some(session.end_id.clone().into_bytes())
+        );
+        assert_eq!(
+            f.receiver().map(|v| v.to_vec()),
+            Some(app_end.as_bytes().to_vec())
+        );
+        assert_eq!(f.get(msct::OPT_CTYPE), Some(b"application/byte".as_slice()));
+        assert!(f.get(msct::OPT_PROXY).is_some());
+        assert!(f.body.is_empty());
+        assert_eq!(reply.len(), 168, "matches the captured 168-byte reply");
     }
 
     #[test]
