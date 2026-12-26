@@ -1,3 +1,29 @@
+## Unreleased
+
+- **Opt-in vendor-cloud presence leg** (`driver.vendor_cloud.enabled`, in
+  the `driver` sub-object of config.json; **off by default**, no web UI
+  switch). When enabled, the driver holds the unit's presence at the
+  official Emaldo servers — the gateway login (`e2e-bmt-login`), the
+  presence beacon (`iot-online`) and the E2E relay keepalive
+  (`alive`/`heartbeat`/`wake` every 7 s) — which is what vendor-side grid
+  rewards bookkeeping keys on. Rails are enforced by construction: only
+  those two REST endpoints exist in the module (no OTA manifest, no
+  upgrade logs, no MQTT, no dp polling), the relay session only ever
+  sends keepalives, and every incoming vendor command is counted,
+  rate-limited logged (`vendor command xx yy received and ignored`) and
+  dropped — nothing is executed, ACKed or forwarded. The identity is read
+  from the vendor gateway's own `/root/config.toml` (`cloud_token`,
+  `home_id`), with per-key overrides in the config block (`cloud_token`
+  is masked in the settings API like other secrets). Session secrets are
+  persisted 0600 next to config.json; a restart resumes without a login,
+  and a relay silent for ~90 s triggers one (paced: 30 s minimum spacing,
+  30 s→30 min backoff, re-login cadence default 600 s). Cadences are
+  clamped so a config typo cannot cause a login storm. See
+  `docs/DRIVER_OPERATION.md` → "Vendor cloud presence" for the config
+  keys and the reasoning; the investigation behind the wire format and
+  the proven 2026-11 cadences is `bucket/driver-vendor-cloud.md`
+  (untracked).
+
 ## v0.36.2 — 2026-12-25
 
 - **The Optimal (DP) planner ordered a standby-compensation charge (typically

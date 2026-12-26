@@ -192,6 +192,80 @@ is reported once in the local log (`warn [otlp] post to … failed`) and again
 when shipping resumes. Lines printed directly rather than through
 `add_event` (the startup banner, `ev:`, `can listener:`) stay local only.
 
+## Vendor cloud presence (opt-in, off by default)
+
+`app/src/vendor_cloud.rs` can hold the unit's presence at the **official
+Emaldo servers** while the driver owns the hardware: the cloud keeps seeing
+an online gateway, which is what the vendor's grid-rewards bookkeeping keys
+on, and what makes the official phone app treat the unit as reachable. It
+exists for reward/participation reasons only.
+
+**It is a presence leg, nothing more.** The rails are enforced by
+construction, not by policy:
+
+- Exactly two REST endpoints are ever called, via a compile-time allowlist:
+  `/bmt/e2e-bmt-login/` (session identity) and `/bmt/iot-online/` (the
+  presence beacon). The OTA manifest endpoint (`get-latest-ver-url`),
+  upgrade logs, the MQTT broker and the dp data plane are never touched —
+  no firmware is ever downloaded, applied or even listed.
+- The E2E relay session only ever *sends* `alive`/`heartbeat`/`wake`.
+- Incoming frames are counted and ignored. No vendor command is ever
+  executed, no ACK is ever sent, nothing is forwarded. Commands appear in
+  the event log as `vendor command xx yy received and ignored` and nothing
+  else happens. This also means the vendor's reverse-SSH diag channel
+  (`dc_act`) is dead by construction: this module cannot answer it, which
+  is *safer* than the stock app.
+- Turning the feature off (`vendor_cloud.enabled = false`, the default)
+  produces exactly zero vendor traffic; the two background threads idle.
+
+Configuration lives in the `driver` sub-object of config.json (no web UI
+switch — this deliberately re-opens vendor egress and should be a
+deliberate, operator-made change):
+
+    "driver": {
+      "vendor_cloud": {
+        "enabled": true,
+        "login_interval_secs": 600,
+        "beacon_secs": 120,
+        "keepalive_secs": 7
+      }
+    }
+
+- The **identity** comes from the vendor gateway's own `/root/config.toml`
+  (`cloud_token`, `home_id`; optional `device_id`/`model`), so an
+  already-registered unit needs nothing else. `cloud_token`/`home_id`/
+  `device_id`/`model` can be overridden in the `vendor_cloud` block instead
+  (for units that lost their config.toml); the `cloud_token` override is
+  masked like other secrets in the settings API. `base_url`/`data_url` in
+  config.toml are deliberately ignored — on a takeover box they are pinned
+  to the unit itself, and this leg always uses the real vendor hosts.
+- **Cadences** are the values proven live in 2026-11 (`bucket/driver-
+  vendor-cloud.md`): re-login every `login_interval_secs` (600 s — every
+  successful login rotates the vendor-side session identity, and the
+  vendor's unbind threshold is ~20 min; raise to 3600 s if the official
+  phone app is in active use and you prefer its session stability over
+  login freshness), beacon every 120 s, relay keepalive every 7 s (the
+  relay session TTL is ~30 s). Cadences are clamped to safe ranges so a
+  typo cannot become a login storm.
+- **Restart behaviour:** the session secrets are persisted in
+  `<state_dir>/vendor_cloud_session.json` (0600). A restarted driver
+  resumes the stored session without a fresh login and only re-logins when
+  the relay stays silent for ~90 s — vendor-side identity rotations happen
+  only when they must.
+- Failures back off 30 s doubling to 30 min and land in the event log
+  (`vendor_cloud` source), including the vendor's rejection message — the
+  first live run shows immediately whether the unit's `cloud_token` is
+  still accepted.
+
+What this does **not** do: no command path from the official app exists
+(override writes, mode changes etc. from the phone are ignored), no
+telemetry is uploaded to the cloud, no OTA is fetched, and the driver's own
+Nordpool/Open-Meteo feeds and local planner are unaffected. If the vendor
+cloud ever disappears (the working assumption of this project), the leg
+simply fails to log in and retries quietly in the background; nothing
+local depends on it.
+
+
 ## Capability: driver versus vendor app + bridge
 
 "Vendor + bridge" is the shop configuration: the vendor app owns the hardware
@@ -209,7 +283,7 @@ Home Assistant integration expects.
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
 | Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
-| Vendor cloud | blocked | blocked (bridge pins it to the unit) |
+| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in presence-only leg** (`driver.vendor_cloud.enabled`, default off): login + beacon + relay keepalive for vendor-side grid rewards; vendor commands are ignored, no OTA, no control path — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
 | Survives reboot without a person | yes — enabled at boot | yes |
 | Custom schedulers, price/solar forecast | **yes** — on-box optimizer with Nordpool prices + PV forecast | bridge side only |
 

@@ -337,6 +337,19 @@ fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
 /// uses the platform roots compiled into rustls' webpki provider, which is what
 /// a vendor call needs.
 pub fn https_post(url: &str, body: &[u8], content_type: &str) -> Result<Vec<u8>, String> {
+    https_post_headers(url, body, content_type, &[])
+}
+
+/// `https_post` with extra request headers (the vendor cloud client identifies
+/// itself as go-resty, and some vendor endpoints are picky about the shape of
+/// the request). Same TLS rules: verify against the system trust store, no
+/// IP-literal hosts (the TLS name must be verifiable).
+pub fn https_post_headers(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    extra: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     let (host, port, path) = split_url(url)?;
     let ip_hack = host.parse::<std::net::IpAddr>().ok();
     if ip_hack.is_some() {
@@ -390,8 +403,17 @@ pub fn https_post(url: &str, body: &[u8], content_type: &str) -> Result<Vec<u8>,
         .map_err(|e| e.to_string())?;
     let mut tls: StreamOwned<rustls::ClientConnection, TcpStream> = StreamOwned::new(conn, tcp);
 
+    let mut headers = String::new();
+    for (k, v) in extra {
+        // Header values are our own constants; reject anything that could
+        // split the request line.
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            return Err("bad header".into());
+        }
+        headers.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\n\
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Type: {content_type}\r\n\
          Content-Length: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
         body.len()
     );

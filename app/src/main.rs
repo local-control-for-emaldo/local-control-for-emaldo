@@ -91,6 +91,7 @@ mod timectl;
 mod tls;
 mod update;
 mod util;
+mod vendor_cloud;
 mod web;
 
 use std::path::PathBuf;
@@ -2457,6 +2458,12 @@ fn main() {
             })
             .expect("spawn mqtt-snapshot thread");
     }
+
+    // Optional, opt-in vendor-cloud presence leg (grid rewards and similar).
+    // Both threads idle while `driver.vendor_cloud.enabled` is false, so the
+    // config switch works without a restart. See vendor_cloud.rs for the
+    // rails: login + beacon only, incoming vendor commands are ignored.
+    vendor_cloud::start(store.clone(), telem.clone());
 
     // ---- Hardware ----
     let cfg0 = store.get();
