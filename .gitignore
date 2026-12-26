@@ -10,3 +10,4 @@ docs/boot0.img
 emulator/logs/
 bucket/
 __pycache__/
+.emaldo_session.json
