@@ -1,4 +1,4 @@
-## Unreleased
+## v0.37.0 — 2026-12-26
 
 - **Driver-only release binaries; the bridge role is now a developer-only
   compile-time feature.** The `bridge` Cargo feature is off by default, so the
