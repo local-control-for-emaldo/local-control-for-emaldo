@@ -693,6 +693,35 @@ fn push_frame(c: &Creds, receiver: Option<&str>, payload: &[u8]) -> Vec<u8> {
     msct::build(msct::HEAD_REQUEST, &opts, &ct)
 }
 
+/// Reply to a SERVER `notice` frame, matching the real module's response
+/// captured from the vendor relay (113 bytes, empty body): status 0, the
+/// notice's msgid/method echoed, the device's own end_id, the group and a
+/// fresh IV. The cloud sends `notice:member-online` / `notice:member-offline`
+/// when an app user comes online or goes away; the real gateway always ACKs.
+fn notice_ack(req: &Frame, session: &Session) -> Vec<u8> {
+    let mid = req
+        .msgid()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_else(|| format!("hs_{}", unix_ms() % 100_000));
+    let group = req
+        .group()
+        .map(|g| g.to_vec())
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| session.group_id.as_bytes().to_vec());
+    msct::build(
+        msct::HEAD_RESPONSE,
+        &[
+            Opt::new(msct::OPT_STATUS, [0u8, 0u8]),
+            Opt::ascii(msct::OPT_MSGID, &mid),
+            Opt::ascii(msct::OPT_METHOD, "notice"),
+            Opt::ascii(msct::OPT_END_ID, &session.end_id),
+            Opt::new(msct::OPT_GROUP, group),
+            Opt::ascii(msct::OPT_IV, &msct::nonce()),
+        ],
+        &[],
+    )
+}
+
 /// Decrypt an incoming frame body under the current (or previous) chat
 /// secret. The module tolerates unpadded tails; try both.
 fn decrypt_body(f: &Frame, chats: &[String]) -> Option<Vec<u8>> {
@@ -960,6 +989,8 @@ fn handle_server_command(env: &mut CmdEnv, f: &Frame, chats: &[String]) {
 pub enum Rx {
     /// The relay answering our `alive`/`heartbeat`/`wake`.
     Ack,
+    /// A SERVER `notice` frame (`notice:member-online` / `-offline`).
+    Notice,
     /// An app/cloud command frame (method carries `[type, mode]`).
     Command([u8; 2]),
     /// Anything else (relay control/status frames, undecryptable).
@@ -973,6 +1004,9 @@ pub fn classify_rx(d: &[u8]) -> Rx {
         if matches!(name.as_str(), "alive" | "heartbeat" | "wake") {
             return Rx::Ack;
         }
+        if name == "notice" {
+            return Rx::Notice;
+        }
     }
     match f.cmd() {
         Some(c) => Rx::Command(c),
@@ -982,6 +1016,7 @@ pub fn classify_rx(d: &[u8]) -> Rx {
 
 struct Counters {
     acks: u64,
+    notices: u64,
     commands: u64,
     other: u64,
     last_summary: Instant,
@@ -1004,6 +1039,7 @@ fn run_e2e(
     let mut target: Option<std::net::SocketAddr> = None;
     let mut counters = Counters {
         acks: 0,
+        notices: 0,
         commands: 0,
         other: 0,
         last_summary: Instant::now(),
@@ -1171,6 +1207,11 @@ fn run_e2e(
                     last_rx.store(unix_s(), Ordering::Relaxed);
                     match classify_rx(&buf[..n]) {
                         Rx::Ack => counters.acks += 1,
+                        Rx::Notice => {
+                            counters.notices += 1;
+                            let f = Frame::parse(&buf[..n]);
+                            let _ = sock.send_to(&notice_ack(&f, session), from);
+                        }
                         Rx::Command(c) => {
                             counters.commands += 1;
                             let f = Frame::parse(&buf[..n]);
@@ -1211,6 +1252,7 @@ fn run_e2e(
         }
         if counters.last_summary.elapsed() >= Duration::from_secs(600)
             && (counters.acks > 0
+                || counters.notices > 0
                 || counters.commands > 0
                 || counters.other > 0
                 || !answered.counts.is_empty())
@@ -1226,15 +1268,17 @@ fn run_e2e(
                 "info",
                 SOURCE,
                 format!(
-                    "relay traffic last 10 min: {} acks, {} commands received \
+                    "relay traffic last 10 min: {} acks, {} notices acked, {} commands received \
                      ({} answered: {detail}), {} other frames",
                     counters.acks,
+                    counters.notices,
                     counters.commands,
                     answered.counts.values().sum::<u64>(),
                     counters.other
                 ),
             );
             counters.acks = 0;
+            counters.notices = 0;
             counters.commands = 0;
             counters.other = 0;
             answered = Answered::default();
@@ -1769,6 +1813,50 @@ mod tests {
         // And the classification: relay ACKs carry the method name.
         assert_eq!(classify_rx(&alive), Rx::Ack);
         assert_eq!(classify_rx(&hb), Rx::Ack);
+    }
+
+    #[test]
+    fn server_notice_is_classified_and_acked_like_the_module() {
+        let session = Session {
+            dev_id: "d".into(),
+            end_id: "E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1".into(),
+            group_id: "G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1G1".into(),
+            end_secret: "endsecret_endsecret_32chars!!".into(),
+            chat_secret: "chatsecret_chatsecret_32chars!".into(),
+            prev_chat_secret: String::new(),
+            relay_host: "e2e2.emaldo.com:1050".into(),
+            util_host: String::new(),
+            last_login: 1,
+        };
+        let notice = msct::build(
+            msct::HEAD_SERVER_PUSH,
+            &[
+                Opt::ascii(msct::OPT_MSGID, "srv_24290126"),
+                Opt::ascii(msct::OPT_END_ID, "SERVER"),
+                Opt::ascii(msct::OPT_GROUP, &session.group_id),
+                Opt::ascii(msct::OPT_IV, &msct::nonce()),
+                Opt::ascii(msct::OPT_RECEIVER, &session.end_id),
+                Opt::ascii(msct::OPT_METHOD, "notice"),
+            ],
+            b"payload",
+        );
+        assert_eq!(classify_rx(&notice), Rx::Notice);
+        let ack = notice_ack(&Frame::parse(&notice), &session);
+        let f = Frame::parse(&ack);
+        assert_eq!(f.head, msct::HEAD_RESPONSE);
+        assert_eq!(f.get(msct::OPT_STATUS), Some(&[0u8, 0u8][..]));
+        assert_eq!(f.msgid(), Some(&b"srv_24290126"[..]));
+        assert_eq!(f.method(), Some(&b"notice"[..]));
+        assert_eq!(
+            f.sender().map(|v| v.to_vec()),
+            Some(session.end_id.clone().into_bytes())
+        );
+        assert_eq!(
+            f.group().map(|v| v.to_vec()),
+            Some(session.group_id.clone().into_bytes())
+        );
+        assert!(f.body.is_empty());
+        assert_eq!(ack.len(), 113, "matches the captured module notice ACK");
     }
 
     #[test]
