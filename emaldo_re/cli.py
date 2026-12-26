@@ -109,7 +109,13 @@ def cmd_login(args):
         print("Error: --email or --phone required", file=sys.stderr)
         sys.exit(1)
     try:
-        data = client.login(identifier, args.password, use_phone=bool(args.phone))
+        data = client.login(
+            identifier,
+            args.password,
+            use_phone=bool(args.phone),
+            auth_mode="oauth" if getattr(args, "uac", False) else None,
+            turnstile_response=getattr(args, "turnstile", None),
+        )
         save_session(client)
         print(f"Login successful!")
         print(f"  User ID: {data.get('user_id', '')}")
@@ -1888,6 +1894,16 @@ Examples:
     p_login.add_argument("--email", help="Email address")
     p_login.add_argument("--phone", help="Phone number (alternative to email)")
     p_login.add_argument("--password", required=True, help="Password")
+    p_login.add_argument(
+        "--uac",
+        action="store_true",
+        help="Use UAC/OAuth2 login (uac.emaldo.com) instead of legacy /user/login/",
+    )
+    p_login.add_argument(
+        "--turnstile",
+        metavar="TOKEN",
+        help="Cloudflare Turnstile token for login-protected while captcha_required is true",
+    )
 
     p_homes = sub.add_parser("homes", help="List homes")
     p_homes.add_argument("--select", type=int, metavar="N", help="Select home by number")
