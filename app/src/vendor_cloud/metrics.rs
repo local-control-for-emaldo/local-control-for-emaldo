@@ -48,11 +48,21 @@
 //   * `bct` = max pack discharge/cycle count, `bh` = min pack health %
 //     (both from the per-pack CAN telemetry).
 //   * `gf` = grid frequency Hz.
-//   * `b`/`bid` (per-pack temperature triple + barcode) are omitted: our CAN
-//     telemetry has no vendor barcode/serial, and inventing ids could create
+//   * `b` = per-pack `[mosTemp, cellATemp, cellBTemp]` triple from the
+//     vendor `batteries.UsableBattery` struct (three `uint16` deci-Kelvin
+//     temperatures). `bid` (barcode/serial) is still omitted: our CAN
+//     telemetry has no vendor barcode and inventing ids could create
 //     phantom pack records server-side (same rationale as `telemetry.rs`).
-//   * `ac`/`is`/`cl`/`brt`/`pm` are sent as neutral zeroes; `v` is the
-//     constant 301 the vendor builder writes.
+//   * `brt` = balance/reserve thresholds from `segments.Segments`
+//     (`[S2, S1, C2, C1, plenty, smart, emergency, balanceBottom,
+//     balanceTop, peakShavingUPS, peakShavingC]`). We fill the battery
+//     reserve thresholds we own (`plenty=98`, `smart=reserve_percent`,
+//     `emergency=absolute_min_percent`); vendor price-template/peak-shaving
+//     thresholds we do not have stay neutral zero.
+//   * `ac`/`is`/`cl`/`pm` (limit-reason/FCR energy counters and parallel
+//     mode state) remain neutral zero/empty until their vendor values can
+//     be mapped honestly; `p`/`sp` stay neutral; `v` is the constant 301 the
+//     vendor builder writes.
 //
 // Deliberately conservative: only values derived from the driver's own
 // telemetry are submitted, unknown arrays are zero, and the whole channel is
@@ -126,7 +136,12 @@ fn power_hw(w: f64) -> i16 {
 }
 
 /// One metrics item built from the driver's live state.
-fn build_item(st: &State, now_s: i64) -> MetricsItemV2 {
+fn build_item(
+    st: &State,
+    now_s: i64,
+    reserve_percent: f64,
+    absolute_min_percent: f64,
+) -> MetricsItemV2 {
     // `fm`/`m` powers layout (collector.setPowers + Item extras). Our driver
     // keeps a single reading per channel, so the filtered and original arrays
     // carry the same values.
@@ -196,6 +211,35 @@ fn build_item(st: &State, now_s: i64) -> MetricsItemV2 {
     } else {
         st.battery.cycle_count.min(u16::MAX as u32) as u16
     };
+    // Vendor `batteries.UsableBattery` per-pack triple: MosTemp, CellATemp,
+    // CellBTemp, all uint16 deci-Kelvin (same unit as the 0x06/0x30 records).
+    let temp_dk = |c: f64| -> u16 {
+        if c.is_finite() {
+            ((c + 273.15) * 10.0).round().clamp(0.0, u16::MAX as f64) as u16
+        } else {
+            0
+        }
+    };
+    let b: Vec<[u16; 3]> = packs
+        .iter()
+        .map(|p| {
+            let avg = if p.temps_c.is_empty() {
+                (p.temp_min_c + p.temp_max_c) / 2.0
+            } else {
+                p.temps_c
+                    .iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .sum::<f64>()
+                    / p.temps_c.iter().filter(|t| t.is_finite()).count().max(1) as f64
+            };
+            [temp_dk(avg), temp_dk(p.temp_min_c), temp_dk(p.temp_max_c)]
+        })
+        .collect();
+    let mut brt = [0i16; 11];
+    brt[4] = 98; // plenty reserve (vendor default, also our price-track reply)
+    brt[5] = reserve_percent.round().clamp(0.0, 100.0) as i16;
+    brt[6] = absolute_min_percent.round().clamp(0.0, 100.0) as i16;
     let pack_health = packs
         .iter()
         .map(|p| p.health_percent)
@@ -221,9 +265,9 @@ fn build_item(st: &State, now_s: i64) -> MetricsItemV2 {
 
     MetricsItemV2 {
         t: now_s,
-        b: Vec::new(),
+        b,
         bid: Vec::new(),
-        brt: [0; 11],
+        brt,
         fm: powers,
         m: powers,
         mm,
@@ -266,11 +310,18 @@ fn battery_temp_deci_c(st: &State) -> i16 {
 }
 
 /// Full `submit-v2` request payload as JSON for the gm=2 envelope.
-pub fn metrics_payload(device_id: &str, model: &str, st: &State, now_s: i64) -> String {
+pub fn metrics_payload(
+    device_id: &str,
+    model: &str,
+    st: &State,
+    now_s: i64,
+    reserve_percent: f64,
+    absolute_min_percent: f64,
+) -> String {
     let req = MetricsSubmitV2 {
         id: device_id,
         model,
-        data: vec![build_item(st, now_s)],
+        data: vec![build_item(st, now_s, reserve_percent, absolute_min_percent)],
         fce: 0,
     };
     serde_json::to_string(&req).unwrap_or_else(|_| "{}".into())
@@ -284,7 +335,14 @@ mod tests {
     #[test]
     fn payload_shape_matches_the_vendor_schema() {
         let st = State::default();
-        let p = metrics_payload("HMvSUfAafuYCokvv", "PC1-BAK15-HS10", &st, 1_798_280_000);
+        let p = metrics_payload(
+            "HMvSUfAafuYCokvv",
+            "PC1-BAK15-HS10",
+            &st,
+            1_798_280_000,
+            30.0,
+            10.0,
+        );
         let v: Value = serde_json::from_str(&p).unwrap();
         assert_eq!(v["id"], "HMvSUfAafuYCokvv");
         assert_eq!(v["model"], "PC1-BAK15-HS10");
@@ -342,7 +400,7 @@ mod tests {
             },
         ];
 
-        let p = metrics_payload("dev", "model", &st, 1_798_280_000);
+        let p = metrics_payload("dev", "model", &st, 1_798_280_000, 30.0, 10.0);
         let v: Value = serde_json::from_str(&p).unwrap();
         let item = &v["data"][0];
         let fm: Vec<i64> = item["fm"]
@@ -377,6 +435,21 @@ mod tests {
         assert_eq!(mm[1], 1); // B-sensor installed
         assert_eq!(mm[5], 220); // (21+22+23)/3 = 22.0 C -> 220 deci-C
         assert_eq!(mm[7], 0); // FCR idle
+        let b = item["b"].as_array().unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].as_array().unwrap().len(), 3);
+        // First pack: avg (21+22)/2 = 21.5 C -> 2946 deci-Kelvin; min 2941;
+        // max 2951 (v2.36.8 vendor battery triple).
+        assert!(b[0][0].as_u64().unwrap() >= 2945);
+        let brt: Vec<i64> = item["brt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap())
+            .collect();
+        assert_eq!(brt.len(), 11);
+        assert_eq!((brt[4], brt[5], brt[6]), (98, 30, 10));
+        assert_eq!(item["bid"], serde_json::json!(null)); // omitted: no pack barcode
 
         assert_eq!(item["bct"], 12); // max cycles
         assert_eq!(item["bh"], 95); // min health
@@ -390,7 +463,7 @@ mod tests {
         st.battery.power_w = -900.0;
         st.battery.soc_percent = 42.0;
         st.pv.power_w = 100.0;
-        let p = metrics_payload("d", "m", &st, 0);
+        let p = metrics_payload("d", "m", &st, 0, 30.0, 10.0);
         let v: Value = serde_json::from_str(&p).unwrap();
         let fm = v["data"][0]["fm"].as_array().unwrap();
         assert_eq!(fm[3], 0); // no charge
@@ -407,7 +480,7 @@ mod tests {
         st.battery.cycle_count = 321;
         st.battery.soh_percent = 91.6;
         st.battery.temp_c = 25.0;
-        let p = metrics_payload("d", "m", &st, 0);
+        let p = metrics_payload("d", "m", &st, 0, 30.0, 10.0);
         let v: Value = serde_json::from_str(&p).unwrap();
         let item = &v["data"][0];
         assert_eq!(item["bct"], 321);

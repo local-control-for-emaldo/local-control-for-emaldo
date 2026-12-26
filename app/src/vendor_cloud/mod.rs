@@ -1595,8 +1595,15 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                     dev.device_id = s.dev_id.clone();
                 }
             }
-            let payload =
-                metrics::metrics_payload(&dev.device_id, &dev.model, &st, unix_s() as i64);
+            let app_cfg = store.get();
+            let payload = metrics::metrics_payload(
+                &dev.device_id,
+                &dev.model,
+                &st,
+                unix_s() as i64,
+                app_cfg.policy.reserve_percent,
+                app_cfg.policy.absolute_min_percent,
+            );
             match gm2_post(&vendor_dp_url(), EP_METRICS, &payload, &ident.cloud_token) {
                 Ok(_) => {
                     metrics_err_logged = false;
