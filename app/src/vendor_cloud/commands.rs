@@ -80,7 +80,13 @@ pub fn user_decision(cmd: [u8; 2], p: &Policy) -> Decision {
     const C: &str = "control disabled";
     match cmd {
         // -- diagnostics reads (real data from telemetry) --
-        [0x30, 0xA0] | [0x06, 0x10] | [0x04, 0x10] | [0x0D, 0x10] | [0x1B, 0xA0] | [0x20, 0xA0] => {
+        [0x30, 0xA0]
+        | [0x05, 0x10]
+        | [0x06, 0x10]
+        | [0x04, 0x10]
+        | [0x0D, 0x10]
+        | [0x1B, 0xA0]
+        | [0x20, 0xA0] => {
             if p.diagnostics {
                 Decision::Read
             } else {
@@ -221,6 +227,110 @@ fn lp_string(s: &str) -> Vec<u8> {
     let mut v = vec![s.len() as u8];
     v.extend_from_slice(s.as_bytes());
     v
+}
+
+/// `0x05` mode `0x10` battery-all-info record (29 bytes), the command behind
+/// the official app main screen's battery charge percentage. Decoder layout
+/// (app `module_bmt/cmd/b.java`, `GET_BATTERY_ALLINFO`):
+///   0 highVolt(u16), 2 lowVolt(u16), 4 totalVolt(u16), 6 bmsLowTemp(u16),
+///   8 bmsHighTemp(u16), 10 electrodeLowTemp(u16), 12 electrodeHighTemp(u16),
+///   14 soc(u16, %), 16 ampere(i32), 20 curPower(u16), 22 fullPower(u16),
+///   24 remainTime(u16), 26 chargeTime(u16), 28 count(u8).
+/// Temperatures are deci-Celsius (`convertTempK` divides by 10).
+pub fn battery_allinfo_payload(st: &State) -> Vec<u8> {
+    let packs: Vec<&crate::telemetry::CanBattery> = st
+        .can
+        .batteries
+        .iter()
+        .filter(|p| p.last_seen > 0 || p.voltage_mv > 0 || p.soc_percent > 0)
+        .collect();
+    let b = &st.battery;
+    let high_mv = packs
+        .iter()
+        .map(|p| p.cell_max_mv)
+        .filter(|&v| v > 0)
+        .max()
+        .unwrap_or(b.cell_max_mv);
+    let low_mv = packs
+        .iter()
+        .map(|p| p.cell_min_mv)
+        .filter(|&v| v > 0)
+        .min()
+        .unwrap_or(b.cell_min_mv);
+    let total_mv: u32 = if packs.is_empty() {
+        (b.voltage_v * 1000.0).max(0.0) as u32
+    } else {
+        packs.iter().map(|p| u32::from(p.voltage_mv)).sum()
+    };
+    let temps: Vec<f64> = packs
+        .iter()
+        .flat_map(|p| p.temps_c.iter().copied().filter(|t| t.is_finite()))
+        .collect();
+    let (temp_low, temp_high) = if !temps.is_empty() {
+        (
+            temps.iter().cloned().fold(f64::INFINITY, f64::min),
+            temps.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        )
+    } else if packs.is_empty() {
+        (b.temp_min_c, b.temp_max_c)
+    } else {
+        (
+            packs.iter().map(|p| p.temp_min_c).fold(b.temp_c, f64::min),
+            packs.iter().map(|p| p.temp_max_c).fold(b.temp_c, f64::max),
+        )
+    };
+    let dci = |c: f64| -> u16 {
+        if c.is_finite() {
+            (c * 10.0).round().clamp(0.0, 65535.0) as u16
+        } else {
+            0
+        }
+    };
+    let soc = b.soc_percent.round().clamp(0.0, 100.0) as u32;
+    let full_wh = if b.capacity_wh > 0.0 {
+        b.capacity_wh.round() as u32
+    } else {
+        packs.iter().map(|p| u32::from(p.full_charge)).sum::<u32>()
+    };
+    let remain_wh = if b.remaining_wh > 0.0 {
+        b.remaining_wh
+    } else {
+        full_wh as f64 * soc as f64 / 100.0
+    };
+    let (remain_min, charge_min): (u32, u32) = if b.power_w < -10.0 {
+        ((remain_wh / -b.power_w * 60.0).round().max(0.0) as u32, 0)
+    } else if b.power_w > 10.0 {
+        (
+            0,
+            (((full_wh as f64 - remain_wh).max(0.0) / b.power_w * 60.0)
+                .round()
+                .max(0.0) as u32),
+        )
+    } else {
+        (0, 0)
+    };
+    let cur_power = b.power_w.abs().round().clamp(0.0, u16::MAX as f64) as u32;
+    let count = if packs.is_empty() {
+        0
+    } else {
+        packs.len().min(255) as u8
+    };
+    let mut p = Vec::with_capacity(29);
+    p.extend_from_slice(&u16le(high_mv.into()));
+    p.extend_from_slice(&u16le(low_mv.into()));
+    p.extend_from_slice(&u16le(total_mv));
+    p.extend_from_slice(&u16le(dci(temp_low).into()));
+    p.extend_from_slice(&u16le(dci(temp_high).into()));
+    p.extend_from_slice(&u16le(dci(temp_low).into()));
+    p.extend_from_slice(&u16le(dci(temp_high).into()));
+    p.extend_from_slice(&u16le(soc));
+    p.extend_from_slice(&((b.current_a * 1000.0) as i32).to_le_bytes());
+    p.extend_from_slice(&u16le(cur_power));
+    p.extend_from_slice(&u16le(full_wh));
+    p.extend_from_slice(&u16le(remain_min));
+    p.extend_from_slice(&u16le(charge_min));
+    p.push(count);
+    p
 }
 
 /// `0x06` mode 0x10 battery record.
@@ -409,6 +519,7 @@ pub fn read_payload(cmd: [u8; 2], req: &[u8], ctx: &ReadCtx) -> Option<Vec<u8>> 
                 bsensor_valid,
             ))
         }
+        [0x05, 0x10] => Some(battery_allinfo_payload(st)),
         [0x06, 0x10] => {
             let idx = req.first().copied().unwrap_or(0);
             match st.can.batteries.get(idx as usize) {
@@ -538,6 +649,37 @@ mod tests {
         );
         let pf2 = parse_power_flow(&p2).unwrap();
         assert_eq!(pf2.addition_load_w, 4000 + 500 + 3000 - 700 - 100);
+    }
+
+    #[test]
+    fn battery_allinfo_carries_the_soc_for_the_main_screen() {
+        let mut st = State::default();
+        st.battery.soc_percent = 13.9;
+        st.battery.voltage_v = 52.4;
+        st.battery.capacity_wh = 10_000.0;
+        st.battery.power_w = -170.0;
+        st.can.batteries = vec![crate::telemetry::CanBattery {
+            voltage_mv: 52_000,
+            soc_percent: 14,
+            last_seen: 1,
+            cell_min_mv: 3310,
+            cell_max_mv: 3340,
+            temps_c: vec![18.0, 22.0],
+            ..Default::default()
+        }];
+        let p = battery_allinfo_payload(&st);
+        assert_eq!(p.len(), 29);
+        let u16_at = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as u32;
+        assert_eq!(u16_at(0), 3340);
+        assert_eq!(u16_at(2), 3310);
+        assert_eq!(u16_at(4), 52_000);
+        assert_eq!(u16_at(6), 180);
+        assert_eq!(u16_at(8), 220);
+        assert_eq!(u16_at(14), 14);
+        assert_eq!(u16_at(22), 10_000);
+        assert_eq!(p[28], 1);
+        let p = user_decision([0x05, 0x10], &Policy::default());
+        assert_eq!(p, Decision::Read);
     }
 
     #[test]
