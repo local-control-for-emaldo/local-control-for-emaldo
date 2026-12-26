@@ -1,23 +1,22 @@
 # Grid rewards and frequency-regulation operation modes
 
 Status: **implemented and live-validated on hardware** (2026-12-20), **off by
-default** (`driver.gridrewards.enabled = false`). Fast FCR actuation is gated
-behind `gridrewards.allow_fast_fcr` until validated on the operator's own
-installation (`gridrewards_benchmark` + prequalification rehearsal). Paid
-participation requires an external aggregator/balance-responsible contract
-([§6](#6-risks-and-safety-invariants), [§7.4](#74-what-remains-external-or-optional);
-see [`ISSUES.md`](ISSUES.md) §4).
+default**. Grid rewards shares the single Emaldo cloud switch
+(`driver.vendor_cloud.enabled`) and is enabled together with it after a
+one-time Emaldo account sign-in in **Base information → Integrations** (see
+[`DRIVER_OPERATION.md`](DRIVER_OPERATION.md#emaldo-cloud-and-grid-rewards-one-opt-in-switch-off-by-default)).
+There is no separate `gridrewards.enabled`, `gridrewards.ui_enabled`,
+`--grid-rewards-ui` flag or `LCE_GRID_REWARDS_UI` env switch. Fast FCR
+actuation is gated behind `gridrewards.allow_fast_fcr` until validated on the
+operator's own installation (`gridrewards_benchmark` + prequalification
+rehearsal). Paid participation requires an external aggregator/balance-responsible
+contract ([§6](#6-risks-and-safety-invariants),
+[§7.4](#74-what-remains-external-or-optional); see [`ISSUES.md`](ISSUES.md) §4).
 
-**Web UI visibility:** the **Grid rewards tab is hidden in the web UI by
-default**, because it has nothing to do until the operator has an
-aggregator contract. Show it explicitly with:
-- config: `gridrewards.ui_enabled: true` (independent of `gridrewards.enabled`); or
-- runtime: `--grid-rewards-ui` on the `lce` command line, or environment
-  `LCE_GRID_REWARDS_UI=1`.
-
-The setting is exposed to the page as `grid_rewards_ui` in `GET /api/v1/role`
-and follows configuration changes without restart. It only controls UI
-visibility; Grid rewards itself stays off unless `gridrewards.enabled` is on.
+**Web UI visibility:** the Grid rewards tab is shown while that shared Emaldo
+switch is on (`GET /api/v1/role` exposes it as `emaldo_enabled`, following
+config changes without restart). Turning the switch off disables both the
+cloud leg and Grid rewards.
 
 Evidence comes from three places:
 
@@ -400,9 +399,10 @@ keeping the rest local.
 
 ## 7. Current implementation and usage
 
-The feature is **off by default** (`driver.gridrewards.enabled = false`); when
-disabled it publishes no MQTT topics, creates no Home Assistant entities, and
-leaves the price planner's behaviour unchanged.
+The feature is **off by default** (the shared
+`driver.vendor_cloud.enabled = false` switch); when disabled it publishes no
+MQTT topics, creates no Home Assistant entities, and leaves the price
+planner's behaviour unchanged.
 
 ### 7.1 Folder boundary (removable as one unit)
 

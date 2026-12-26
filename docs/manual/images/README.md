@@ -17,7 +17,7 @@ same file name.
 
 Tips for re-capturing:
 
-- The bridge role adds the Logs tab; the manual describes the driver
+- The developer-only bridge build adds the Logs tab; the manual describes the driver
   role, so shots are taken with the driver running.
 - Best moments for `plan.png`/`history.png` are after a cheap night, when
   the chart shows real charge slots and a rising SOC.

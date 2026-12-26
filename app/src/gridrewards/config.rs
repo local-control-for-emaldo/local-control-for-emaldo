@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Configuration for grid rewards (`driver.gridrewards` in config.json).
-// Disabled by default; all fields have safe serde defaults so existing
-// installations are unaffected.
+// Off by default; enabled together with the single Emaldo cloud switch
+// (`driver.vendor_cloud.enabled`) after the one-time UAC sign-in. All fields
+// have safe serde defaults so existing installations are unaffected.
 
 use serde::{Deserialize, Serialize};
 
@@ -108,16 +109,12 @@ impl Default for UplinkConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Master switch. Off by default: no tasks run, no topics are published.
+    /// Effective runtime state, filled from the single Emaldo master switch
+    /// (`driver.vendor_cloud.enabled`) before each step. Not persisted as a
+    /// separate config field; both the official cloud leg and Grid rewards are
+    /// enabled together from the web UI after the Emaldo account sign-in.
+    #[serde(skip)]
     pub enabled: bool,
-    /// Show the Grid rewards tab and its controls in the web UI. Off by
-    /// default: without an aggregator/BRP contract and TSO prequalification
-    /// the tab is of no use to most owners. Enabled by `ui_enabled: true`
-    /// here (independent of `gridrewards.enabled`), at runtime with
-    /// `--grid-rewards-ui`, or with `LCE_GRID_REWARDS_UI=1`. Hiding the UI
-    /// does not change any Grid rewards behaviour (off unless `enabled`).
-    #[serde(default)]
-    pub ui_enabled: bool,
     /// `traditional` (scheduled windows alongside the price planner) or `ai`
     /// (co-optimise SOC headroom and reserved capacity with prices).
     pub reward_mode: RewardMode,
@@ -162,7 +159,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            ui_enabled: false,
             reward_mode: RewardMode::Traditional,
             paused: false,
             max_power_w: 0,

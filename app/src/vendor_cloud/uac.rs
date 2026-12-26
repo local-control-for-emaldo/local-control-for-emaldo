@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Johannes Wilm
 //
 // Minimal UAC/OAuth2 (issue #62) support for the vendor-cloud plan fetch.
-// This is the Rust counterpart of `emaldo_re/uac.py`: one headless refresh
-// (the human solves Turnstile once and seeds the refresh token) and the
-// authenticated gm=6 + JWE request/response envelope used by the app's
-// `get-charging-discharging-plans-v2-minute` endpoint.
+// This is the Rust counterpart of `emaldo_re/uac.py`: an interactive email/
+// password sign-in performed once from the web UI, headless refresh of the
+// rotated refresh token, and the authenticated gm=6 + JWE request/response
+// envelope used by the app's `get-charging-discharging-plans-v2-minute`
+// endpoint. Passwords are never stored or logged.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,7 @@ type Aes128Dec = cbc::Decryptor<aes::Aes128>;
 type HmacSha256 = Hmac<Sha256>;
 
 const UAC_ORIGIN: &str = "https://uac.emaldo.com";
+const UAC_LOGIN_PATH: &str = "/api/v1/auth/login-protected";
 const UAC_REFRESH_PATH: &str = "/api/v1/auth/refresh";
 const UAC_CLIENT_ID: &str = "emaldo_app";
 
@@ -57,6 +59,19 @@ struct UacState {
     access_token: String,
     #[serde(default)]
     expires_at: u64,
+    /// Account email shown in the UI (never a secret; password is not stored).
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    user_id: String,
+}
+
+/// What the web UI needs to know about the Emaldo account connection.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct UacStatus {
+    pub connected: bool,
+    pub email: String,
+    pub expires_at: u64,
 }
 
 fn state_path(state_dir: &Path) -> PathBuf {
@@ -88,6 +103,116 @@ fn save_state(state_dir: &Path, s: &UacState) -> Result<(), String> {
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(f);
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+pub fn has_credentials(state_dir: &Path, seed_refresh_token: &str) -> bool {
+    !seed_refresh_token.trim().is_empty() || !load_state(state_dir).refresh_token.trim().is_empty()
+}
+
+pub fn status(state_dir: &Path, seed_refresh_token: &str) -> UacStatus {
+    let st = load_state(state_dir);
+    UacStatus {
+        connected: has_credentials(state_dir, seed_refresh_token),
+        email: st.email,
+        expires_at: st.expires_at,
+    }
+}
+
+fn uac_post(path: &str, payload: &Value) -> Result<Value, String> {
+    if path != UAC_LOGIN_PATH && path != UAC_REFRESH_PATH {
+        return Err("UAC endpoint not allowed".into());
+    }
+    let raw = crate::https::https_post_headers(
+        &format!("{UAC_ORIGIN}{path}"),
+        payload.to_string().as_bytes(),
+        "application/json",
+        &[("User-Agent", USER_AGENT)],
+    )?;
+    serde_json::from_slice(&raw).map_err(|e| format!("UAC answer not JSON: {e}"))
+}
+
+fn token_data(env: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    env.get("data")
+        .and_then(|d| d.as_object())
+        .filter(|d| {
+            d.get("access_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            format!(
+                "UAC sign-in failed: {}",
+                env.get("message")
+                    .and_then(|m| m.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("no data")
+            )
+        })
+}
+
+fn apply_token_data(state: &mut UacState, data: &serde_json::Map<String, Value>, now: u64) {
+    let access = data
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let refresh = data
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.refresh_token.clone());
+    let expires_in = data
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600)
+        .clamp(60, 86_400);
+    state.access_token = access;
+    state.refresh_token = refresh;
+    state.expires_at = now + expires_in;
+    if let Some(user) = data.get("user").and_then(|u| u.as_object()) {
+        if state.email.is_empty() {
+            state.email = user
+                .get("email")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+        }
+        state.user_id = user
+            .get("id")
+            .or_else(|| user.get("user_id"))
+            .or_else(|| user.get("uid"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+    }
+}
+
+/// One-time interactive UAC login (email/password entered in the web UI).
+/// Stores only the OAuth tokens in the 0600 state file; the password is not
+/// persisted or logged.
+pub fn login(state_dir: &Path, email: &str, password: &str, now: u64) -> Result<(), String> {
+    let email = email.trim();
+    if email.is_empty() || password.is_empty() {
+        return Err("Emaldo email and password are required".into());
+    }
+    let env = uac_post(
+        UAC_LOGIN_PATH,
+        &json!({
+            "account": email,
+            "password": password,
+            "client_id": UAC_CLIENT_ID,
+        }),
+    )?;
+    let data = token_data(&env)?;
+    let mut state = load_state(state_dir);
+    state.email = email.to_string();
+    apply_token_data(&mut state, data, now);
+    if state.refresh_token.trim().is_empty() {
+        return Err("Emaldo sign-in returned no refresh token".into());
+    }
+    save_state(state_dir, &state)?;
+    Ok(())
 }
 
 fn b64url_encode(data: &[u8]) -> String {
@@ -214,46 +339,15 @@ fn refresh_uac(state_dir: &Path, state: &mut UacState, now: u64) -> Result<(), S
     if state.refresh_token.is_empty() {
         return Err("no UAC refresh token seeded".into());
     }
-    let body = json!({
-        "refresh_token": state.refresh_token,
-        "client_id": UAC_CLIENT_ID,
-    })
-    .to_string();
-    let url = format!("{UAC_ORIGIN}{UAC_REFRESH_PATH}");
-    let raw = crate::bridge::net::https_post_headers(
-        &url,
-        body.as_bytes(),
-        "application/json",
-        &[("User-Agent", USER_AGENT)],
+    let env = uac_post(
+        UAC_REFRESH_PATH,
+        &json!({
+            "refresh_token": state.refresh_token,
+            "client_id": UAC_CLIENT_ID,
+        }),
     )?;
-    let env: Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("UAC refresh not JSON: {e}"))?;
-    let data = env.get("data").filter(|d| d.is_object()).ok_or_else(|| {
-        format!(
-            "UAC refresh failed: {}",
-            env.get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("no data")
-        )
-    })?;
-    let access = data
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or("UAC refresh answer has no access_token")?;
-    let refresh = data
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(state.refresh_token.as_str());
-    let expires_in = data
-        .get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3600)
-        .clamp(60, 86_400);
-    state.access_token = access.to_string();
-    state.refresh_token = refresh.to_string();
-    state.expires_at = now + expires_in;
+    let data = token_data(&env)?;
+    apply_token_data(state, data, now);
     save_state(state_dir, state)
 }
 
@@ -272,7 +366,7 @@ fn request_plan(access_token: &str, ident: &Identity) -> Result<Value, String> {
     let body = format!("gm=6&json={}", percent_encode(&jwe));
     let url = format!("{DP_ORIGIN}{EP_PLAN}{}", params::APP_ID);
     let auth = format!("Bearer {access_token}");
-    let raw = crate::bridge::net::https_post_headers(
+    let raw = crate::https::https_post_headers(
         &url,
         body.as_bytes(),
         "application/x-www-form-urlencoded",
@@ -400,6 +494,7 @@ mod tests {
             refresh_token: "rt".into(),
             access_token: "at".into(),
             expires_at: 123,
+            ..Default::default()
         };
         save_state(&dir, &s).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -410,6 +505,26 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(load_state(&dir).refresh_token, "rt");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_response_extracts_oauth_pair_and_rejects_error() {
+        let env = json!({
+            "data": {
+                "access_token": "at",
+                "refresh_token": "rt2",
+                "expires_in": 7200,
+                "user": {"email": "person@example.test", "user_id": "u1"}
+            }
+        });
+        let mut st = UacState::default();
+        apply_token_data(&mut st, token_data(&env).unwrap(), 100);
+        assert_eq!(st.access_token, "at");
+        assert_eq!(st.refresh_token, "rt2");
+        assert_eq!(st.expires_at, 7300);
+        assert_eq!(st.email, "person@example.test");
+        assert_eq!(st.user_id, "u1");
+        assert!(token_data(&json!({"message": "bad credentials"})).is_err());
     }
 
     #[test]

@@ -268,23 +268,69 @@ fn the_savings_card_is_computed_only_when_switched_on() {
 }
 
 #[test]
-fn grid_rewards_tab_is_hidden_until_explicitly_enabled() {
+fn grid_rewards_tab_follows_the_single_emaldo_switch() {
     let server = server("grui");
-    assert!(!server.cfg.get().gridrewards.ui_enabled);
-    assert!(!server.cfg.get().gridrewards.enabled);
+    assert!(!server.cfg.get().vendor_cloud.enabled);
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
-    assert_eq!(role["grid_rewards_ui"], json!(false));
-    // Even an enabled grid rewards engine does not by itself show the UI.
+    assert_eq!(role["emaldo_enabled"], json!(false));
     {
         let mut c = server.cfg.get();
-        c.gridrewards.enabled = true;
+        c.vendor_cloud.enabled = true;
         server.cfg.save(&c).unwrap();
-        let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
-        assert_eq!(role["grid_rewards_ui"], json!(false));
     }
-    server.set_grid_rewards_ui(true);
+    server.set_emaldo_enabled(true);
     let (_, role) = send(&server, "GET", "/api/v1/role", "", Value::Null);
-    assert_eq!(role["grid_rewards_ui"], json!(true));
+    assert_eq!(role["emaldo_enabled"], json!(true));
+}
+
+#[test]
+fn emaldo_enable_requires_a_one_time_account_sign_in() {
+    let server = server("emaldo");
+    let admin = login(&server, "admin", ADMIN_PW);
+    let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
+    assert_eq!(status["enabled"], json!(false));
+    assert_eq!(status["connected"], json!(false));
+
+    // Directly flipping the config switch is refused before any UAC sign-in.
+    let (code, reply) = send(
+        &server,
+        "POST",
+        "/api/v1/config",
+        &admin,
+        json!({"vendor_cloud.enabled": true}),
+    );
+    assert_eq!(code, 400, "{reply}");
+    assert!(reply["error"].as_str().unwrap_or("").contains("Connect"));
+    assert!(!server.cfg.get().vendor_cloud.enabled);
+
+    let (code, reply) = send(&server, "POST", "/api/v1/emaldo/enable", &admin, json!({}));
+    assert_eq!(code, 400, "{reply}");
+    assert!(!server.cfg.get().vendor_cloud.enabled);
+
+    // Once the sign-in has stored a refresh token, the same switch enables
+    // the official cloud leg, its data/plan fetch and Grid rewards together.
+    std::fs::write(
+        server.cfg.dir().join("vendor_cloud_uac.json"),
+        r#"{"refresh_token":"rt","access_token":"","expires_at":0,"email":"person@example.test"}"#,
+    )
+    .unwrap();
+    let (code, reply) = send(&server, "POST", "/api/v1/emaldo/enable", &admin, json!({}));
+    assert_eq!(code, 200, "{reply}");
+    let cfg = server.cfg.get();
+    assert!(cfg.vendor_cloud.enabled);
+    assert!(cfg.vendor_cloud.plan_fetch);
+    assert!(cfg.vendor_cloud.metrics);
+    let (_, status) = send(&server, "GET", "/api/v1/emaldo", &admin, Value::Null);
+    assert_eq!(status["connected"], json!(true));
+    assert_eq!(status["email"], json!("person@example.test"));
+
+    let (code, reply) = send(&server, "POST", "/api/v1/emaldo/disable", &admin, json!({}));
+    assert_eq!(code, 200, "{reply}");
+    let cfg = server.cfg.get();
+    assert!(!cfg.vendor_cloud.enabled);
+    // The refresh token is kept, so enabling again does not ask for the
+    // password a second time ("at least once").
+    assert!(std::path::Path::new(&server.cfg.dir().join("vendor_cloud_uac.json")).exists());
 }
 
 #[test]
@@ -505,6 +551,14 @@ fn the_shell_script_keeps_the_solar_routing_and_fields() {
     );
     assert!(response.contains("pv_kwp_summary"), "kWp summary lost");
     assert!(response.contains("cfg_solar_mppts"), "MPPT field lost");
+    assert!(
+        response.contains("p_planner_settings"),
+        "Plan-page planner options lost"
+    );
+    assert!(
+        response.contains("emaldo_enable"),
+        "Emaldo account switch lost"
+    );
 }
 
 /// The Overview hides the devices a home does not have, so the status reply
@@ -581,15 +635,20 @@ fn gridrewards_http_snapshot_and_commands() {
     );
     let (code, snap) = send(&server, "GET", "/api/v1/gridrewards", &admin, Value::Null);
     assert_eq!(code, 200);
-    assert_eq!(snap["config"]["enabled"], json!(false));
+    assert!(snap["config"].get("enabled").is_none());
     assert_eq!(snap["tasks"], json!([]));
+    {
+        let mut c = server.cfg.get();
+        c.vendor_cloud.enabled = true;
+        server.cfg.save(&c).unwrap();
+    }
 
     let (code, r) = send(
         &server,
         "POST",
         "/api/v1/cmd",
         &admin,
-        json!({"cmd": "gridrewards_configure", "args": {"enabled": true, "reward_mode": "ai"}}),
+        json!({"cmd": "gridrewards_configure", "args": {"reward_mode": "ai"}}),
     );
     assert_eq!(code, 200, "{r}");
     let now = crate::telemetry::now_unix() as i64;
@@ -607,7 +666,6 @@ fn gridrewards_http_snapshot_and_commands() {
     assert_eq!(code, 200, "{r}");
 
     let (_, snap) = send(&server, "GET", "/api/v1/gridrewards", &admin, Value::Null);
-    assert_eq!(snap["config"]["enabled"], json!(true));
     assert_eq!(snap["config"]["reward_mode"], json!("ai"));
     assert_eq!(snap["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(snap["tasks"][0]["id"], json!("http-mfrr"));

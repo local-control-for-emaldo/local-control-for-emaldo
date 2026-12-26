@@ -11,12 +11,12 @@ assumption), a stock unit becomes an unmanaged battery.
 
 This repository ("Local control for Emaldo") is a community effort to keep
 Power Core batteries **fully local**. One Rust binary, `lce`
-(`local-control-for-emaldo`), does the work in one of **two
-roles** — it either keeps the vendor app and takes over its cloud, or it
-replaces the vendor app on the buses (telemetry, cost-optimal planning, Home
-Assistant, e-ink display and the **built-in EV charger**) — plus shared
-reverse-engineering and test bench tooling. The roles differ in what they keep
-and what they give up.
+(`local-control-for-emaldo`), replaces the vendor app on the buses — telemetry,
+cost-optimal planning, Home Assistant, e-ink display and the **built-in EV
+charger** — plus shared reverse-engineering and test bench tooling. A
+**developer-only bridge role** (compiled in only with `--features bridge`) can
+front the vendor app's cloud path during research; it is not part of the
+release binaries.
 
 ## Documentation & screenshots
 
@@ -32,31 +32,32 @@ The full documentation
 **[local-control-for-emaldo.github.io/local-control-for-emaldo](https://local-control-for-emaldo.github.io/local-control-for-emaldo/)**
 and lives in the [`docs/`](docs/) folder of this repository.
 
-## One binary, two roles
+## One binary, driver first
 
-The two approaches are **one Rust package** (`app/`, binary
-`lce`) with two roles selected by the leading command word:
+The released role is the **driver** (`lce driver`, unit `lce-driver.service`):
+it owns the hardware directly.
 
 | role | command | what it does |
 |---|---|---|
-| **bridge** | `lce run --config /root/emaldo-local/config.json` | keeps the **stock vendor app** as hardware controller and intercepts its cloud: vendor REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`; `mode local` pins the vendor names in a managed `/etc/hosts` block, adds `prohibit` routes for vendor + public-DNS addresses, closes cellular; `mode vendor` undoes all of it. Details: [`app/BRIDGE.md`](app/BRIDGE.md), operations: [`app/OPERATIONS.md`](app/OPERATIONS.md) |
-| **driver** | `lce driver --config /root/emaldo-local/config.json` | becomes the hardware controller itself: Modbus inverter, CAN BMS, b-sensor grid meter, MCU link, **built-in EV charger**, Nordpool prices + Open-Meteo PV forecast, on-box planner, web UI on `:4443`, MQTT/Home Assistant discovery. Bus writes are **on by default**; `--read-only` makes a run observe only |
+| **driver** (default, released) | `lce driver --config /root/emaldo-local/config.json` | becomes the hardware controller itself: Modbus inverter, CAN BMS, b-sensor grid meter, MCU link, **built-in EV charger**, Nordpool prices + Open-Meteo PV forecast, on-box planner, web UI on `:4443`, MQTT/Home Assistant discovery. Bus writes are **on by default**; `--read-only` makes a run observe only |
+| **bridge** (developer build only) | `cargo build --features bridge`, then `lce run --config /root/emaldo-local/config.json` | research/developer role: keeps the **stock vendor app** as hardware controller and intercepts its cloud (vendor REST on `:443`, E2E relay `:1050/:1051`, local resolver `:53`, control socket `:1052`, operator UI `:4443`). Not present in the tagged GitHub release binaries; see [`app/BRIDGE.md`](app/BRIDGE.md) and [`app/OPERATIONS.md`](app/OPERATIONS.md) |
 
-Both roles ship in one artifact (`/root/emaldo-local/lce`) as two systemd
-units. They are not designed to drive the same bus at once, so a box runs one
-of them as the controller:
+Release binaries are built **without** the bridge feature. The developer build
+still shares one config file (`/root/emaldo-local/config.json`), one web
+document and one telemetry model. The two roles are not designed to drive the
+same bus at once, so a box runs one of them as the controller:
 
-- **driver-led** (our current live unit): `lce-driver.service` owns the buses
-  with control writes **on** — telemetry, planner, Home Assistant and the
+- **driver-led** (the normal, released setup): `lce-driver.service` owns the
+  buses with control writes **on** — telemetry, planner, Home Assistant and the
   built-in EV charger; the vendor app is stopped.
-- **vendor + bridge** (the stock-arrangement fallback): `lce.service` runs in
-  front of the vendor app (`Before=monitor.service`, so it listens before the
-  app dials), and `lce-driver.service` may run *read-only* beside it for
-  telemetry. Bridge RSS 3.8 MB, driver RSS 3.1 MB.
+- **vendor + bridge** (developer/research arrangement, custom build only):
+  `lce.service` runs in front of the vendor app (`Before=monitor.service`, so it
+  listens before the app dials), and `lce-driver.service` may run *read-only*
+  beside it for telemetry. Bridge RSS 3.8 MB, driver RSS 3.1 MB.
 
 ### Vendor app version compatibility
 
-- **bridge** — works with vendor app versions up to the **v2.35.x line**
+- **bridge (developer-only build)** — works with vendor app versions up to the **v2.35.x line**
   (v2.35.3 on the emulator, v2.35.5 on the live unit). **v2.35.7 does not
   work in bridge mode**: that release changed how the app reaches its
   gateway — a vendor-run DoH resolver bypasses `/etc/hosts` and the local
@@ -76,7 +77,7 @@ forced minimum — any app that logs in gets it swapped in place, without the
 product release advancing. A live Danish unit examined 2026-12-21 reported
 2.31.1 while running a byte-identical **2.36.8** gateway
 ([`docs/FINDINGS.md`](docs/FINDINGS.md) → "A live Danish production rootfs").
-The consequence: **the bridge is currently only usable on boxes that still
+The consequence: **the developer-only bridge is currently only usable on boxes that still
 carry a ≤ v2.35.x gateway** — in practice, owners who took a backup of the
 vendor app before the forced update and restore that copy (the gateway swap
 is unsigned, so a backed-up older `/root/bin/app` can be put back). Every
@@ -88,14 +89,15 @@ cloud can also be OTA-moved off a bridge-compatible gateway at any time.
 
 ## Access & isolation
 
-How to get **SSH access** to a Power Core module, **persist** it, and **shut
-the vendor out** (cloud + its remote-access tunnel) — plus the safety and
+The supported takeover route is the **USB method** in
+[`docs/takeover/`](docs/takeover/README.md). How to **persist** SSH access and
+**shut the vendor out** (cloud + its remote-access tunnel) — plus the safety and
 reversal steps — is in [`docs/ACCESS.md`](docs/ACCESS.md). Read it before
 changing anything on a live box.
 
 ### Status 
 
-| | bridge role | driver role |
+| | bridge role (developer build) | driver role (released) |
 |---|---|---|
 | On the live unit | **yes** — `mode local`: module logs in, E2E session live seconds after a restart, vendor egress closed (8 `prohibit` routes), cellular closed, operator UI with PBKDF2 + cookie session + CSRF header + LAN gate | **yes** — Modbus/CAN/meter telemetry, prices, solar forecast, planner in `optimize` mode, PWA UI, **built-in EV charger**; bus attached, control writes enabled and live-verified |
 | Control writes | through the vendor app's own E2E commands (`0x1a` override write proven end-to-end in the emulator; the HA optimizer uses this path) | FC16 setpoint writes to `0x0FD8` behind the gates — live-verified end to end: the optimizer's setpoint physically charges/discharges the bank ([`docs/DRIVER_OPERATION.md`](docs/DRIVER_OPERATION.md)) |
@@ -158,7 +160,7 @@ recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 README.md            this file
 app/                 the single Rust package (binary `lce`, two roles)
   README.md            driver role + the shared runtime (telemetry, web, MQTT)
-  BRIDGE.md            bridge role design
+  BRIDGE.md            developer-only bridge role design (`--features bridge`)
   OPERATIONS.md        operating it on a battery: install, mode switch, rollback
   deploy/              deploy.sh, install.sh, uninstall.sh, lce.service
   src/  src/bridge/  src/web/  static/  Cargo.toml  build.rs  .cargo/

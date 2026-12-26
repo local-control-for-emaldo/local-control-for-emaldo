@@ -144,7 +144,8 @@ pub fn live(state: &State, app_uptime: Duration) -> Report {
     report(sections)
 }
 
-/// `live` without battery telemetry, for the bridge role.
+/// `live` without battery telemetry, for the developer-only bridge role.
+#[cfg(feature = "bridge")]
 pub fn live_machine() -> Report {
     report(machine::sections(&Source::system(), SAMPLE_SPAN))
 }

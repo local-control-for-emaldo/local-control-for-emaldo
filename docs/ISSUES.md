@@ -61,9 +61,9 @@ is external to `lce`:
   over inverter control; no public Emaldo CM10 wiring guide and compatibility
   PDF of 2026-10-27 predates the Emaldo–CheckWatt split) integrates with
   `lce`'s webhook/task API. See `docs/GRID_REWARDS.md` §7.4. Because of
-  this the Grid rewards web UI tab is hidden by default
-  (`gridrewards.ui_enabled`, `--grid-rewards-ui`, or `LCE_GRID_REWARDS_UI=1`
-  to show). `gridrewards.allow_fast_fcr` defaults to
+  this Grid rewards is off by default and shared with the Emaldo cloud switch
+  (enabled together only after the one-time Emaldo account sign-in).
+  `gridrewards.allow_fast_fcr` defaults to
   `false` until the operator enables it after `gridrewards_benchmark` and a
   live rehearsal. Downward balancing (charging) requires a fresh grid meter
   (`hardware.meter_enabled = true`) for the hard-limits fuse guard.

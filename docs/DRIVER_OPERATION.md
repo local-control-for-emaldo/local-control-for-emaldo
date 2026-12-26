@@ -13,7 +13,7 @@ bus. Two claimants run the module the same way, so they cannot coexist:
 |---|---|---|
 | vendor stack | `monitor.service`, `monitor-dog.service` (`/root/bin/app`) | MCU, CAN, display, cloud |
 | our driver | `lce-driver.service` | MCU, CAN, display, MQTT |
-| our bridge | `lce.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** |
+| our bridge (developer build only) | `lce.service` | vendor REST/e2e front, DNS, web UI. **No hardware.** Not in release binaries. |
 
 `lce-driver.service` declares `Conflicts=lce.service
 monitor.service`, so starting it stops the other two automatically. That is
@@ -192,7 +192,7 @@ is reported once in the local log (`warn [otlp] post to … failed`) and again
 when shipping resumes. Lines printed directly rather than through
 `add_event` (the startup banner, `ev:`, `can listener:`) stay local only.
 
-## Vendor cloud presence (opt-in, off by default)
+## Emaldo cloud and Grid rewards (one opt-in switch, off by default)
 
 `app/src/vendor_cloud/` can hold the unit's presence at the **official
 Emaldo servers** while the driver owns the hardware: the cloud keeps seeing
@@ -202,7 +202,24 @@ reward/participation reasons only — and it is meaningless if the vendor
 cloud disappears, so it is built as a removable seam (like the Grid rewards
 folder): delete `app/src/vendor_cloud/` plus the
 `[vendor_cloud] seam`-marked lines in `main.rs`, `config.rs` and
-`bridge/net.rs` and nothing else changes.
+`https.rs` and nothing else changes.
+
+**One switch for both features.** Grid rewards and the vendor-cloud leg share
+one setting, `driver.vendor_cloud.enabled` (default **false**). There is no
+separate `gridrewards.enabled`, `gridrewards.ui_enabled`, CLI flag or env
+override; the Grid rewards tab is shown exactly while this switch is on. The
+web UI exposes it once under **Base information → Integrations → Emaldo cloud,
+official app and Grid rewards** and requires a one-time Emaldo account sign-in:
+
+- Enter the Emaldo **email and password** and press **Connect and enable**
+  (`POST /api/v1/emaldo/connect`). The driver signs in through Emaldo's UAC
+  endpoint (`/api/v1/auth/login-protected`), stores only the revocable OAuth
+  refresh token in the 0600 state file `<state_dir>/vendor_cloud_uac.json`,
+  and sets `vendor_cloud.enabled`, `plan_fetch` and `metrics` on together.
+  The password is never stored or logged.
+- Enabling the switch through the config API before any account sign-in is
+  refused. **Disable** turns the feature off without deleting the refresh
+  token, so enabling again does not ask for the password a second time.
 
 **What it does, in order of aggressiveness (all behind
 `driver.vendor_cloud.enabled`, default false):**
@@ -220,7 +237,7 @@ folder): delete `app/src/vendor_cloud/` plus the
   flags are answered with neutral/valid values so its screens do not wait
   for timeouts. This is read-only — building an answer touches no hardware.
 - **Cloud data freshness** (`vendor_cloud.telemetry`, default on, and
-  `vendor_cloud.metrics`, default **off**): the driver submits the
+  `vendor_cloud.metrics`, set on by the one-time UI enable): the driver submits the
   gateway's own `submit-sync-24h` peripheral snapshot (every
   `sync24h_secs`, default 6 h) and, when `metrics` is enabled, the
   `submit-v2` metrics uplink on `dp.emaldo.com` (every `metrics_secs`,
@@ -278,16 +295,18 @@ folder): delete `app/src/vendor_cloud/` plus the
   The device cloud token cannot call the user-auth stats endpoint
   (`get-charging-discharging-plans-v2-minute` answers `Status -12`), so
   there are two user-session paths:
-  - **Automatic** (`vendor_cloud.plan_fetch`, default off): the REST thread
-    refreshes a seeded UAC/OAuth2 refresh token at `uac.emaldo.com`
-    (`/api/v1/auth/refresh`) and polls the read-only plan endpoint on
-    `dp.emaldo.com` with `gm=6` + JWE + `Authorization: Bearer` (issue #62),
-    every `plan_refresh_secs` (clamped 300–86400 s, default 3600). The
-    rotated refresh token/access expiry are kept in the 0600 state file
-    `<state_dir>/vendor_cloud_uac.json`; a one-time bootstrap token can be
-    supplied as `plan_refresh_token` (masked in the settings API). This is
-    the only user-auth path and only ever calls that one read-only plan
-    endpoint; it never calls `/home/e2e-login/` or `/bmt/e2e-user-login/`.
+  - **Automatic** (`vendor_cloud.plan_fetch`, set on by the one-time UI
+    enable): the REST thread refreshes the UAC/OAuth2 refresh token from
+    that interactive sign-in at `uac.emaldo.com` (`/api/v1/auth/refresh`)
+    and polls the read-only plan endpoint on `dp.emaldo.com` with `gm=6` +
+    JWE + `Authorization: Bearer` (issue #62), every `plan_refresh_secs`
+    (clamped 300–86400 s, default 3600). The rotated refresh token/access
+    expiry are kept in the same 0600 state file
+    `<state_dir>/vendor_cloud_uac.json`; an advanced bootstrap token can
+    still be supplied as `plan_refresh_token` (masked in the settings API).
+    This is the only user-auth path and only ever calls that one read-only
+    plan endpoint; it never calls `/home/e2e-login/` or
+    `/bmt/e2e-user-login/`.
   - **Manual fallback**: `emaldo_re schedule --export plan.json` (phone/user
     session) → drop at `<state_dir>/vendor_cloud_plan_input.json`; the REST
     thread ingests it on modification.
@@ -298,11 +317,14 @@ folder): delete `app/src/vendor_cloud/` plus the
 
 **Rails enforced by construction** (not by policy):
 
-- Exactly four REST endpoints are ever called, via a compile-time allowlist:
-  `/bmt/e2e-bmt-login/`, `/bmt/iot-online/`, `/bmt/submit-sync-24h/` and
-  `/bmt/metrics/auth/submit-v2/` (the last on `dp.emaldo.com`). The OTA
-  manifest endpoint (`get-latest-ver-url`), upgrade logs, the MQTT broker
-  and the rest of the dp data plane are never touched.
+- REST calls are limited to a compile-time allowlist: the device-plane
+  endpoints `/bmt/e2e-bmt-login/`, `/bmt/iot-online/`,
+  `/bmt/submit-sync-24h/` and `/bmt/metrics/auth/submit-v2/` (the last on
+  `dp.emaldo.com`), plus the UAC account calls `/api/v1/auth/login-protected`
+  and `/api/v1/auth/refresh` on `uac.emaldo.com` and the single read-only
+  plan endpoint `/bmt/stats/get-charging-discharging-plans-v2-minute/` on
+  `dp.emaldo.com`. The OTA manifest endpoint (`get-latest-ver-url`), upgrade
+  logs, the MQTT broker and the rest of the dp data plane are never touched.
 - Destructive vendor commands (reboot/reset family) and the vendor's
   reverse-SSH diag channel (`dc_act`) are **never answered under any flag
   combination** — rebooting or resetting hardware under driver control
@@ -311,9 +333,8 @@ folder): delete `app/src/vendor_cloud/` plus the
 - Turning the feature off (`vendor_cloud.enabled = false`, the default)
   produces exactly zero vendor traffic; the two background threads idle.
 
-Configuration lives in the `driver` sub-object of config.json (no web UI
-switch — this deliberately re-opens vendor egress and should be a
-deliberate, operator-made change):
+Configuration lives in the `driver` sub-object of config.json; this is the
+state written when the web UI switch enables the feature:
 
     "driver": {
       "vendor_cloud": {
@@ -324,9 +345,9 @@ deliberate, operator-made change):
         "push_secs": 10,
         "telemetry": true,
         "sync24h_secs": 21600,
-        "metrics": false,
+        "metrics": true,
         "metrics_secs": 300,
-        "plan_fetch": false,
+        "plan_fetch": true,
         "plan_refresh_secs": 3600,
         "commands": { "diagnostics": true, "control": false, "ack_ota": true }
       }

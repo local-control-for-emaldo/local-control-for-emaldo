@@ -10,7 +10,7 @@
 // verbs). It is meaningless once Emaldo is gone. Removal: delete this
 // directory, the `mod vendor_cloud;` + `vendor_cloud::start(...)` lines in
 // main.rs, the `vendor_cloud` field + its mask entries in config.rs, and
-// `https_post_headers` in bridge/net.rs — every touch point outside this
+// `https_post_headers` in https.rs — every touch point outside this
 // folder carries a `[vendor_cloud] seam` marker.
 //
 // Purpose: vendor-side presence for grid rewards and similar — the official
@@ -49,10 +49,13 @@
 //     and stay ignored even with control on.
 //
 // Nothing here runs unless `driver.vendor_cloud.enabled` is true in
-// config.json; the default is off, and the web UI does not expose the
-// switch. Turning it on re-opens vendor egress for this unit — see
-// bucket/driver-vendor-cloud.md for the investigation behind the design,
-// the proven cadences (2026-11 VendorLeg) and the open questions.
+// config.json. It is the single Emaldo cloud + Grid rewards switch: off by
+// default, and enabled from Base information -> Integrations only after a
+// one-time UAC sign-in with the account email/password (the password is not
+// stored; the refresh token lives in a 0600 state file). Turning it on
+// re-opens vendor egress for this unit — see bucket/driver-vendor-cloud.md
+// for the investigation behind the design, the proven cadences (2026-11
+// VendorLeg) and the open questions.
 //
 // Wire facts (docs/API.md §Firmware Module API, docs/PROTOCOL.md):
 //   * REST: gm=2 envelope — `gm=2&iv=<16 alnum>&json=<b64 AES-256-CBC>(
@@ -174,8 +177,9 @@ impl Session {
 }
 
 /// Settings live in the `driver` sub-object of config.json:
-/// `"vendor_cloud": { "enabled": true, ... }`. Off by default; the web UI
-/// does not expose them.
+/// `"vendor_cloud": { "enabled": true, ... }`. The single `enabled` switch is
+/// exposed under Base information -> Integrations after the one-time UAC
+/// sign-in; the remaining knobs stay config-file/advanced.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VendorCloudConfig {
@@ -591,7 +595,7 @@ pub fn gm2_post(
     let token_f = encode_field(2, Some(&iv), token);
     let body = format!("gm=2&iv={iv}&json={json_f}&token={token_f}");
     let url = format!("{base_url}{endpoint}{}", params::APP_ID);
-    let raw = crate::bridge::net::https_post_headers(
+    let raw = crate::https::https_post_headers(
         &url,
         body.as_bytes(),
         "application/x-www-form-urlencoded",

@@ -62,9 +62,9 @@ pub struct WebServer {
     /// External car charger control, set once the driver has started it.
     ocpp: std::sync::OnceLock<Arc<crate::ev_driver::EvHub>>,
     tls: Option<Arc<rustls::ServerConfig>>,
-    /// Whether the Grid rewards tab is shown in the UI (runtime flag /
-    /// `gridrewards.ui_enabled`). Atomic so config reloads can flip it.
-    grid_rewards_ui: std::sync::atomic::AtomicBool,
+    /// Whether the Emaldo cloud / Grid rewards UI is shown (single master
+    /// switch `vendor_cloud.enabled`). Atomic so config reloads can flip it.
+    emaldo_enabled: std::sync::atomic::AtomicBool,
     /// Last external-call time per rate-limit bucket (key = route/host), so the
     /// keyless upstreams (EDS, Nominatim, MET Norway, Open-Meteo) are not
     /// hammered. Their terms forbid aggressive polling.
@@ -106,7 +106,7 @@ impl WebServer {
             on_cmd: Mutex::new(None),
             ocpp: std::sync::OnceLock::new(),
             tls,
-            grid_rewards_ui: std::sync::atomic::AtomicBool::new(false),
+            emaldo_enabled: std::sync::atomic::AtomicBool::new(false),
             ext_calls: Mutex::new(HashMap::new()),
         })
     }
@@ -147,9 +147,7 @@ impl WebServer {
                         // for the LAN, and the CELLULAR address counts as
                         // outside it.
                         let web = me.cfg.get().web.clone();
-                        if web.lan_only
-                            && !crate::bridge::config::lan_allowed(&web.lan_cidrs, peer.ip())
-                        {
+                        if web.lan_only && !crate::util::lan_allowed(&web.lan_cidrs, peer.ip()) {
                             me.telem.add_event(
                                 "warn",
                                 "web",
@@ -192,8 +190,8 @@ impl WebServer {
     /// Plain-HTTP listener for LAN use (`web.http_listen_addr`). Always
     /// enforces the loopback/`lan_cidrs` boundary, whatever `lan_only`
     /// says: a credential-carrying page without TLS stays on the LAN.
-    pub fn set_grid_rewards_ui(&self, on: bool) {
-        self.grid_rewards_ui
+    pub fn set_emaldo_enabled(&self, on: bool) {
+        self.emaldo_enabled
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -234,7 +232,7 @@ impl WebServer {
                         match listener.accept() {
                             Ok((stream, peer)) => {
                                 let web = me.cfg.get().web.clone();
-                                if !crate::bridge::config::lan_allowed(&web.lan_cidrs, peer.ip()) {
+                                if !crate::util::lan_allowed(&web.lan_cidrs, peer.ip()) {
                                     drop(stream);
                                     continue;
                                 }
@@ -263,7 +261,7 @@ impl WebServer {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         let web = me.cfg.get().web.clone();
-                        if !crate::bridge::config::lan_allowed(&web.lan_cidrs, peer.ip()) {
+                        if !crate::util::lan_allowed(&web.lan_cidrs, peer.ip()) {
                             me.telem.add_event(
                                 "warn",
                                 "web",
@@ -446,9 +444,63 @@ impl WebServer {
                     "authed": user.is_some(),
                     "user": user.as_ref().map(|u| &u.name),
                     "access": user.as_ref().map(|u| u.access),
-                    "grid_rewards_ui": self.grid_rewards_ui.load(std::sync::atomic::Ordering::Relaxed),
+                    "emaldo_enabled": self.emaldo_enabled.load(std::sync::atomic::Ordering::Relaxed),
                 });
                 let _ = respond_json(stream, 200, &body);
+            }
+            ("GET", "/api/v1/emaldo") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                let _ = respond_json(stream, 200, &self.emaldo_status_json());
+            }
+            ("POST", "/api/v1/emaldo/connect") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                self.emaldo_connect(stream, &body);
+            }
+            ("POST", "/api/v1/emaldo/enable") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                match self.apply_emaldo_switch(true) {
+                    Ok(v) => {
+                        let _ = respond_json(
+                            stream,
+                            200,
+                            &serde_json::json!({"ok": true, "status": v}),
+                        );
+                    }
+                    Err((status, error)) => {
+                        let _ = respond_json(
+                            stream,
+                            status,
+                            &serde_json::json!({"ok": false, "error": error}),
+                        );
+                    }
+                }
+            }
+            ("POST", "/api/v1/emaldo/disable") => {
+                if !self.check_auth(stream, &headers) {
+                    return;
+                }
+                match self.apply_emaldo_switch(false) {
+                    Ok(v) => {
+                        let _ = respond_json(
+                            stream,
+                            200,
+                            &serde_json::json!({"ok": true, "status": v}),
+                        );
+                    }
+                    Err((status, error)) => {
+                        let _ = respond_json(
+                            stream,
+                            status,
+                            &serde_json::json!({"ok": false, "error": error}),
+                        );
+                    }
+                }
             }
             ("POST", "/api/v1/login") => self.handle_login(stream, &body, secure),
             ("GET", "/api/v1/live") => {
@@ -979,12 +1031,30 @@ impl WebServer {
                     return;
                 }
                 let cfg = self.cfg.get();
+                // Planner-specific settings edited on the Plan page can be
+                // previewed before they are applied. Only the selected
+                // planner's map is overridden for this one preview call.
+                let mut policy = cfg.policy.clone();
+                if let Some(obj) = req.get("settings").and_then(|v| v.as_object()) {
+                    let mut map = lce_planner_api::Settings::new();
+                    for (k, v) in obj {
+                        if let Ok(val) =
+                            serde_json::from_value::<lce_planner_api::SettingValue>(v.clone())
+                        {
+                            map.insert(k.clone(), val);
+                        }
+                    }
+                    policy
+                        .optimizer
+                        .planner_settings
+                        .insert(planner.clone(), map);
+                }
                 let st = self.telem.current();
                 // Learned inputs, same as the live engine (rebuilt here per
                 // request; the preview is user-initiated, not per tick).
                 let forecast = crate::loadforecast::from_dir_with(
                     &self.history_dir(),
-                    &cfg.policy.optimizer.load_temp,
+                    &policy.optimizer.load_temp,
                 );
                 let solar_cal = crate::solarcal::learn_dir(&self.history_dir());
                 let ctx = crate::policy::PlannerContext {
@@ -997,7 +1067,7 @@ impl WebServer {
                     ),
                 };
                 match crate::policy::preview_plan_with_inputs(
-                    &cfg.policy,
+                    &policy,
                     &st,
                     &planner,
                     Some(&forecast),
@@ -1303,7 +1373,22 @@ impl WebServer {
                 }
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let target = match req["role"].as_str().unwrap_or("") {
-                    "bridge" => "lce.service",
+                    "bridge" => {
+                        #[cfg(feature = "bridge")]
+                        {
+                            "lce.service"
+                        }
+                        #[cfg(not(feature = "bridge"))]
+                        {
+                            let _ = respond(
+                                stream,
+                                400,
+                                "application/json",
+                                br#"{"error":"bridge role is not included in this driver-only build"}"#,
+                            );
+                            return;
+                        }
+                    }
                     "driver" => "lce-driver.service",
                     other => {
                         let _ = respond(
@@ -1526,6 +1611,103 @@ impl WebServer {
             self.cfg.dir()
         } else {
             std::path::PathBuf::from(sd)
+        }
+    }
+
+    fn emaldo_status_json(&self) -> serde_json::Value {
+        let cfg = self.cfg.get();
+        let st =
+            crate::vendor_cloud::uac::status(&self.cfg.dir(), &cfg.vendor_cloud.plan_refresh_token);
+        serde_json::json!({
+            "enabled": cfg.vendor_cloud.enabled,
+            "connected": st.connected,
+            "email": st.email,
+            "expires_at": st.expires_at,
+            "plan_fetch": cfg.vendor_cloud.plan_fetch,
+            "metrics": cfg.vendor_cloud.metrics,
+        })
+    }
+
+    fn apply_emaldo_switch(&self, on: bool) -> Result<serde_json::Value, (u16, String)> {
+        let mut cfg = self.cfg.get();
+        if on {
+            if !crate::vendor_cloud::uac::has_credentials(
+                &self.cfg.dir(),
+                &cfg.vendor_cloud.plan_refresh_token,
+            ) {
+                return Err((
+                    400,
+                    "Enter your Emaldo email and password to connect the account first.".into(),
+                ));
+            }
+            cfg.vendor_cloud.enabled = true;
+            // The cloud leg is only useful with live app data and the cloud
+            // plan; these are part of the one Emaldo switch.
+            cfg.vendor_cloud.plan_fetch = true;
+            cfg.vendor_cloud.metrics = true;
+        } else {
+            cfg.vendor_cloud.enabled = false;
+        }
+        self.cfg
+            .save(&cfg)
+            .map_err(|e| (500, format!("save failed: {e}")))?;
+        if let Some(f) = self.on_config_change.lock().unwrap().clone() {
+            f();
+        }
+        self.telem.add_event(
+            "info",
+            "vendor_cloud",
+            if on {
+                "Emaldo cloud and Grid rewards enabled"
+            } else {
+                "Emaldo cloud and Grid rewards disabled"
+            },
+        );
+        Ok(self.emaldo_status_json())
+    }
+
+    fn emaldo_connect(&self, stream: &mut impl Write, body: &[u8]) {
+        let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let email = req["email"].as_str().unwrap_or("");
+        let password = req["password"].as_str().unwrap_or("");
+        if email.trim().is_empty() || password.is_empty() {
+            let _ = respond_json(
+                stream,
+                400,
+                &serde_json::json!({"ok": false, "error": "Emaldo email and password are required"}),
+            );
+            return;
+        }
+        let now = crate::telemetry::now_unix();
+        match crate::vendor_cloud::uac::login(&self.cfg.dir(), email, password, now) {
+            Ok(()) => {
+                self.telem.add_event(
+                    "info",
+                    "vendor_cloud",
+                    format!("Emaldo account connected ({})", email.trim()),
+                );
+                match self.apply_emaldo_switch(true) {
+                    Ok(v) => {
+                        let _ = respond_json(
+                            stream,
+                            200,
+                            &serde_json::json!({"ok": true, "status": v}),
+                        );
+                    }
+                    Err((status, error)) => {
+                        let _ = respond_json(
+                            stream,
+                            status,
+                            &serde_json::json!({"ok": false, "error": error}),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.telem
+                    .add_event("warn", "vendor_cloud", "Emaldo account sign-in failed");
+                let _ = respond_json(stream, 400, &serde_json::json!({"ok": false, "error": e}));
+            }
         }
     }
 
@@ -1770,6 +1952,25 @@ impl WebServer {
             }
         };
         self.cfg.merge_secrets(&mut in_cfg);
+        // Enabling the single Emaldo cloud / Grid rewards switch requires a
+        // UAC sign-in first (entered once in the web UI; only the refresh
+        // token is kept on the device).
+        if in_cfg.vendor_cloud.enabled
+            && !self.cfg.get().vendor_cloud.enabled
+            && !crate::vendor_cloud::uac::has_credentials(
+                &self.cfg.dir(),
+                &in_cfg.vendor_cloud.plan_refresh_token,
+            )
+        {
+            let _ = respond_json(
+                stream,
+                400,
+                &serde_json::json!({
+                    "error": "Connect your Emaldo account with email and password first (Base information → Integrations)."
+                }),
+            );
+            return;
+        }
         // The fuse guard protects the installation: out-of-range values are
         // rejected, not silently widened, so a broken client cannot raise
         // the limit unnoticed.

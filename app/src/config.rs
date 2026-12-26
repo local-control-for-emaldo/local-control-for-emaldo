@@ -2838,9 +2838,12 @@ impl crate::policy::PolicySource for Store {
     }
     // [gridrewards] seam
     fn balancing_windows(&self, now: i64) -> Vec<lce_planner_api::BalancingWindow> {
+        let cfg = self.get();
+        let mut gr = cfg.gridrewards;
+        gr.enabled = cfg.vendor_cloud.enabled;
         crate::gridrewards::optimize::windows_for_planner(
             &self.gridrewards.list(),
-            &self.get().gridrewards,
+            &gr,
             &self.policy(),
             now,
         )
@@ -3423,6 +3426,7 @@ mod shared_doc_tests {
         assert!(!hw.display_clear_on_start);
     }
 
+    #[cfg(feature = "bridge")]
     #[test]
     fn the_driver_writes_by_default_and_the_bridge_does_not() {
         // The driver owns the hardware it runs on; the bridge leaves the
@@ -3465,6 +3469,7 @@ mod shared_doc_tests {
         assert_eq!(o.planner, "greedy");
     }
 
+    #[cfg(feature = "bridge")]
     #[test]
     fn the_bridge_store_reads_a_true_gate_from_the_file() {
         let dir = std::env::temp_dir().join(format!("emaldo-gate-{}", std::process::id()));

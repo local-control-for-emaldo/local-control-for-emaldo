@@ -120,10 +120,8 @@ fn set_paused(paused: bool, cfg: &ConfigStore) -> Result<String, String> {
 
 fn configure(args: &Value, cfg: &ConfigStore) -> Result<String, String> {
     let mut c = cfg.get();
+    let enabled = c.vendor_cloud.enabled;
     let g = &mut c.gridrewards;
-    if let Some(v) = args["enabled"].as_bool() {
-        g.enabled = v;
-    }
     if let Some(v) = args["paused"].as_bool() {
         g.paused = v;
     }
@@ -219,7 +217,7 @@ fn configure(args: &Value, cfg: &ConfigStore) -> Result<String, String> {
     g.clamp();
     let summary = format!(
         "grid rewards {} (mode={:?}, paused={}, max_power_w={})",
-        if g.enabled { "enabled" } else { "disabled" },
+        if enabled { "enabled" } else { "disabled" },
         g.reward_mode,
         g.paused,
         g.max_power_w
@@ -236,8 +234,8 @@ fn prequal_start(
 ) -> Result<String, String> {
     let c = cfg.get();
     let g = &c.gridrewards;
-    if !g.enabled {
-        return Err("enable grid rewards first".into());
+    if !c.vendor_cloud.enabled {
+        return Err("enable Emaldo cloud / grid rewards first".into());
     }
     let now = now_unix() as i64;
     if store.list().iter().any(|t| {
@@ -697,15 +695,20 @@ mod tests {
     #[test]
     fn configure_pause_and_resume_persist() {
         let f = Fixture::new("cfg");
+        {
+            let mut c = f.cfg.get();
+            c.vendor_cloud.enabled = true;
+            f.cfg.save(&c).unwrap();
+        }
         let msg = f
             .call(
                 "gridrewards_configure",
-                &json!({"enabled": true, "reward_mode": "ai", "max_power_w": 2500, "prep_enabled": true}),
+                &json!({"reward_mode": "ai", "max_power_w": 2500, "prep_enabled": true}),
             )
             .unwrap();
         assert!(msg.contains("enabled"));
         let again = ConfigStore::load(&f.dir.join("config.json")).unwrap();
-        assert!(again.get().gridrewards.enabled);
+        assert!(again.get().vendor_cloud.enabled);
         assert_eq!(again.get().gridrewards.reward_mode, RewardMode::Ai);
         assert_eq!(again.get().gridrewards.max_power_w, 2500);
         f.call("gridrewards_pause", &json!({})).unwrap();
@@ -781,8 +784,11 @@ mod tests {
     #[test]
     fn prequal_gating_and_benchmark_dry_run_refusal() {
         let f = Fixture::new("pq");
-        f.call("gridrewards_configure", &json!({"enabled": true}))
-            .unwrap();
+        {
+            let mut c = f.cfg.get();
+            c.vendor_cloud.enabled = true;
+            f.cfg.save(&c).unwrap();
+        }
         // Dry-run prequal is allowed by default.
         let msg = f
             .call(

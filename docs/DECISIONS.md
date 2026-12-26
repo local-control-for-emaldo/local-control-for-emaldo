@@ -40,6 +40,12 @@ systemd units.
 was removed after all milestones shipped; the bugs it recorded are in
 `CHANGES.md`.
 
+*Amendment (2026-12-26):* the bridge role is now a **developer-only compile-time
+feature** (`--features bridge`, off by default). Release binaries are
+driver-only; the bridge modules and command words are not present in them. The
+single-package layout stays because it still shares config parsing, the web
+document and protocol code without a second crate boundary.
+
 ## D2 — Policy setpoints are whole-bank watts, split per phase (2026-12-01)
 
 **Context.** The three inverters are phases of one M3P3 system on one

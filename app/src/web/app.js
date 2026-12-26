@@ -10,7 +10,7 @@ function nz(value, fallback) { return value === undefined || value === null ? fa
 
 let ROLE = "";
 let ACCESS = "admin";
-let GRID_REWARDS_UI = false; // hidden by default; from /api/v1/role grid_rewards_ui
+let EMALDO_ENABLED = false; // single Emaldo cloud + Grid rewards switch, from /api/v1/role
 let snap = null;
 let es = null;
 let timer = null;
@@ -37,7 +37,8 @@ let PLANNERS = [];        // GET /api/v1/planners: id, label, declared settings
 // The planner to mark "(recommended)": web.recommended_planner, sent with
 // /api/v1/planners. "dp" (its default) until that answer arrives.
 let RECOMMENDED = "dp";
-let PLANNER_VALUES = {};  // policy.optimizer.planner_settings being edited
+let PLANNER_VALUES = {};  // policy.optimizer.planner_settings being edited (Settings page)
+let PLAN_PLANNER_VALUES = {};  // draft planner settings on the Plan page
 
 // ---------------------------------------------------------------- plumbing
 
@@ -827,7 +828,7 @@ function applyRolePanes() {
                (b.dataset.tab === "ev" && ROLE !== "driver") ||
                (b.dataset.tab === "evcfg" && ROLE !== "driver") ||
                (b.dataset.tab === "batteries" && ROLE !== "driver") ||
-               (b.dataset.tab === "gridrewards" && (ROLE !== "driver" || !GRID_REWARDS_UI)) || // [gridrewards]
+               (b.dataset.tab === "gridrewards" && (ROLE !== "driver" || !EMALDO_ENABLED)) || // [gridrewards]
                (b.dataset.tab === "base" && ROLE !== "driver");
   });
 }
@@ -837,7 +838,8 @@ function applyRolePanes() {
 
 function applyAccess(probe) {
   ACCESS = probe.access || "admin";
-  if (probe && probe.grid_rewards_ui !== undefined) GRID_REWARDS_UI = probe.grid_rewards_ui === true;
+  if (probe && probe.emaldo_enabled !== undefined) EMALDO_ENABLED = probe.emaldo_enabled === true;
+  updateGridRewardsTab();
   document.body.classList.toggle("viewer", ACCESS === "viewer");
   const who = $("whoami");
   who.hidden = !probe.user;
@@ -1479,6 +1481,8 @@ function planOptions() {
         if (!PLANNERS.length) PLANNERS = r.j.planners;
         if (typeof r.j.recommended === "string") RECOMMENDED = r.j.recommended;
         fillModeSelect();
+        syncPlanPlannerSettings(false);
+        refreshPlanView();
       } else {
         planOptsFetch = null; // e.g. not signed in yet: ask again later
       }
@@ -2389,19 +2393,81 @@ function preselectPlan() {
 }
 
 // Draw the plan for the option currently chosen in the Plan selector: the
-// applied plan when it matches, otherwise a live preview from the backend
-// (without applying anything). Auto shows an explicit "no forecast" panel.
+// applied plan when it matches (including its options), otherwise a live
+// preview from the backend with the current Plan-page option values, without
+// applying anything. Auto shows an explicit "no forecast" panel.
 let previewPlan = null;      // last previewed plan (for redraw on resize)
-let previewPlanner = "";     // which model previewPlan is for
+let previewKey = "";         // planner id + settings the preview was computed for
 let previewInFlight = "";
+
+function plannerSpecs(id) {
+  const p = PLANNERS.find((x) => x.id === id);
+  return (p && p.settings) || [];
+}
+
+function savedPlannerSettings(id) {
+  const ps = (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner_settings) || {};
+  return ps[id] || {};
+}
+
+function resolvePlannerVals(id, stored) {
+  const out = {};
+  for (const s of plannerSpecs(id)) {
+    out[s.key] = stored && stored[s.key] !== undefined ? stored[s.key] : s.default;
+  }
+  return out;
+}
+
+function resetPlanPlannerValues() {
+  const ps = (CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner_settings) || {};
+  PLAN_PLANNER_VALUES = JSON.parse(JSON.stringify(ps));
+  const box = $("p_planner_settings");
+  if (box) delete box.dataset.planner;
+}
+
+function planSettings(id) {
+  const box = $("p_planner_settings");
+  if (!box || box.dataset.planner !== id || box.style.display === "none") {
+    return resolvePlannerVals(id, PLAN_PLANNER_VALUES[id] || {});
+  }
+  return collectPlannerBox(box);
+}
+
+function syncPlanPlannerSettings(force) {
+  const wrap = $("p_planner_settings_wrap"), box = $("p_planner_settings");
+  if (!wrap || !box) return;
+  const opt = $("p_mode") ? $("p_mode").value : "auto";
+  const mode = planOptMode(opt), id = planOptPlanner(opt);
+  const specs = mode === "optimize" ? plannerSpecs(id) : [];
+  if (!specs.length) {
+    wrap.style.display = "none";
+    box.style.display = "none";
+    box.innerHTML = "";
+    delete box.dataset.planner;
+    return;
+  }
+  wrap.style.display = "";
+  if (!force && box.dataset.planner === id) return;
+  fillPlannerBox(box, id, PLAN_PLANNER_VALUES[id] || {}, (pid, vals) => {
+    PLAN_PLANNER_VALUES[pid] = vals;
+    previewPlan = null;
+    previewKey = "";
+    refreshPlanView();
+  });
+}
+
 async function refreshPlanView() {
+  syncPlanPlannerSettings(false);
   const sel = $("p_mode");
   const opt = sel ? sel.value : "auto";
   const mode = planOptMode(opt);
   const planner = planOptPlanner(opt);
   const appliedMode = (snap && snap.policy && snap.policy.mode) || "";
   const applied = appliedPlanner();
-  const matches = mode === appliedMode && (mode !== "optimize" || planner === applied);
+  const settings = mode === "optimize" ? planSettings(planner) : {};
+  const savedSettings = mode === "optimize" ? resolvePlannerVals(planner, savedPlannerSettings(planner)) : {};
+  const sameSettings = JSON.stringify(settings) === JSON.stringify(savedSettings);
+  const matches = mode === appliedMode && (mode !== "optimize" || (planner === applied && sameSettings));
   if (mode !== "optimize") {
     // No plan to show, but the recorded history and the prices still are.
     renderPlanner({ policy: { plan: { slots: [] }, mode }, recordedOnly: true });
@@ -2411,26 +2477,31 @@ async function refreshPlanView() {
     renderPlanner({ policy: snap.policy });
     return;
   }
-  // Non-applied model: show the cached preview if it is for this model, else
-  // fetch it once (do not refetch on every status tick).
-  if (previewPlan && previewPlanner === planner) {
+  // Non-applied model or changed planner options: show the cached preview if
+  // it is for this exact planner+settings, else fetch it once (never refetch
+  // on every status tick).
+  const key = planner + ":" + JSON.stringify(settings);
+  if (previewPlan && previewKey === key) {
     renderPlanner({ policy: { plan: previewPlan, mode: "optimize" } });
     setPlanNote("Preview — " + planLabel(planner) + " (not applied). Click “Apply policy” to use it.");
     return;
   }
-  if (previewInFlight === planner) return; // already fetching this model
-  previewInFlight = planner;
+  if (previewInFlight === key) return; // already fetching this preview
+  previewInFlight = key;
   showPlanMessage("Computing “" + planLabel(planner) + "” preview…");
-  const r = await call("/api/v1/preview", { planner, mode: "optimize" });
+  const r = await call("/api/v1/preview", { planner, mode: "optimize", settings });
   previewInFlight = "";
   const j = r.j || {};
   if (!r.ok) { showPlanMessage("Preview failed: " + (j.error || r.status)); return; }
   if (j.plannable && j.plan && j.plan.slots && j.plan.slots.length) {
     previewPlan = j.plan;
-    previewPlanner = planner;
-    // The user may have changed the selection while the fetch was in flight.
+    previewKey = key;
+    // The user may have changed the selection or options while the fetch was
+    // in flight: only draw when the current selection still matches.
     const nowOpt = $("p_mode") ? $("p_mode").value : "auto";
-    if (planOptMode(nowOpt) === "optimize" && planOptPlanner(nowOpt) === planner) {
+    const nowMode = planOptMode(nowOpt), nowPlanner = planOptPlanner(nowOpt);
+    if (nowMode === "optimize" && nowPlanner === planner
+        && JSON.stringify(planSettings(nowPlanner)) === JSON.stringify(settings)) {
       renderPlanner({ policy: { plan: previewPlan, mode: "optimize" } });
       setPlanNote("Preview — " + planLabel(planner) + " (not applied). Click “Apply policy” to use it.");
     }
@@ -2445,7 +2516,8 @@ async function refreshPlanView() {
 // at the chosen plan, and let the next status tick confirm it.
 function onPolicyApplied() {
   previewPlan = null;
-  previewPlanner = "";
+  previewKey = "";
+  previewInFlight = "";
   planInited = false;
   const sel = $("p_mode");
   if (sel) {
@@ -3763,6 +3835,77 @@ async function loadConfig() {
   if (snap && snap.ev) renderEv(snap.ev);
 }
 
+// Emaldo cloud + Grid rewards: one switch, gated by a one-time UAC sign-in
+// with the account email/password. The password is sent once and never kept.
+let EMALDO_STATUS = null;
+function renderEmaldoStatus(s) {
+  EMALDO_STATUS = s || null;
+  if (s && s.enabled !== undefined) EMALDO_ENABLED = s.enabled === true;
+  const status = $("emaldo_status");
+  if (status) {
+    if (!s) {
+      status.textContent = "…";
+    } else if (s.enabled) {
+      status.innerHTML = "Enabled" + (s.connected ? " · connected" + (s.email ? " as " + esc(s.email) : "") : "");
+    } else {
+      status.innerHTML = "Disabled" + (s.connected ? " · account connected" + (s.email ? " as " + esc(s.email) : "") : " · no account connected");
+    }
+  }
+  if ($("emaldo_enable")) {
+    $("emaldo_enable").hidden = !!(s && s.enabled);
+    $("emaldo_enable").textContent = (s && s.connected) ? "Enable" : "Connect and enable";
+  }
+  if ($("emaldo_disable")) $("emaldo_disable").hidden = !(s && s.enabled);
+  updateGridRewardsTab();
+}
+
+async function loadEmaldo() {
+  const r = await call("/api/v1/emaldo");
+  if (r.ok && r.j) renderEmaldoStatus(r.j);
+}
+
+async function emaldoEnableOrConnect() {
+  const email = ($("emaldo_email") && $("emaldo_email").value || "").trim();
+  const password = ($("emaldo_password") && $("emaldo_password").value) || "";
+  const connected = !!(EMALDO_STATUS && EMALDO_STATUS.connected);
+  msg("emaldo_msg", "connecting…");
+  let r;
+  if (connected && !email && !password) {
+    r = await call("/api/v1/emaldo/enable", {});
+  } else {
+    if (!email || !password) {
+      msg("emaldo_msg", "Enter your Emaldo email and password once to connect the account.", "warn");
+      return;
+    }
+    r = await call("/api/v1/emaldo/connect", { email, password });
+  }
+  const j = r.j || {};
+  if (r.ok && j.ok !== false) {
+    if ($("emaldo_password")) $("emaldo_password").value = "";
+    msg("emaldo_msg", "enabled — Emaldo cloud and Grid rewards are on", "");
+    renderEmaldoStatus(j.status);
+    await loadConfig();
+    loadStatus();
+  } else {
+    msg("emaldo_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
+    $("emaldo_password") && ($("emaldo_password").value = "");
+  }
+}
+
+async function emaldoDisable() {
+  msg("emaldo_msg", "disabling…");
+  const r = await call("/api/v1/emaldo/disable", {});
+  const j = r.j || {};
+  if (r.ok && j.ok !== false) {
+    msg("emaldo_msg", "disabled", "");
+    renderEmaldoStatus(j.status);
+    await loadConfig();
+    loadStatus();
+  } else {
+    msg("emaldo_msg", "failed: " + (j.error || ("HTTP " + r.status)), "warn");
+  }
+}
+
 /// Fill the Settings form from a config document (the page's CFG). Called on
 /// load and after an Apply, so a later Settings save starts from what was
 /// actually applied instead of the copy from page open.
@@ -3892,6 +4035,7 @@ function fillSettingsFields(CFG) {
   $("cfg_tariff_export_fee").value = tf.export_fee_eur_kwh ?? 0;
   $("cfg_tariff_export_floor").value = tf.export_floor_eur_kwh ?? 0;
   PLANNER_VALUES = JSON.parse(JSON.stringify(op.planner_settings || {}));
+  resetPlanPlannerValues();
   loadPlanners(op.planner || "greedy");
   $("cfg_wear").value = op.wear_eur_per_kwh ?? 0;
   $("cfg_load_margin").value = op.load_margin_percent ?? 0;
@@ -4611,31 +4755,32 @@ async function loadPlanners(selected) {
 }
 
 // Keep what was typed for the planner on show when switching or saving.
-function readPlannerSettings() {
-  const box = $("cfg_planner_settings");
-  const id = box && box.dataset.planner;
-  if (!id || box.style.display === "none") return;
+function collectPlannerBox(box) {
   const vals = {};
+  if (!box) return vals;
   box.querySelectorAll("[data-key]").forEach((el) => {
     if (el.type === "checkbox") vals[el.dataset.key] = el.checked;
     else if (el.type === "number") { const v = parseFloat(el.value); if (!isNaN(v)) vals[el.dataset.key] = v; }
     else vals[el.dataset.key] = el.value;
   });
-  PLANNER_VALUES[id] = vals;
+  return vals;
 }
 
-function renderPlannerSettings() {
+function readPlannerSettings() {
   const box = $("cfg_planner_settings");
-  if (!box) return;
-  const id = $("cfg_planner").value;
-  const p = PLANNERS.find((x) => x.id === id);
-  const specs = (p && p.settings) || [];
-  const vals = PLANNER_VALUES[id] || {};
+  const id = box && box.dataset.planner;
+  if (!id || box.style.display === "none") return;
+  PLANNER_VALUES[id] = collectPlannerBox(box);
+}
+
+// Same label | field grid as the rest of Settings, one row per declared
+// planner setting, with the planner's help text under the field.
+function fillPlannerBox(box, id, stored, onChange) {
+  const specs = plannerSpecs(id);
+  const vals = stored || {};
   box.innerHTML = "";
   box.dataset.planner = id;
   box.style.display = specs.length ? "" : "none";
-  // Same label | field grid as the rest of Settings, one row per setting,
-  // the planner's help text under the field.
   for (const s of specs) {
     const v = vals[s.key] !== undefined ? vals[s.key] : s.default;
     const row = document.createElement("div");
@@ -4660,9 +4805,14 @@ function renderPlannerSettings() {
       for (const a of ["min", "max", "step"]) if (s[a] != null) input[a] = s[a];
       input.value = v;
     }
-    input.id = "cfg_planner_" + s.key;
+    input.id = (box.id === "p_planner_settings" ? "p_planner_" : "cfg_planner_") + s.key;
     lab.htmlFor = input.id;
     input.dataset.key = s.key;
+    if (onChange) {
+      const fire = () => onChange(id, collectPlannerBox(box));
+      input.addEventListener("change", fire);
+      if (input.type === "number") input.addEventListener("input", fire);
+    }
     f.append(input);
     row.append(lab, f);
     if (s.help) {
@@ -4673,6 +4823,13 @@ function renderPlannerSettings() {
     }
     box.append(row);
   }
+}
+
+function renderPlannerSettings() {
+  const box = $("cfg_planner_settings");
+  if (!box) return;
+  const id = $("cfg_planner").value;
+  fillPlannerBox(box, id, PLANNER_VALUES[id] || {}, null);
 }
 
 // ---------------------------------------------------------------- setup guide
@@ -4974,6 +5131,9 @@ function wireDriverSettings() {
     msg("evcfg_msg", "saved ✓");
   });
   $("cfg_planner").addEventListener("change", () => { readPlannerSettings(); renderPlannerSettings(); });
+  if ($("emaldo_enable")) $("emaldo_enable").addEventListener("click", emaldoEnableOrConnect);
+  if ($("emaldo_disable")) $("emaldo_disable").addEventListener("click", emaldoDisable);
+  if ($("emaldo_password")) $("emaldo_password").addEventListener("keydown", (e) => { if (e.key === "Enter") emaldoEnableOrConnect(); });
   $("reload-config").addEventListener("click", loadConfig);
   if ($("cfg_prices_area")) $("cfg_prices_area").addEventListener("input", updateDkRow);
   if ($("cfg_prices_display")) $("cfg_prices_display").addEventListener("change", resetRate);
@@ -5080,9 +5240,13 @@ async function applyPolicy() {
     planAppying = true;
     const body = { "policy.mode": mode, "policy.reserve_percent": p.reserve };
     if (mode === "optimize") {
+      const ps = Object.assign({}, ((CFG && CFG.policy && CFG.policy.optimizer && CFG.policy.optimizer.planner_settings) || {}));
+      ps[planner] = planSettings(planner);
       body["policy.optimizer.planner"] = planner;
+      body["policy.optimizer.planner_settings"] = ps;
       body["driver.policy.mode"] = mode;
       body["driver.policy.optimizer.planner"] = planner;
+      body["driver.policy.optimizer.planner_settings"] = ps;
     } else {
       body["driver.policy.mode"] = mode;
     }
@@ -5132,7 +5296,11 @@ async function applyPolicy() {
     charge_limit_w: p.charge,
     discharge_limit_w: p.discharge,
   });
-  if (mode === "optimize") c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { planner });
+  if (mode === "optimize") {
+    const ps = Object.assign({}, (c.policy.optimizer || {}).planner_settings || {});
+    ps[planner] = planSettings(planner);
+    c.policy.optimizer = Object.assign(c.policy.optimizer || {}, { planner, planner_settings: ps });
+  }
   c.policy.manual_schedule = manualSchedule;
   if (clearTable) Object.assign(c.policy, { override_slots: [], override_repeat: false, override_until: 0, override_set_by: "", override_set_at: 0 });
   if (p.absmin !== null) c.policy.absolute_min_percent = p.absmin;
@@ -5745,6 +5913,7 @@ function openTab(tab, pushUrl) {
   document.querySelectorAll("nav button").forEach((x) => { if (x.id !== "adv-toggle") x.classList.toggle("on", x.dataset.tab === tab); });
   if (tab === "schedule") loadSchedule();
   if ((tab === "settings" || tab === "base" || tab === "evcfg") && ROLE === "driver") loadConfig();
+  if (tab === "base" && ROLE === "driver") loadEmaldo();
   if (tab === "settings" && ROLE === "bridge") { loadSchema(); fillSettingsForm(snap && snap.telemetry); }
   if (tab === "base" && ROLE === "driver") { loadHardLimits(); loadEvConfig(); }
   if (tab === "evcfg" && ROLE === "driver") loadEvConfig();
@@ -5998,7 +6167,7 @@ let GR_CFG_LOADED = false;
 function updateGridRewardsTab() {
   const btn = document.querySelector('nav button[data-tab="gridrewards"]');
   if (!btn) return;
-  btn.hidden = ROLE !== "driver" || !GRID_REWARDS_UI;
+  btn.hidden = ROLE !== "driver" || !EMALDO_ENABLED;
   if (btn.hidden && btn.classList.contains("on")) show("overview");
 }
 
@@ -6009,7 +6178,7 @@ function grFmtTs(ts) {
 function renderGridRewards(st) {
   updateGridRewardsTab();
   const pane = $("gridrewards");
-  if (!pane || ROLE !== "driver" || !GRID_REWARDS_UI) return;
+  if (!pane || ROLE !== "driver" || !EMALDO_ENABLED) return;
   const gr = (st && st.gridrewards) || (GR_SNAP && GR_SNAP.status) || {};
   const enabled = !!gr.enabled;
   const pill = $("gr_state_pill");
@@ -6069,14 +6238,13 @@ function renderGridRewards(st) {
 
 async function loadGridRewards() {
   updateGridRewardsTab();
-  if (ROLE !== "driver" || !GRID_REWARDS_UI) return;
+  if (ROLE !== "driver" || !EMALDO_ENABLED) return;
   const r = await call("/api/v1/gridrewards");
   const j = r.j || {};
   if (!r.ok) { msg("gr_status_msg", j.error || ("HTTP " + r.status), "warn"); return; }
   GR_SNAP = j;
   const c = j.config || {};
   if (!GR_CFG_LOADED || !document.activeElement || !document.activeElement.closest("#gridrewards")) {
-    if ($("gr_enabled")) $("gr_enabled").checked = !!c.enabled;
     if ($("gr_reward_mode")) $("gr_reward_mode").value = c.reward_mode || "traditional";
     if ($("gr_max_power")) $("gr_max_power").value = c.max_power_w || 0;
     if ($("gr_preempt_ev")) $("gr_preempt_ev").checked = c.preempt_ev !== false;
@@ -6188,7 +6356,6 @@ async function grCmd(cmd, args, msgId, okText) {
 
 function grSaveSettings(msgId) {
   return grCmd("gridrewards_configure", {
-    enabled: $("gr_enabled").checked,
     reward_mode: $("gr_reward_mode").value,
     max_power_w: +$("gr_max_power").value || 0,
     preempt_ev: $("gr_preempt_ev").checked,
