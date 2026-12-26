@@ -29,13 +29,14 @@
 //
 // Hard rails, enforced by construction:
 //
-//   * Exactly three REST endpoints are ever called, via a compile-time
+//   * Exactly four REST endpoints are ever called, via a compile-time
 //     allowlist: `/bmt/e2e-bmt-login/` (session identity),
-//     `/bmt/iot-online/` (presence beacon) and `/bmt/submit-sync-24h/`
-//     (telemetry snapshot, `telemetry.rs`, `telemetry` knob). No OTA
-//     manifest (`get-latest-ver-url`), no upgrade logs, no MQTT, no
-//     dp-plane polling, no control endpoints — those paths do not exist
-//     in this module.
+//     `/bmt/iot-online/` (presence beacon), `/bmt/submit-sync-24h/`
+//     (telemetry snapshot, `telemetry.rs`, `telemetry` knob) and
+//     `/bmt/metrics/auth/submit-v2/` on dp.emaldo.com (metrics uplink,
+//     `metrics.rs`, `metrics` knob). No OTA manifest (`get-latest-ver-url`),
+//     no upgrade logs, no MQTT, no dp-plane polling, no control endpoints —
+//     those paths do not exist in this module.
 //   * The E2E leg only ever SENDS `alive`, `heartbeat` and `wake` on its own
 //     initiative, plus replies/pushes built by `commands.rs` under policy.
 //   * Destructive vendor commands (reboot/reset family) and the vendor
@@ -83,17 +84,21 @@ type Telem = Arc<crate::telemetry::Store>;
 type Ctrl = Arc<crate::control::Controller>;
 
 pub mod commands;
+pub mod metrics;
 pub mod telemetry;
 
 const SOURCE: &str = "vendor_cloud";
 
 /// Where the REST leg lives. Only these paths can ever be POSTed:
-/// the login, the presence beacon, and the telemetry snapshot the gateway
-/// also submits (see `telemetry.rs`). Nothing else — no OTA manifest, no
-/// upgrade logs, no MQTT, no dp plane, no control endpoints.
+/// the login, the presence beacon, the telemetry snapshot and the metrics
+/// uplink (see `telemetry.rs` / `metrics.rs`). Nothing else — no OTA
+/// manifest, no upgrade logs, no MQTT, no dp polling, no control endpoints.
 const EP_LOGIN: &str = "/bmt/e2e-bmt-login/";
 const EP_BEACON: &str = "/bmt/iot-online/";
 const EP_SYNC24H: &str = "/bmt/submit-sync-24h/";
+/// Metrics uplink on dp.emaldo.com; the vendor path carries the APP_ID
+/// suffix exactly like the api endpoints (`gm2_post` appends it).
+const EP_METRICS: &str = "/bmt/metrics/auth/submit-v2/";
 
 /// User-Agent of the vendor's own module client (go-resty); sent so the
 /// request shape matches what the server sees from a real gateway.
@@ -204,6 +209,15 @@ pub struct VendorCloudConfig {
     /// Telemetry snapshot cadence (clamped to ≥ 1 h; the gateway's own
     /// "sync-24h" name implies a daily rhythm).
     pub sync24h_secs: u64,
+    /// Submit the 5-minute metrics uplink (`submit-v2` on dp.emaldo.com,
+    /// `metrics.rs`) that fills the cloud's `/bmt/stats/*` plane — the data
+    /// behind the app's charts and its online/grid-rewards verdict. Off
+    /// until the operator enables it; values are derived from our own
+    /// telemetry only.
+    pub metrics: bool,
+    /// Metrics uplink cadence; the cloud buckets samples into 5-minute
+    /// averages, so 300 s is the natural cadence (clamped 60..3600 s).
+    pub metrics_secs: u64,
     /// Vendor command policy (see vendor_cloud/commands.rs).
     #[serde(default)]
     pub commands: CommandsConfig,
@@ -250,6 +264,8 @@ impl Default for VendorCloudConfig {
             push_secs: 10,
             telemetry: true,
             sync24h_secs: 6 * 3600,
+            metrics: false,
+            metrics_secs: 300,
             commands: CommandsConfig::default(),
         }
     }
@@ -265,6 +281,7 @@ impl VendorCloudConfig {
         c.login_interval_secs = c.login_interval_secs.clamp(60, 6 * 3600);
         c.push_secs = c.push_secs.min(600);
         c.sync24h_secs = c.sync24h_secs.clamp(3600, 24 * 3600);
+        c.metrics_secs = c.metrics_secs.clamp(60, 3600);
         c
     }
 
@@ -507,7 +524,11 @@ pub fn gm2_post(
     payload: &str,
     token: &str,
 ) -> Result<serde_json::Value, String> {
-    if endpoint != EP_LOGIN && endpoint != EP_BEACON && endpoint != EP_SYNC24H {
+    if endpoint != EP_LOGIN
+        && endpoint != EP_BEACON
+        && endpoint != EP_SYNC24H
+        && endpoint != EP_METRICS
+    {
         return Err(format!("vendor_cloud endpoint not allowed: {endpoint}"));
     }
     let iv = rand_alnum(16);
@@ -1217,8 +1238,12 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
     let mut last_login_attempt = Instant::now() - Duration::from_secs(3600);
     let mut backoff = Duration::ZERO;
     let mut last_beacon = Instant::now() - Duration::from_secs(3600);
-    // Fire the first telemetry snapshot right after the leg starts.
+    // Fire the first telemetry snapshot and metrics sample right after the
+    // leg starts.
     let mut last_sync = Instant::now() - Duration::from_secs(24 * 3600);
+    let mut last_metrics = Instant::now() - Duration::from_secs(3600);
+    let mut metrics_ok_logged = false;
+    let mut metrics_err_logged = false;
     let mut ident: Option<Identity> = None;
     let mut ident_checked = Instant::now() - Duration::from_secs(3600);
     let mut ident_failed_logged = false;
@@ -1365,6 +1390,36 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
                 }
             }
         }
+        // Metrics uplink (the cloud's `/bmt/stats/*` plane): the device's
+        // own fresh data and the app's online/grid-rewards verdict come from
+        // here. Own knob + cadence; first sample shortly after leg start.
+        if cfg.metrics && last_metrics.elapsed() >= Duration::from_secs(cfg.metrics_secs) {
+            last_metrics = Instant::now();
+            let st = telem.current();
+            let mut dev = ident.clone();
+            if dev.device_id.is_empty() {
+                if let Some(s) = &session {
+                    dev.device_id = s.dev_id.clone();
+                }
+            }
+            let payload =
+                metrics::metrics_payload(&dev.device_id, &dev.model, &st, unix_s() as i64);
+            match gm2_post(&vendor_dp_url(), EP_METRICS, &payload, &ident.cloud_token) {
+                Ok(_) => {
+                    metrics_err_logged = false;
+                    if !metrics_ok_logged {
+                        metrics_ok_logged = true;
+                        telem.add_event("info", SOURCE, "metrics uplink accepted (submit-v2)");
+                    }
+                }
+                Err(e) => {
+                    if !metrics_err_logged {
+                        metrics_err_logged = true;
+                        telem.add_event("warn", SOURCE, format!("metrics uplink failed: {e}"));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1372,6 +1427,12 @@ fn run_rest(store: Arc<crate::config::Store>, telem: Telem, last_rx: Arc<AtomicU
 /// (sandbox_api.py); production always uses the real host.
 fn vendor_api_url() -> String {
     std::env::var("LCE_VENDOR_API_URL").unwrap_or_else(|_| params::VENDOR_API_HTTPS.to_string())
+}
+
+/// Vendor data-plane origin for the metrics uplink (`LCE_VENDOR_DP_URL`
+/// overrides it for the emulator bench only).
+fn vendor_dp_url() -> String {
+    std::env::var("LCE_VENDOR_DP_URL").unwrap_or_else(|_| params::VENDOR_DP_HTTPS.to_string())
 }
 
 /// One login attempt: POST e2e-bmt-login and parse the answer.
@@ -1453,6 +1514,8 @@ mod tests {
         assert_eq!(cfg.vendor_cloud.login_interval_secs, 600);
         assert_eq!(cfg.vendor_cloud.keepalive_secs, 7);
         assert_eq!(cfg.vendor_cloud.beacon_secs, 120);
+        assert!(!cfg.vendor_cloud.metrics);
+        assert_eq!(cfg.vendor_cloud.metrics_secs, 300);
     }
 
     #[test]
@@ -1462,12 +1525,20 @@ mod tests {
             keepalive_secs: 0,
             beacon_secs: 1,
             login_interval_secs: 100_000,
+            metrics_secs: 1,
             ..Default::default()
         };
         let c = cfg.sanitized();
         assert_eq!(c.keepalive_secs, 3);
         assert_eq!(c.beacon_secs, 30);
         assert_eq!(c.login_interval_secs, 6 * 3600);
+        assert_eq!(c.metrics_secs, 60);
+        let cfg = VendorCloudConfig {
+            enabled: true,
+            metrics_secs: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(cfg.sanitized().metrics_secs, 3600);
     }
 
     #[test]
@@ -1533,9 +1604,9 @@ mod tests {
         assert_eq!(req.json.as_deref().unwrap(), beacon_payload(&ident()));
         assert_eq!(req.token.as_deref(), Some(TEST_TOKEN));
 
-        // The rail: anything but login and beacon is refused before any
-        // network activity; login/beacon pass the rail and only fail on
-        // the (absent) network.
+        // The rail: anything but the allowlisted endpoints is refused before
+        // any network activity; the allowlisted ones pass the rail and only
+        // fail on the (absent) network.
         for bad in [
             "/bmt/get-latest-ver-url/",
             "/bmt/insert-upgrade-log/",
@@ -1545,9 +1616,11 @@ mod tests {
             let err = gm2_post("https://x", bad, "{}", "t").unwrap_err();
             assert!(err.contains("not allowed"), "{err}");
         }
-        assert!(!gm2_post("https://invalid.invalid", EP_LOGIN, "{}", "t")
-            .unwrap_err()
-            .contains("not allowed"));
+        for ok in [EP_LOGIN, EP_BEACON, EP_SYNC24H, EP_METRICS] {
+            assert!(!gm2_post("https://invalid.invalid", ok, "{}", "t")
+                .unwrap_err()
+                .contains("not allowed"));
+        }
     }
 
     #[test]

@@ -216,6 +216,19 @@ folder): delete `app/src/vendor_cloud/` plus the
   wire format; the power flow is also pushed periodically (`push_secs`)
   so the official app shows live values. This is read-only — building an
   answer touches no hardware.
+- **Cloud data freshness** (`vendor_cloud.telemetry`, default on, and
+  `vendor_cloud.metrics`, default **off**): the driver submits the
+  gateway's own `submit-sync-24h` peripheral snapshot (every
+  `sync24h_secs`, default 6 h) and, when `metrics` is enabled, the
+  `submit-v2` metrics uplink on `dp.emaldo.com` (every `metrics_secs`,
+  default 300 s). The metrics samples fill the vendor's `/bmt/stats/*`
+  plane — the charts and the online/grid-rewards verdict in the official
+  phone app come from there. Only values derived from the driver's own
+  telemetry are sent (powers in the vendor's 100 W units, SoC, grid
+  frequency, per-pack cycle/health/temperature aggregates); unverified
+  arrays are neutral zeroes. The `submit-v2` envelope, schema and slot
+  map were recovered from the v2.36.8 gateway binary and validated live
+  against the cloud (see `bucket/vendor-cloud-re/RE-HANDOFF.md`).
 - **Control writes** (`vendor_cloud.commands.control`, **default off**):
   the vendor's 96-slot override table (0x1A) and the vendor FCR/mFRR
   schedule verbs (`set_fcr_schedule` family — the same verbs the vendor's
@@ -233,10 +246,11 @@ folder): delete `app/src/vendor_cloud/` plus the
 
 **Rails enforced by construction** (not by policy):
 
-- Exactly two REST endpoints are ever called, via a compile-time allowlist:
-  `/bmt/e2e-bmt-login/` and `/bmt/iot-online/`. The OTA manifest endpoint
-  (`get-latest-ver-url`), upgrade logs, the MQTT broker and the dp data
-  plane are never touched.
+- Exactly four REST endpoints are ever called, via a compile-time allowlist:
+  `/bmt/e2e-bmt-login/`, `/bmt/iot-online/`, `/bmt/submit-sync-24h/` and
+  `/bmt/metrics/auth/submit-v2/` (the last on `dp.emaldo.com`). The OTA
+  manifest endpoint (`get-latest-ver-url`), upgrade logs, the MQTT broker
+  and the rest of the dp data plane are never touched.
 - Destructive vendor commands (reboot/reset family) and the vendor's
   reverse-SSH diag channel (`dc_act`) are **never answered under any flag
   combination** — rebooting or resetting hardware under driver control
@@ -256,6 +270,10 @@ deliberate, operator-made change):
         "beacon_secs": 120,
         "keepalive_secs": 7,
         "push_secs": 10,
+        "telemetry": true,
+        "sync24h_secs": 21600,
+        "metrics": false,
+        "metrics_secs": 300,
         "commands": { "diagnostics": true, "control": false, "ack_ota": true }
       }
     }
@@ -274,8 +292,10 @@ deliberate, operator-made change):
   vendor's unbind threshold is ~20 min; raise to 3600 s if the official
   phone app is in active use and you prefer its session stability over
   login freshness), beacon every 120 s, relay keepalive every 7 s (the
-  relay session TTL is ~30 s). Cadences are clamped to safe ranges so a
-  typo cannot become a login storm.
+  relay session TTL is ~30 s), sync-24h snapshot every `sync24h_secs`
+  (clamped to 1–24 h), metrics every `metrics_secs` (clamped 60–3600 s;
+  the cloud averages samples into 5-minute stats buckets). Cadences are
+  clamped to safe ranges so a typo cannot become a login storm.
 - **Restart behaviour:** the session secrets are persisted in
   `<state_dir>/vendor_cloud_session.json` (0600). A restarted driver
   resumes the stored session without a fresh login and only re-logins when
@@ -312,7 +332,7 @@ Home Assistant integration expects.
 | HA-native REST/e2e API (`/bmt/*`) | **no** | **yes** — the Emaldo integration needs this |
 | `set_override` / day schedule | **yes** — own 96-slot table (`/api/v1/schedule`, Schedule tab, MQTT `set_override`); hard constraints, honoured in every mode incl. optimize | **yes** — via the vendor e2e override table |
 | Work mode / reserve / charge / discharge / grid limits | **yes** — the optimizer and the MQTT commands (`set_mode`, `set_charge_limit`, `set_reserve`, …) drive `0x0FD8`, `written+verified` on all three inverters | via vendor protocol |
-| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in seam** (`driver.vendor_cloud.enabled`, default off): presence + diagnostics reads answered from its own telemetry + reward-state reporting; control writes behind `commands.control` (default off) go through the same safety funnel as every other command; OTA is acknowledged, never installed; removable as a unit (like gridrewards) — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
+| Vendor cloud | blocked | blocked (bridge pins it to the unit) — the driver has an **opt-in seam** (`driver.vendor_cloud.enabled`, default off): presence + diagnostics reads answered from its own telemetry + reward-state reporting + cloud freshness (sync-24h, optional `metrics` uplink filling `/bmt/stats/*`); control writes behind `commands.control` (default off) go through the same safety funnel as every other command; OTA is acknowledged, never installed; removable as a unit (like gridrewards) — see [Vendor cloud presence](#vendor-cloud-presence-opt-in-off-by-default) |
 | Survives reboot without a person | yes — enabled at boot | yes |
 | Custom schedulers, price/solar forecast | **yes** — on-box optimizer with Nordpool prices + PV forecast | bridge side only |
 
