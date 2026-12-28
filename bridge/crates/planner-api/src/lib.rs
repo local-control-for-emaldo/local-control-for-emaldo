@@ -59,6 +59,22 @@ pub struct PlanSlot {
     /// published day-ahead price.
     #[serde(default)]
     pub estimated: bool,
+    /// Host execution hint for discharges: `Some(0.0)` marks the discharge as
+    /// sized to cover the house, so the host follows the measured house load
+    /// even when `sell_from_battery` is on. `Some(x > 0.0)` marks `x` W as a
+    /// planned sale beyond house demand, so the host keeps `power_w` with
+    /// selling on. `None` leaves the slot unmarked (with selling on the host
+    /// keeps `power_w`; it follows the house only with selling off). The host
+    /// ignores this on non-discharge slots. Added in 0.15.0; absent JSON
+    /// fields default to `None`, so 0.14-era sidecars keep working.
+    #[serde(default)]
+    pub sell_w: Option<f64>,
+    /// Battery level the planner expects at the end of the slot, % of
+    /// capacity, with the planner's own losses and standby draw counted.
+    /// `None` = the planner does not say (the host then estimates the level
+    /// from the slot powers for the chart). Added in 0.15.0.
+    #[serde(default)]
+    pub soc_end_percent: Option<f64>,
     /// Reserved balancing discharge / charge capacity in this slot, W.
     #[serde(default)]
     pub reserved_up_w: Option<f64>,
@@ -408,6 +424,8 @@ pub enum PlanError {
     Unordered,
     /// A slot's power exceeds the configured limits (+ small tolerance).
     OverLimit { slot: usize, w: f64 },
+    /// A slot's `sell_w` hint is malformed (finite, non-negative W only).
+    InvalidSellW { slot: usize, w: f64 },
 }
 
 impl std::fmt::Display for PlanError {
@@ -417,6 +435,9 @@ impl std::fmt::Display for PlanError {
             PlanError::Unordered => write!(f, "plan slots are not time-ordered"),
             PlanError::OverLimit { slot, w } => {
                 write!(f, "slot {slot} power {w:.0} W exceeds limits")
+            }
+            PlanError::InvalidSellW { slot, w } => {
+                write!(f, "slot {slot} sell_w {w:.0} W is invalid (finite, >= 0)")
             }
         }
     }
@@ -442,6 +463,11 @@ pub fn validate(plan: &Plan, input: &PlannerInput) -> Result<(), PlanError> {
         let w = s.power_w;
         if w > charge_cap || -w > discharge_cap {
             return Err(PlanError::OverLimit { slot: i, w });
+        }
+        if let Some(sell) = s.sell_w {
+            if !sell.is_finite() || sell < 0.0 {
+                return Err(PlanError::InvalidSellW { slot: i, w: sell });
+            }
         }
     }
     Ok(())
@@ -669,6 +695,47 @@ mod tests {
         });
         let back: PlannerInput = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
         assert_eq!(back.site.unwrap().pv_strings[0].azimuth_deg, 173.0);
+    }
+
+    #[test]
+    fn optional_slot_fields_default_and_are_validated() {
+        // A 0.14-era sidecar reply (no new fields) still parses.
+        let old: Plan = serde_json::from_str(
+            r#"{"slots":[{"start":0,"price":0.1,"pv_w":0.0,"intent":"idle","power_w":0.0}],
+                "now_power_w":0,"now_intent":"idle","reason":"old sidecar"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.slots[0].sell_w, None);
+        assert_eq!(old.slots[0].soc_end_percent, None);
+
+        let plan_with = |sell_w: Option<f64>, soc: Option<f64>| Plan {
+            slots: vec![PlanSlot {
+                start: 0,
+                price: 0.1,
+                pv_w: 0.0,
+                intent: Intent::Discharge,
+                power_w: -500.0,
+                sell_w,
+                soc_end_percent: soc,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let input = input();
+
+        let ok = plan_with(Some(0.0), Some(62.5));
+        assert!(validate(&ok, &input).is_ok());
+        let round: Plan = serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
+        assert_eq!(round.slots[0].sell_w, Some(0.0));
+        assert_eq!(round.slots[0].soc_end_percent, Some(62.5));
+
+        for bad in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let err = validate(&plan_with(bad, None), &input).unwrap_err();
+            assert!(
+                matches!(err, PlanError::InvalidSellW { .. }),
+                "expected InvalidSellW, got {err:?}"
+            );
+        }
     }
 
     #[test]

@@ -56,9 +56,12 @@ in the main repository for the full integration guide.
 ## Versioning
 
 The crate follows Cargo's semver rules for `0.x` versions: `0.14.0` is the
-initial crates.io release of the contract. Breaking trait/type changes bump
-the `0.minor` version (`0.15.0`); backward-compatible additions bump the patch
-version (`0.14.1`) so `version = "0.14"` keeps working.
+initial crates.io release of the contract; **0.15.0** added the optional
+per-slot `sell_w` (house-covering vs. sale marking) and `soc_end_percent`
+fields. Breaking trait/type changes bump the `0.minor` version;
+backward-compatible additions bump the patch version so `version = "0.14"`
+keeps working for 0.14.x consumers. The crate version is independent of the
+`lce-proto` workspace version.
 
 ## License
 
