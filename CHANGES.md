@@ -1,3 +1,10 @@
+## Unreleased
+
+- **Stopping the driver no longer cuts the zeroing short.** `TimeoutStopSec` in
+  `lce-driver.service` goes from 15 to 120 s. `lce --zero-setpoint` needs about
+  21 s for three awake inverters and 71 s while they sleep, so systemd killed it
+  before the last inverter was zeroed.
+
 ## v0.38.0 — 2026-12-28
 
 - **Pendulum planner ships in every release binary** (default Cargo feature,
