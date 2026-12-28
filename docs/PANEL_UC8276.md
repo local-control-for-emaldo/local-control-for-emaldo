@@ -58,10 +58,15 @@ line to return HIGH with a ~2.7 s cap before logging
   - `0x00`: diff — `0x13 + frame bytes [1..15000] + LUT set "diff" + 0x17 0xA5`
   - `0x01`/`0x02`: full-class (longer-range LUT set), same stream shape
   - `0x10`: alternate LUT set (registers partially shorter, 42-byte writes)
-  - `0xFF`: border only — `0x07 + 0xA5`
-  - `0x20`: **recovery**: HW reset, then the init commands below, then the
-    `0x01`-style stream. This is the sequence that reliably clears a wedged
-    or ghosted panel; our full refresh reproduces it.
+  - `0xFF`: deep sleep — `0x07 + 0xA5` (`epd_sleep()`); only a reset wakes it
+  - `0x20`: **recovery**: HW reset and the init commands below, nothing else;
+    the next update draws. Reset + init + a `0x01`-style stream reliably
+    clears a wedged or ghosted panel; our full refresh does all three.
+- Names in the vendor source (`drivers/staging/fbtft/fb_uc8276.c` in the
+  [GPL source release](https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources)):
+  `0x00` = `DU_3` (our `LUT_DIFF`), `0x01` = `DU` (our `LUT_FULL`; `0x02` =
+  `DU_old` has the same bytes), `0x10` = `GC`. Its comments call `GC` the global
+  refresh and `DU` a partial one, so our full refresh runs a partial waveform.
 - Quirk: the frame payload for 0x13 **skips byte 0** (14950 bytes sent);
   byte 0's pixels are stale as a result. Our backend sends all 15000.
 - LUT programming: five register writes — `0x20, 0x21, 0x24, 0x22, 0x23` —

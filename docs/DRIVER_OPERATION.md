@@ -1083,9 +1083,10 @@ claims **UART2** (`serial@21e8000`, alias `serial1`, compatible
 `fsl,lora-uart`) — there is no `/dev/ttymxc1` node. `/dev/ttymxc2` is
 UART3 (the vendor app's default `--mcu` path); nothing answers Bmtp
 there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
-115200`). The module exposes `/dev/mcu1` (raw byte device) plus
+115200`). The module exposes `/dev/mcu1` (LoRa packets, see below) plus
 `/sys/class/mcu/mcu1/*` attributes. RE'd from `/root/bin/mcu_driver.ko`
-(symbols intact):
+1.0.4 (symbols intact) and checked against the 1.0.5 source in Emaldo's
+[GPL source release](https://github.com/local-control-for-emaldo/emaldo-power-core-gpl-sources):
 
 - **Din protocol** (not Bmtp): frames of type `0xF0`/`0xF1` with a
   length, payload, 16-bit length echo and an XOR checksum
@@ -1093,26 +1094,37 @@ there either. Baud **115200** (dmesg: `imx_uart_set_clk ... baud =
   `Din_get_temperature`, `Din_get_mcu_mode`, `Din_get_status`,
   `Din_get_IO_status`. IO set: `Din_set_io(cmd, value)` where **cmd
   `0xC7` (199) = con_power**; the IO-status report prints
-  `mask = N, status = X` in dmesg for each bit (masks 188–204 seen:
-  188–191 status group, 198/199/204 power group).
+  `mask = N, status = X` in dmesg for each bit. The mask is an MCU pin:
+  188/189/190 = inverter 1/2/3, 191 = `ev_red`, 198 = `ev_green`,
+  199 = `con_power`, 201 = `network_4g_power`, 204 = the module's own
+  supply, 181 = backup battery charging, 183 = DC input present.
 - **The open gate.** Every sysfs show/store first checks a
   userspace-open counter; without a process holding `/dev/mcu1` open,
   writes are dropped and dmesg logs `no user open driver`. This — not a
   dead link — is why a bare `echo 0 > con_power` "succeeds" but never
   takes effect. For manual access: `exec 8<>/dev/mcu1` first.
   The driver holds its own gate fd (`mcu_gate` in `app/src/poll.rs`)
-  whenever `inverter_switches` is on and `mcu_protocol` is off;
+  whenever `inverter_switches` is on and `mcu_protocol` is off or ignored;
   without it, a cold boot with nothing else opening the port leaves
   its `inverter_N=1` re-asserts dropped.
-- **Reads are filtered.** The RX path parses Din response frames for its
-  own sysfs cache and does **not** deliver them to readers of
-  `/dev/mcu1` (and blocking reads are never woken — use non-blocking
-  reads if probing). Only non-Din bytes — i.e. a real Bmtp response —
-  would reach userspace. The vendor app's Bmtp write path is raw
-  passthrough, so Bmtp could in principle work; it just gets no answers.
-- **Keepalive.** While the port is open, an RX-timeout keepalive sends
-  Din temperature/mode queries and, after ~100 silent cycles, queues a
-  reset ("keep live failed mcu rst" → `mcu_rst`). With the driver
+- **`/dev/mcu1` carries LoRa packets, not Bmtp.** `mcu_write()` wraps
+  every write as Din command `0xF0` `SEND_LORA` (12 bytes in, a 20-byte
+  frame out, and 20 returned), and `mcu_read()` only returns packets the
+  MCU reported with `0xA0` `REC_LORA`, 32 bytes each: payload (at most 29
+  bytes), RSSI, SNR, size in the last byte. Din answers stay in the
+  module's sysfs cache. A Bmtp request written there is never seen as a
+  command, so the Bmtp timeouts on this node say nothing about the MCU's
+  Bmtp server; lce refuses Bmtp on it. The only raw passthrough is
+  `updata_mode`, which also sends the MCU its go-to-update command — do
+  not use it for probing.
+- **Power-off signal.** When the MCU reports a power-off (Din `0xA3`),
+  the module sends **SIGPWR** to every process that opened `/dev/mcu1`.
+  The driver logs it, writes the event log to flash and exits with status
+  75, so systemd zeroes the setpoint and restarts it. What makes the MCU
+  send the report is not in the source, and it has not been seen live.
+- **Keepalive.** While the port is open, a 1 s timer sends Din
+  temperature or mode queries and, after 7 s without a byte from the MCU,
+  queues a reset ("keep live failed mcu rst" → `mcu_rst`). With the driver
   running, its gate fd keeps this keepalive active (it can revive a
   crashed MCU); with the whole stack stopped, nothing does.
 - **`mcu_rst`** pulses a GPIO (`rst-gpio` in the DT node) high for
@@ -1198,11 +1210,10 @@ incremental image over whatever the chip already holds.
   `DaylightGate` timers; `inverter_switches` must stay `true` so `mcu_gate`
   holds `/dev/mcu1` open (otherwise MCU switch writes drop silently and
   `sleep.sleeping = true` can be reported while inverters stay on).
-- **`mcu_protocol` stays false on live.** The sidecar's Bmtp app layer
-  is silent (0x1000 timeouts on both `/dev/mcu1` and `/dev/ttymxc2`)
-  while its Din IO layer answers at 115200; enabling it only logs a
-  connect/timeout pair every few seconds. See "The MCU link (sidecar)"
-  above for the full picture and the open-gate trap.
+- **`mcu_protocol` stays false on live.** `/dev/mcu1` cannot carry Bmtp
+  (the driver logs that once and ignores the setting), and 0x1000 timed
+  out on `/dev/ttymxc2` too. See "The MCU link (sidecar)" above for the
+  full picture and the open-gate trap.
 - **Never write MCU sysfs without an opener:** `exec 8<>/dev/mcu1`
   first, or the write is dropped with `no user open driver`. (The
   driver keeps its own opener; this rule is for shells and probes.)
