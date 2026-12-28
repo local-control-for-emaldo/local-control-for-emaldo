@@ -3,7 +3,8 @@
 - **Stopping the driver no longer cuts the zeroing short.** `TimeoutStopSec` in
   `lce-driver.service` goes from 15 to 120 s. `lce --zero-setpoint` needs about
   21 s for three awake inverters and 71 s while they sleep, so systemd killed it
-  before the last inverter was zeroed.
+  before the last inverter was zeroed. The updater now waits 300 s instead of
+  180 s before it restores the previous version, to leave room for this.
 
 ## v0.38.0 — 2026-12-28
 
