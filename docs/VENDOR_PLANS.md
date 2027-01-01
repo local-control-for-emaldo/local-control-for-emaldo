@@ -298,6 +298,37 @@ Let `p[i]` be `user_prices[i]` (`i = 0..191`; `market_prices` is identical to
      matching `48/48`. Meanwhile `is_master: true` clustering still matched
      `rpn > 0.1 -> -18` at `192/192` — clustering cutoffs did NOT follow the
      template. Full cross-product analysis: `docs/VENDOR_PRICE_THRESHOLDS.md`.
+   - **`s1` (`S1`) rather than `s2` (`S2`) on phone `rpn` discharge cutoff (new
+     discriminating evidence):** in all earlier samples `s1 == s2`, so field index
+     could not be separated behaviorally. An independent SE4 **Power Store**
+     Home Assistant phone-plan archive (pseudonym **`SE4User`**, 4 months
+     `2026-08-31`–`2027-01-01`) supplies a discriminating day: on `D = 2026-10-03`
+     (`84` window quarters, unrounded `M` interval-exact from the 84 rounding
+     constraints to within `6e-6` SEK/kWh) the **unique** integer `(C, S)` pair
+     out of `38,416` giving `0/84` exact mode matches is **`(-8, -3)`**, robust
+     across all `21` sampled `M` values — whereas `(C=-8, S2=10)` gives
+     **`18/84` errors** (matches `O2`'s `-8,-8,0,-3,10` tuple where `S1=-3` and
+     `S2=10`). `S = -3` also fits `0/84` uniquely on `D = 2026-09-13` (`C ∈ [-10,-6]`).
+     (Pre-Dec 10 price basis: SE4User's self-consistent `relativpris`.) Supports
+     `Phone` planner mapping `c2`/`s1` (`c1` vs `c2` still indistinguishable in
+     observed samples since `c1 == c2` there). Full details:
+     `docs/VENDOR_PRICE_THRESHOLDS.md` §3 SE4User subsection.
+   - **Multi-month `SE4User` cross-check (cutoffs move in multi-day plateaus, same
+     sequence across SE4 units):** SE4User's CSV `(C_lagst..S_hogst)` are wide
+     feasibility intervals from a single fixed-`13:45` `M` fit, not measured
+     `C1..S2`. Re-fitting on the 62 complete days (`D = Oct 31..Dec 31`) with exact
+     public Nordpool SE4 spot and true `M2 = mean` over `[D t_k, (D+2) 00:00)`
+     (`k` in `51..64`, so all evaluated slots use only `M2`) cuts mismatches on the
+     same `5,161` slots from `144` (his CSV) to **`5` (`99.9031%` exact, `58/62` days
+     `0` errors)** — and one fixed `(C, S)` pair per multi-day block (9 pairs) loses
+     zero accuracy vs per-day integer fits. Recovered sequence includes
+     `(-10,-5)`, `(-5,+5)` (19 days straight `0/1572`), `(-5,+10)`, `(35,40)` on Dec 3,
+     `(-18,-16)` Dec 4–Dec 5 `15:00`, `(0,5)` Dec 22–27 (matches `O1` `(0,5)` — dates
+     `O1` phone activation to Dec 22 `13:30–14:00` local), `(-30,-25)` Dec 28–30
+     (matches `O5` — active on SE4 phone by Dec 28 `12:45 UTC`), and `(-10,0)` on
+     Dec 31 (phone HA switch at `14:00:14` local = `13:00:14Z`). His two literal
+     battery `st_price_track` `RelativePrice` 5-tuples (`5/12` and `31/12 13:58–14:00`)
+     are **identical 5-tuples to our `O3` and `O5`** (`2/2` cross-unit SE4 matches).
    - Inputs present in payload that are **not needed** for `hcd` or `plans` under
      `smart = 0`: `conditions`, `forecast_solars`, `sunrises`, `sunsets`. Removing
      them still gives 240/240 exact.
@@ -413,9 +444,10 @@ Formula:
        background `vendor_cloud` template fetcher — `Phone` itself makes **no**
        network calls and uses no tokens) and divides by `100` onto the `rpn`
        fraction scale (`rpn = Relative/100`, so percent cutoffs `-10/0` become
-       `rpn <= -0.10` and `rpn > 0.0`). `c1`/`c2` and `s1`/`s2` are identical in
-       all observed templates, so choosing `c2` and `s1` is not distinguishable
-       from `c1`/`s2` yet. If no readable cached template exists (e.g. before
+       `rpn <= -0.10` and `rpn > 0.0`). `c1`/`c2` are identical (`c1 == c2`) in all
+       observed templates, so `c2` vs `c1` is not distinguishable yet; for `s1` vs
+       `s2`, `s1` is behaviorally supported by the `2026-10-03` `S1 != S2` phone
+       evidence above (`(-8,-3)` `0/84` vs `s2=10` `18/84` errors). If no readable cached template exists (e.g. before
        first fetch or in driver role without cache), falls back to the manual
        cutoffs below — **`-30` / `-25` (`rpn -0.30 / -0.25`) by default**.
      - `"local_econ"` (**Calculated locally (optimal break-even + wear)**):
