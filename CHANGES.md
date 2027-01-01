@@ -1,5 +1,20 @@
 ## Unreleased
 
+- **Theories doc updated with independent 4-month SE4 phone-plan archive cross-check (`docs/VENDOR_PRICE_THRESHOLDS.md`).**
+  Cross-checked an archive shared by a second SE4 user (referred to strictly by
+  pseudonym `SE4User`, Power Store SE4, Home Assistant phone-plan log Aug 31 – Jan 1)
+  against public Nordpool SE4 spot and our battery observations. Both of its literal
+  battery `st_price_track` `RelativePrice` 5-tuples match our `O3` and `O5` identically
+  (`2/2` cross-unit matches on SE4). Re-fitting its phone modes with exact `M2`
+  windows collapses apparent daily cutoff noise into multi-day integer plateaus
+  (`5/5,161` slot errors on 62 exact days, `58/62` days `0` errors, zero accuracy loss
+  vs per-day integer fits), dates `O1` (`0/5`) and `O5` (`-30/-25`) phone activation
+  windows (Dec 22 and Dec 28), finds unique `(-8,-3)` on Oct 3 supporting phone `s1`
+  (`S1`) over `s2`, and supplies a Saturday Dec 5 switch bracket `(15:00, 19:30]` local
+  (refutes strict `F9a` office-hours-only rule for phone cutoffs). Also explains his
+  Dec 13–14 outlier days (local HA price sensor froze flat at `1.6427` SEK/kWh all day
+  Dec 13). Docs-only update — no release or battery install.
+
 - **`Phone` planner threshold source is now adjustable (three options, radio buttons in web UI).**
   Live phone-table pulls on Jan 1 showed that the phone `smart=0` `rpn` cutoffs
   moved from `-0.30/-0.25` to `-0.10/0.0` alongside the server price template
