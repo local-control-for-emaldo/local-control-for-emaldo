@@ -80,7 +80,7 @@ impl Planner for PhonePlanner {
             SettingSpec {
                 key: SETTING_THRESHOLD_SOURCE.into(),
                 label: "Threshold source (charge/discharge cutoffs)".into(),
-                help: "Published by vendor (default) follows the local cached server template c2/s1 (divided by 100 onto the rpn score) with fallback to the manual cutoffs (-30/-25 by default) if no cache exists. Calculated locally computes C2/S1 break-even thresholds from horizon price ratios, round-trip efficiency and battery wear cost (wear_eur_per_kwh). Manual thresholds always uses the manual numbers below. This planner never uses network or tokens.".into(),
+                help: "Published by vendor (default) follows the local cached server template c2/s1 (divided by 100 onto the rpn score) with fallback to the manual cutoffs (-30/-25 by default) if no cache exists. Calculated locally computes C2/S1 break-even thresholds from the active M1/M2 price reference, next-24 h load forecast, round-trip efficiency and battery wear cost (wear_eur_per_kwh). Manual thresholds always uses the manual numbers below. This planner never uses network or tokens.".into(),
                 kind: SettingKind::Choice,
                 default: SettingValue::Text(PHONE_SRC_TEMPLATE.into()),
                 unit: String::new(),
@@ -210,8 +210,9 @@ fn num_setting(input: &api::PlannerInput, key: &str, default: f64) -> f64 {
 /// Resolve `(rc, rs)` on the `rpn` fraction scale (`tanh(p/M - 1)`).
 fn resolve_phone_cutoffs(
     input: &api::PlannerInput,
-    m2_prices: &[f64],
+    m1: f64,
     m2: f64,
+    t_1330: i64,
 ) -> (f64, f64, String) {
     let src = match input.settings.get(SETTING_THRESHOLD_SOURCE) {
         Some(SettingValue::Text(t)) => t.as_str(),
@@ -225,9 +226,16 @@ fn resolve_phone_cutoffs(
         } else {
             0.0
         };
-        if let Some((c_pct, s_pct)) =
-            crate::vendor_planner::local_econ_c2_s1(m2_prices, m2, input.round_trip_eff, wear)
-        {
+        let ctx = crate::vendor_planner::LocalEconContext {
+            m1,
+            m2,
+            now: input.now,
+            t_1330,
+            slot_secs: input.slot_secs,
+            eta_rt: input.round_trip_eff,
+            wear_eur_kwh: wear,
+        };
+        if let Some((c_pct, s_pct)) = crate::vendor_planner::local_econ_c2_s1(&ctx, &input.load) {
             return (
                 c_pct / 100.0,
                 s_pct / 100.0,
@@ -325,7 +333,6 @@ fn compute_code_table_inner(
     // (exact server formula). Every slot on this window must have a price.
     let mut m2_sum = 0.0;
     let mut m2_cnt = 0usize;
-    let mut m2_prices: Vec<f64> = Vec::new();
     let mut t = t_1330;
     while t < m_day2 {
         let Some((p, _)) = price_for_ts(t) else {
@@ -335,17 +342,12 @@ fn compute_code_table_inner(
         };
         m2_sum += p;
         m2_cnt += 1;
-        m2_prices.push(p);
         t += SLOT_SECS;
     }
     if m2_cnt == 0 {
         return Err(PlannerError("Phone: empty segment-2 window".into()));
     }
     let m2 = m2_sum / m2_cnt as f64;
-    let (rc, rs, cutoff_note) = match input {
-        Some(inp) => resolve_phone_cutoffs(inp, &m2_prices, m2),
-        None => (RPN_CHEAP_MAX, RPN_DISCHARGE_MIN, "reference cutoffs".into()),
-    };
 
     // Segment 1 reference mean M1 window: [today 13:30 - 24h, tonight 24:00 local).
     let w1_start = t_1330 - 86_400;
@@ -385,6 +387,10 @@ fn compute_code_table_inner(
             ));
         }
         s / n as f64
+    };
+    let (rc, rs, cutoff_note) = match input {
+        Some(inp) => resolve_phone_cutoffs(inp, m1, m2, t_1330),
+        None => (RPN_CHEAP_MAX, RPN_DISCHARGE_MIN, "reference cutoffs".into()),
     };
 
     let n_slots = ((m_day2 - m_today) / SLOT_SECS) as usize;

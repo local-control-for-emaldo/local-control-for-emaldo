@@ -10,8 +10,8 @@
 // `cached_template`) it reads C1..S2 from the local on-disk server template
 // cache file (written by lce's optional vendor_cloud fetch) and falls back to
 // the c1..s2 number settings when no readable cache exists. `local_econ`
-// computes C1..S2 locally from M2-window price ratios, round-trip efficiency
-// and battery wear cost.
+// computes C1..S2 locally from the M1/M2 reference split, next-24 h load
+// forecast, round-trip efficiency and battery wear cost.
 //
 // The rule engine (`linrules`), ranked time-block allowance engine
 // (`allowance`), local relative-price formula (`vendor_prices`) and schedule
@@ -52,12 +52,19 @@ const THRESHOLD_SOURCE_SETTINGS: &str = "settings";
 const TEMPLATE_KIND_MAIN: &str = "main";
 const TEMPLATE_KIND_NON_PV: &str = "non_pv";
 
-// Charge-reference quantile for `local_econ` C1..S2 (20th percentile of M2-window
-// price ratios). Fixed constant: in offline backtests q0.20 was the best-performing
-// economic variant on both SE4 bill savings and FI stability, and keeping it fixed
-// avoids extra tuning knobs. Users tune round-trip losses via `round_trip_eff` and
-// wear via the existing battery wear cost setting (`wear_eur_per_kwh`).
-const ECON_CHARGE_QUANTILE: f64 = 0.20;
+// `local_econ` C1..S2 formula constants. Charge threshold follows the causal
+// next-24 h load forecast around a 15 kWh/day reference; discharge threshold is
+// the round-trip break-even of that charge price plus a wear- and tariff-scaled
+// cycle-gap term. Tuned offline on tuning worlds only; see
+// docs/VENDOR_PLANS.md §2.14.1.
+const ECON_LOAD_REF_KWH_DAY: f64 = 15.0;
+const ECON_C_BASE: f64 = -20.0;
+const ECON_C_LOAD_SLOPE: f64 = 0.2;
+const ECON_C_CLAMP: f64 = 80.0;
+const ECON_C1_OFFSET: f64 = -8.0;
+const ECON_WEAR_K0: f64 = 7.2917;
+const ECON_WEAR_KW: f64 = 1000.0;
+const ECON_TARIFF_FACTOR: f64 = 1.3125;
 
 static EVENT_LOG: std::sync::OnceLock<std::sync::Arc<crate::eventlog::EventLog>> =
     std::sync::OnceLock::new();
@@ -298,7 +305,7 @@ impl Planner for VendorPlanner {
             SettingSpec {
                 key: SETTING_THRESHOLD_SOURCE.into(),
                 label: "Threshold source (C1..S2)".into(),
-                help: "Choose where C1/C2/S1/S2 come from. 'Published by vendor' (default) reads the local on-disk cached server template vendor_cloud_price_template.json (written by lce's optional device-token vendor-cloud fetch) and falls back to the manual c1..s2 numbers below if no readable cache exists. 'Calculated locally' computes C1=C2 and S1=S2 each run from the M2-window price ratios (20th-percentile charge reference, round-trip break-even plus battery wear), using the host's existing 'Round-trip efficiency' and 'Battery wear cost' (EUR/kWh) optimizer settings — modify battery wear cost to shift discharge thresholds. 'Manual C1..S2 settings' always uses the numbers below. This planner itself never uses network or tokens.".into(),
+                help: "Choose where C1/C2/S1/S2 come from. 'Published by vendor' (default) reads the local on-disk cached server template vendor_cloud_price_template.json (written by lce's optional device-token vendor-cloud fetch) and falls back to the manual c1..s2 numbers below if no readable cache exists. 'Calculated locally' computes C1/C2 and S1/S2 each run from the active M1/M2 price reference, next-24 h load forecast, round-trip break-even and battery wear, using the host's existing 'Round-trip efficiency' and 'Battery wear cost' (EUR/kWh) optimizer settings — modify battery wear cost to shift discharge thresholds. 'Manual C1..S2 settings' always uses the numbers below. This planner itself never uses network or tokens.".into(),
                 kind: SettingKind::Choice,
                 default: SettingValue::Text(THRESHOLD_SOURCE_CACHED.into()),
                 unit: String::new(),
@@ -385,51 +392,74 @@ fn bool_setting(input: &api::PlannerInput, key: &str, default: bool) -> bool {
     }
 }
 
+/// Causal inputs for the shared `local_econ` threshold calculation.
+pub(crate) struct LocalEconContext {
+    pub m1: f64,
+    pub m2: f64,
+    pub now: i64,
+    pub t_1330: i64,
+    pub slot_secs: i64,
+    pub eta_rt: f64,
+    pub wear_eur_kwh: f64,
+}
+
 /// Local economic C1..S2 calculation for `threshold_source = "local_econ"`.
 ///
-/// `prices` are the horizon slot prices over the M2 window and `m2` their mean in
-/// the same (per-MWh) scale, so ratios `p/m2` are unit-free and `m2` must be
-/// positive. `eta_rt` is round-trip efficiency (0.3..=1.0) and `wear_eur_kwh` is
-/// battery wear cost in currency/kWh (currency assumed EUR, matching default
-/// `prices.currency`). Charge reference ratio is the `ECON_CHARGE_QUANTILE`
-/// quantile; discharge ratio is the break-even ratio `r_c/eta_rt + wear/m2`.
-/// Returns rounded `[C1, C2, S1, S2]` with `C1 == C2` and `S1 == S2` (matching the
-/// integer server-template convention and the offline backtest formula).
-fn local_econ_thresholds(
-    prices: &[f64],
-    m2: f64,
-    eta_rt: f64,
-    wear_eur_kwh: f64,
-) -> Option<[f64; 4]> {
-    if prices.len() < 10 || !m2.is_finite() || m2 <= 0.0 || !eta_rt.is_finite() {
+/// `m1`/`m2` are the planner's existing reference means in per-MWh scale; the
+/// active reference switches from `m1` to `m2` at `t_1330` (local 13:30), matching
+/// `linrules` relative-price scoring. `load` is the planner's causal load
+/// forecast (`PlannerInput.load`, W per slot); the next-24 h mean scales the
+/// charge threshold around `ECON_LOAD_REF_KWH_DAY` (falling back to that
+/// reference when fewer than 4 slots are available). `eta_rt` is round-trip
+/// efficiency (clamped 0.3..=1.0) and `wear_eur_kwh` is battery wear cost in
+/// currency/kWh. Returns rounded `[C1, C2, S1, S2]` with `C1 = C2 - 8` and
+/// `S1 == S2` (integer server-template convention).
+fn local_econ_thresholds(ctx: &LocalEconContext, load: &[(i64, f64)]) -> Option<[f64; 4]> {
+    if !ctx.eta_rt.is_finite() {
         return None;
     }
-    let mut ratios: Vec<f64> = prices
-        .iter()
-        .filter(|p| p.is_finite())
-        .map(|p| *p / m2)
-        .collect();
-    if ratios.len() < 10 {
+    let slot_secs = if ctx.slot_secs > 0 {
+        ctx.slot_secs
+    } else {
+        SLOT_SECS
+    };
+    let slot_h = slot_secs as f64 / 3600.0;
+    let horizon_end = ctx.now.saturating_add(86_400);
+    let mut load_sum = 0.0;
+    let mut load_n = 0usize;
+    for (ts, w) in load {
+        if *ts >= ctx.now && *ts < horizon_end && w.is_finite() && *w > 0.0 {
+            load_sum += *w;
+            load_n += 1;
+        }
+    }
+    let load_kwh_day = if load_n >= 4 {
+        load_sum * slot_h / 1000.0
+    } else {
+        ECON_LOAD_REF_KWH_DAY
+    };
+    let c_raw = (ECON_C_BASE + ECON_C_LOAD_SLOPE * (load_kwh_day - ECON_LOAD_REF_KWH_DAY))
+        .clamp(-ECON_C_CLAMP, ECON_C_CLAMP);
+    let ref_mean = if ctx.now < ctx.t_1330 { ctx.m1 } else { ctx.m2 };
+    if !ref_mean.is_finite() || ref_mean <= 0.0 {
         return None;
     }
-    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = ratios.len();
-    let pos = (n - 1) as f64 * ECON_CHARGE_QUANTILE;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let r_c = ratios[lo] + (ratios[hi] - ratios[lo]) * (pos - lo as f64);
-    let eta = eta_rt.clamp(0.3, 1.0);
-    let wear_kwh = if wear_eur_kwh.is_finite() {
-        wear_eur_kwh.max(0.0)
+    let eta = ctx.eta_rt.clamp(0.3, 1.0);
+    let wear_kwh = if ctx.wear_eur_kwh.is_finite() {
+        ctx.wear_eur_kwh.max(0.0)
     } else {
         0.0
     };
-    // Convert EUR/kWh wear to per-MWh to match `m2` per-MWh scale.
-    let wear_mwh = wear_kwh * 1000.0;
-    let r_s = r_c / eta + wear_mwh / m2;
-    let c = (100.0 * (r_c - 1.0).tanh()).round().clamp(-95.0, 95.0);
-    let s = (100.0 * (r_s - 1.0).tanh()).round().clamp(-95.0, 95.0);
-    Some([c, c, s, s])
+    let c_ratio = (c_raw / 100.0).clamp(-0.999999, 0.999999);
+    let charge_price = ref_mean * (1.0 + c_ratio.atanh());
+    let gap = (ECON_WEAR_K0 + ECON_WEAR_KW * wear_kwh) / ECON_TARIFF_FACTOR;
+    let discharge_price = charge_price / eta + gap;
+    let s = (100.0 * (discharge_price / ref_mean - 1.0).tanh())
+        .round()
+        .clamp(-95.0, 95.0);
+    let c2 = c_raw.round().clamp(-95.0, 95.0);
+    let c1 = (c_raw + ECON_C1_OFFSET).round().clamp(-95.0, 95.0);
+    Some([c1, c2, s, s])
 }
 
 /// Shared cached server template `(c2, s1)` in relative-score percent units plus
@@ -440,15 +470,9 @@ pub(crate) fn cached_template_c2_s1(template_kind: &str, now: i64) -> Option<(f6
 }
 
 /// Shared `local_econ` `(C2, S1)` in relative-score percent units (rounded
-/// integers), computed from M2-window slot prices and reference mean `m2` in
-/// matching scale. Used by both `Vendor` and `Phone` so one formula is shared.
-pub(crate) fn local_econ_c2_s1(
-    prices: &[f64],
-    m2: f64,
-    eta_rt: f64,
-    wear_eur_kwh: f64,
-) -> Option<(f64, f64)> {
-    local_econ_thresholds(prices, m2, eta_rt, wear_eur_kwh).map(|t| (t[1], t[2]))
+/// integers). Used by both `Vendor` and `Phone` so one formula is shared.
+pub(crate) fn local_econ_c2_s1(ctx: &LocalEconContext, load: &[(i64, f64)]) -> Option<(f64, f64)> {
+    local_econ_thresholds(ctx, load).map(|t| (t[1], t[2]))
 }
 
 fn text_setting(input: &api::PlannerInput, key: &str, default: &str) -> String {
@@ -1396,18 +1420,21 @@ pub fn build_vendor_plan(
         )
     };
     let (c1, c2, s1, s2, thresholds_source_desc) = if threshold_source == THRESHOLD_SOURCE_ECON {
-        let mut econ_prices: Vec<f64> = Vec::new();
-        for (i, (ts, _)) in rels.iter().enumerate() {
-            if *ts >= t_1330 {
-                econ_prices.push(abs_prices[i]);
-            }
-        }
         let wear_in = input.wear_eur_per_kwh;
-        match local_econ_thresholds(&econ_prices, m2, input.round_trip_eff, wear_in) {
+        let econ_ctx = LocalEconContext {
+            m1,
+            m2,
+            now: input.now,
+            t_1330,
+            slot_secs,
+            eta_rt: input.round_trip_eff,
+            wear_eur_kwh: wear_in,
+        };
+        match local_econ_thresholds(&econ_ctx, &input.load) {
             Some([a, b, c, d]) => {
                 let desc = format!(
-                    "local econ (q{:.2}, eta={:.2}, wear={:.4}/kWh)",
-                    ECON_CHARGE_QUANTILE,
+                    "local econ (load-linked, ref={:.1}, eta={:.2}, wear={:.4}/kWh)",
+                    if input.now < t_1330 { m1 } else { m2 },
                     input.round_trip_eff.clamp(0.3, 1.0),
                     if wear_in.is_finite() {
                         wear_in.max(0.0)
@@ -2785,44 +2812,71 @@ mod tests {
 
     #[test]
     fn local_econ_thresholds_pure_math_and_monotonicity() {
-        // Flat curve at ratio 1.0 with eta=1 and zero wear -> r_c = r_s = 1 -> C=0, S=0.
-        let flat = vec![100.0; 192];
-        assert_eq!(
-            local_econ_thresholds(&flat, 100.0, 1.0, 0.0),
-            Some([0.0, 0.0, 0.0, 0.0])
-        );
-        // Same flat curve with wear 0.1 currency/kWh on m2=100 currency/MWh ->
-        // wear/m2 ratio = (0.1*1000)/100 = 1.0 -> r_s = 2.0 -> S = round(100*tanh(1)) = 76.
-        let flat_w = local_econ_thresholds(&flat, 100.0, 1.0, 0.1).unwrap();
-        assert_eq!(flat_w, [0.0, 0.0, 76.0, 76.0]);
+        let t_1330 = 1_000_000_i64;
+        let before = t_1330 - 3600;
+        let no_load: Vec<(i64, f64)> = Vec::new();
+        let mk = |m1, m2, now, eta, wear| LocalEconContext {
+            m1,
+            m2,
+            now,
+            t_1330,
+            slot_secs: 900,
+            eta_rt: eta,
+            wear_eur_kwh: wear,
+        };
 
-        // Non-flat curve: wear raises S1 only (C2 stays identical); lower eta raises S1.
-        let curve: Vec<f64> = (0..192).map(|i| 30.0 + (i % 96) as f64 * 1.5).collect();
-        let m2 = curve.iter().sum::<f64>() / curve.len() as f64;
-        let t_w0 = local_econ_thresholds(&curve, m2, 0.90, 0.0).unwrap();
-        let t_w1 = local_econ_thresholds(&curve, m2, 0.90, 0.03).unwrap();
-        assert_eq!(t_w0[0], t_w0[1]);
+        // Empty/short load forecast falls back to L24=15 -> C2=-20, C1=-28.
+        let default = local_econ_thresholds(&mk(100.0, 100.0, before, 1.0, 0.0), &no_load).unwrap();
+        assert_eq!(default, [-28.0, -20.0, -15.0, -15.0]);
+        let short_load = [
+            (before, 2000.0),
+            (before + 900, 2000.0),
+            (before + 1800, 2000.0),
+        ];
+        assert_eq!(
+            local_econ_thresholds(&mk(100.0, 100.0, before, 1.0, 0.0), &short_load),
+            Some(default)
+        );
+
+        // Higher causal load raises C1/C2 with fixed 8-point C1 offset.
+        let high_load: Vec<(i64, f64)> = (0..96).map(|i| (before + i * 900, 2000.0)).collect();
+        let hi = local_econ_thresholds(&mk(100.0, 100.0, before, 0.9, 0.013), &high_load).unwrap();
+        assert_eq!([hi[0], hi[1]], [-21.0, -13.0]);
+        assert_eq!(hi[1] - hi[0], 8.0);
+        assert_eq!(hi[2], hi[3]);
+
+        // Reference switches from M1 before 13:30 to M2 at/after 13:30.
+        let m1_ref =
+            local_econ_thresholds(&mk(100.0, 200.0, before, 0.9, 0.013), &no_load).unwrap();
+        let m2_ref =
+            local_econ_thresholds(&mk(100.0, 200.0, t_1330, 0.9, 0.013), &no_load).unwrap();
+        assert_eq!(m1_ref[1], m2_ref[1]);
+        assert_ne!(m1_ref[2], m2_ref[2], "active M1/M2 reference must change S");
+
+        // Wear raises S1/S2 only; lower efficiency raises break-even S1.
+        let t_w0 = local_econ_thresholds(&mk(100.0, 100.0, before, 0.9, 0.0), &no_load).unwrap();
+        let t_w1 = local_econ_thresholds(&mk(100.0, 100.0, before, 0.9, 0.03), &no_load).unwrap();
+        assert_eq!(t_w0[1] - t_w0[0], 8.0);
         assert_eq!(t_w0[2], t_w0[3]);
         assert_eq!(t_w1[1], t_w0[1], "C2 must not depend on wear");
-        assert!(
-            t_w1[2] > t_w0[2],
-            "higher wear must raise S1: {} vs {}",
-            t_w1[2],
-            t_w0[2]
-        );
+        assert_eq!(t_w1[0], t_w0[0], "C1 must not depend on wear");
+        assert!(t_w1[2] > t_w0[2], "higher wear must raise S1");
 
-        let t_eta_low = local_econ_thresholds(&curve, m2, 0.80, 0.0).unwrap();
-        let t_eta_high = local_econ_thresholds(&curve, m2, 0.95, 0.0).unwrap();
+        let t_eta_low =
+            local_econ_thresholds(&mk(100.0, 100.0, before, 0.80, 0.0), &no_load).unwrap();
+        let t_eta_high =
+            local_econ_thresholds(&mk(100.0, 100.0, before, 0.95, 0.0), &no_load).unwrap();
         assert!(
             t_eta_low[2] > t_eta_high[2],
             "lower efficiency must raise break-even S1"
         );
 
-        // Non-positive or degenerate reference mean / too few slots -> None (caller falls back).
-        let neg = vec![-50.0; 192];
-        assert!(local_econ_thresholds(&neg, -50.0, 0.9, 0.0).is_none());
-        assert!(local_econ_thresholds(&flat, 0.0, 0.9, 0.0).is_none());
-        assert!(local_econ_thresholds(&[10.0; 5], 10.0, 0.9, 0.0).is_none());
+        // Non-positive/non-finite active reference or non-finite eta -> None (caller falls back).
+        assert!(local_econ_thresholds(&mk(-50.0, 100.0, before, 0.9, 0.0), &no_load).is_none());
+        assert!(local_econ_thresholds(&mk(100.0, 0.0, t_1330, 0.9, 0.0), &no_load).is_none());
+        assert!(
+            local_econ_thresholds(&mk(100.0, 100.0, before, f64::NAN, 0.0), &no_load).is_none()
+        );
     }
 
     #[test]

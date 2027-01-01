@@ -1,3 +1,59 @@
+## v0.40.9 — 2027-01-01
+
+Patch release: replace the `local_econ` threshold formula in **Vendor** (shared
+with **Phone**) with the causal load-aware break-even formula, after leak-free
+offline head-to-head validation against the actual published cutoff schedule.
+No default planner, live config or battery policy change is included.
+
+- **`local_econ` threshold formula replaced with causal load-aware break-even
+  (shared by `Vendor` and `Phone`).**
+  - New formula in `vendor_planner::local_econ_thresholds`:
+    - `L24` = causal next-24 h load forecast from `PlannerInput.load` (kWh/day;
+      fallback `15.0` when fewer than 4 valid slots).
+    - `c_raw = clamp(-20.0 + 0.2 * (L24 - 15.0), -80, 80)`;
+      `C2 = clamp(round(c_raw), -95, 95)`, `C1 = clamp(round(c_raw - 8.0), -95, 95)`.
+    - Active reference `ref = M1` before local `13:30`, `M2` at/after `13:30`
+      (existing `build_vendor_plan` causal reference split).
+    - `charge_price = ref * (1 + atanh(c_raw / 100))`.
+    - `gap = (7.2917 + 1000 * wear) / 1.3125` EUR/MWh;
+      `discharge_price = charge_price / eta + gap`;
+      `S1 = S2 = clamp(round(100 * tanh(discharge_price / ref - 1)), -95, 95)`.
+    - Uses only existing host settings `round_trip_eff` and
+      `wear_eur_per_kwh`; `Phone` now passes causal `M1`, `M2`, `t_1330` and
+      `PlannerInput.load` into the same shared `local_econ_c2_s1` helper.
+    - Falls back to manual `c1..s2` settings on non-positive/non-finite active
+      reference or non-finite efficiency; all outputs are clamped.
+  - Offline leak-free causal backtest (frozen repo harness, real recorded
+    battery telemetry, exact public SE4 spot; causal day-ahead publication,
+    00:00/13:30 replans, 15.8 kWh, 15–95% SoC, 3 kW limits, 90% round-trip,
+    SE tariff, terminal stored-energy credit; primary window 2026-12-09..2027-01-01):
+    - Adjusted bill EUR/day, throughput kWh/day, net saving vs the published
+      cutoff schedule at 0.013 EUR/kWh wear: published schedule **3.5179** /
+      **15.57** / 0; old `local_econ` **3.6193** / **10.34** / **-0.0333**; new
+      load-aware `local_econ` **3.4768** / **12.05** / **+0.0869**
+      (`+0.0412 / +0.0869 / +0.1468 / +0.2171` at wear
+      `0 / 0.013 / 0.03 / 0.05`). Fixed `-10/-5` was **3.4886** / **15.53** /
+      **+0.0298**; `pendulum` **3.7395** / **3.30** / **-0.0621**.
+    - Same result on 22-day 2026-12-09..12-30 window: published **3.7475**
+      (throughput 16.08), old `local_econ` **3.8408** (net **-0.0230**), new
+      load-aware **3.6890** (throughput 12.63, net **+0.1033**).
+    - Sixty-day stress worlds (2026-11-03..2027-01-01, exact spot, tiled real
+      load shapes; separate tuning and untouched holdout seeds): new candidate
+      beat old `local_econ` in **13/13** worlds and the published schedule in
+      **11/13** at 0.013 EUR/kWh wear; holdout mean net saving **+0.1085** vs
+      old **+0.0789** EUR/day, holdout mean throughput **9.94** vs
+      **10.91 kWh/day**. The one exception was a synthetic high-PV/low-load
+      world (`-0.0092` at 0.013 wear, positive at >=0.03 wear), still better
+      than old `local_econ` (`-0.0216`). Non-PV export remained 0 kWh.
+    - Caveats: real December telemetry had zero PV; PV robustness relies on
+      synthetic stress profiles; multi-month worlds tile real load shapes; the
+      `gap` term is an empirically tuned cycle-gap term. Full method and tables
+      in `docs/VENDOR_PLANS.md` §2.14.1.
+  - Threshold labels, `local_econ` help strings and `Phone` `local_econ` help
+    updated (brand-neutral strings retained); tests updated to cover load
+    linking, M1/M2 reference switching, wear/efficiency monotonicity, clamps
+    and fallback. `threshold_source` default remains `"cached_template"`.
+
 ## v0.40.8 — 2027-01-01
 
 Patch release: merge **PR #87** (cabinet water-leak interlock) together with its
