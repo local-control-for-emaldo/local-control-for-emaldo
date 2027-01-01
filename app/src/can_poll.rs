@@ -44,6 +44,29 @@ const WATER_DRY: Duration = Duration::from_secs(600);
 /// round with pack polls); 25 s tolerates one missed answer without letting a
 /// CAN blackout or a silently dead cabinet count as observed dry time.
 const CABINET_FRESH: Duration = Duration::from_secs(25);
+/// Completed type-5 discovery passes required before first startup release
+/// (initial discovery + a confirmation discovery pass a few seconds later).
+const STARTUP_DISCOVERY_ROUNDS: u32 = 2;
+/// Delay from the initial type-5 discovery pass to the confirmation pass.
+const STARTUP_CONFIRM_DISC_SECS: u64 = 3;
+/// Minimum monotonic settle window from first monitoring `WaterWatch::observe`
+/// before startup water hold can release (with >=2 discovery rounds and
+/// all-fresh-dry from every non-absent expected cabinet).
+const STARTUP_SETTLE: Duration = Duration::from_secs(10);
+/// Continuous pure type-9 silence (`!all_fresh_dry` with missing/stale answers,
+/// not fresh wet) after which switches that are physically ON are also switched
+/// OFF. Immediate on silence-hold entry: verified 0 W, no switch wake, Controller
+/// non-zero refusal and EV water gate (all via `water_hold()`). Healthy cadence:
+/// type-9 polls every 10 s measured before poll_cabinets + <=2.5 s pack poll +
+/// <=2 s 60 s discovery + 0.3 s cabinet poll -> worst normal answer-refresh gap
+/// ~14.5-15 s, well inside CABINET_FRESH=25 s (~10 s margin). Silence hold only
+/// engages once a reading is >25 s old (>=2 missed 10 s rounds), never on a
+/// single 10 s sample glitch, so no extra setpoint confirm delay is needed.
+pub(crate) const SILENCE_SWITCH_OFF_SECS: u64 = 60;
+/// Continuous all-expected-cabinets fresh-dry hysteresis before an engaged
+/// mid-run silence hold clears. Confirmed `water_since` alarms are untouched and
+/// still strictly require `WATER_DRY` (600 s) continuous fresh dry.
+pub(crate) const SILENCE_DRY_CLEAR_SECS: u64 = 30;
 /// File name (under `ConfigStore::dir()`) persisting the water hold and known
 /// expected cabinet roster across driver restarts.
 const WATER_HOLD_FILE: &str = "water_hold.json";
@@ -345,6 +368,110 @@ impl HeatFilm {
     }
 }
 
+/// What the water-hold heat-film tick wants `run_loop` to do this round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeatFilmWaterAction {
+    /// Send `heat_film_off_frame()` to known pack targets (writes enabled).
+    SendOff,
+    /// Emit a throttled DRY-RUN log note only (read-only: zero CAN frames).
+    DryRunNote,
+    None,
+}
+
+/// Monotonic state for `heat_film_water_tick` across loop rounds.
+#[derive(Default)]
+struct HeatFilmWaterState {
+    last_sent: Option<Instant>,
+    last_note: Option<Instant>,
+}
+
+/// Pure decision for heat film during `water_hold`:
+///   * `SendOff` immediately on the first water-hold round (even if local
+///     `hfilm.on` was false — packs may heat independently or state was lost),
+///     then re-sent every `10 s` while hold stays active to counter pack
+///     auto-heat attempts. Leaving water hold resets the timer so a new hold
+///     always sends OFF immediately.
+///   * `DryRunNote` once on entry in read-only (`writes=false`), then at most
+///     once per 60 s while still in read-only water hold — never sends CAN
+///     frames and never claims heat film was turned off.
+///
+/// Never requests heat film ON during water hold regardless of mode/cold.
+fn heat_film_water_tick(
+    water_hold: bool,
+    writes: bool,
+    st: &mut HeatFilmWaterState,
+    now: Instant,
+) -> HeatFilmWaterAction {
+    if !water_hold {
+        *st = HeatFilmWaterState::default();
+        return HeatFilmWaterAction::None;
+    }
+    if writes {
+        if st
+            .last_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            st.last_sent = Some(now);
+            HeatFilmWaterAction::SendOff
+        } else {
+            HeatFilmWaterAction::None
+        }
+    } else if st
+        .last_note
+        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
+    {
+        st.last_note = Some(now);
+        HeatFilmWaterAction::DryRunNote
+    } else {
+        HeatFilmWaterAction::None
+    }
+}
+
+/// `(cab, seat)` destinations for water heat-film OFF. Union of current `packs`,
+/// `expected_seats` and `last_targets` (all restricted to nonzero cab & seat)
+/// so a pack missing from one round's discovery or with dropped BAK basic
+/// replies still gets the OFF command. Same `(cab << 4) | (seat & 0x0F)` tunnel
+/// addresses as `HeatFilm::drive`.
+fn heat_film_off_targets(
+    packs: &[(u8, u8)],
+    expected_seats: &[(u8, u8)],
+    last_targets: &[(u8, u8)],
+) -> Vec<(u8, u8)> {
+    let mut out: Vec<(u8, u8)> = packs
+        .iter()
+        .chain(expected_seats.iter())
+        .chain(last_targets.iter())
+        .copied()
+        .filter(|(cab, seat)| *cab != 0 && *seat != 0)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Closure-seamed sender for water heat-film OFF (testable without SocketCAN).
+/// Sends ONLY `heat_film_off_frame()` — never `heat_film_on_frame()`.
+fn send_heat_film_off_with(
+    targets: &[(u8, u8)],
+    mut send: impl FnMut(u8, &[u8]) -> Result<(), String>,
+) -> usize {
+    let mut sent = 0;
+    for (cab, seat) in targets {
+        let addr = (cab << 4) | (seat & 0x0F);
+        if send(addr, &heat_film_off_frame()).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// Send heat film OFF over CAN to resolved `targets` via paged DIN type-7 tunnel.
+fn send_heat_film_off(sock: &CanSocket, targets: &[(u8, u8)]) -> usize {
+    send_heat_film_off_with(targets, |dst, frame| {
+        send_paged(sock, TYPE_TUNNEL, 0x00, dst, frame)
+    })
+}
+
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
 /// reuse `can::parse_bak_report` to validate and strip a known BAK
@@ -612,6 +739,29 @@ pub fn poll_once(sock: &CanSocket, packs: &[(u8, u8)], timeout: Duration) -> Vec
 /// into `cab_out` (and type-7 frames into `pack_out`), so neither kind of
 /// reply is dropped when both share the bus window. Returns `Err` on CAN
 /// socket receive errors so the caller can back off instead of spinning.
+/// Shared receive-until-deadline loop for poll windows. `recv` is expected to
+/// block up to `recv_timeout` on a healthy socket (`CanSocket::recv` uses
+/// `poll(2)` with that timeout and returns `Ok(None)` on timeout/wake without
+/// `POLLIN`, and `Err` on `POLLERR`/`POLLHUP`/`POLLNVAL`). The `?` on `recv`
+/// exits immediately on socket error so `run_loop` never tight-spins and the
+/// outer `start` loop can back off 5 s and reopen. `on_frame` returns false to
+/// stop early once enough replies arrived.
+fn drain_socket_window(
+    deadline: Instant,
+    recv_timeout: Duration,
+    mut recv: impl FnMut(Duration) -> Result<Option<(u32, Vec<u8>)>, String>,
+    mut on_frame: impl FnMut(u32, Vec<u8>) -> bool,
+) -> Result<(), String> {
+    while Instant::now() < deadline {
+        if let Some((id, data)) = recv(recv_timeout)? {
+            if !on_frame(id, data) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn poll_once_collect(
     sock: &CanSocket,
@@ -623,20 +773,51 @@ fn poll_once_collect(
     pack_asm: &mut Assembler,
     pack_out: &mut Vec<CanBattery>,
 ) -> Result<(), String> {
+    let mut send = |dst: u8, frame: &[u8]| send_paged(sock, TYPE_TUNNEL, 0x00, dst, frame);
+    poll_once_collect_with(
+        &mut send,
+        |t| sock.recv(t),
+        packs,
+        timeout,
+        cab_requested,
+        cab_asm,
+        cab_out,
+        pack_asm,
+        pack_out,
+    )
+}
+
+/// Closure-seamed body of `poll_once_collect` so tests can verify error
+/// propagation and non-spinning loop behaviour without a SocketCAN interface.
+#[allow(clippy::too_many_arguments)]
+fn poll_once_collect_with(
+    mut send: impl FnMut(u8, &[u8]) -> Result<(), String>,
+    mut recv: impl FnMut(Duration) -> Result<Option<(u32, Vec<u8>)>, String>,
+    packs: &[(u8, u8)],
+    timeout: Duration,
+    cab_requested: &std::collections::BTreeSet<u8>,
+    cab_asm: &mut Assembler,
+    cab_out: &mut Vec<CabinetStatus>,
+    pack_asm: &mut Assembler,
+    pack_out: &mut Vec<CanBattery>,
+) -> Result<(), String> {
     let req = bak_basic_request();
     for (cab, seat) in packs {
         let addr = (cab << 4) | (seat & 0x0F);
-        let _ = send_paged(sock, TYPE_TUNNEL, 0x00, addr, &req);
+        let _ = send(addr, &req);
     }
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some((id, data)) = sock.recv(Duration::from_millis(100))? {
+    drain_socket_window(
+        deadline,
+        Duration::from_millis(100),
+        &mut recv,
+        |id, data| {
             if let Some(f) = crate::can::parse_din(id, &data) {
                 ingest_pack_window_frame(&f, cab_requested, cab_asm, cab_out, pack_asm, pack_out);
             }
-        }
-    }
-    Ok(())
+            true
+        },
+    )
 }
 
 /// One frame read during the pack-poll window: type-9 for a requested cabinet
@@ -741,17 +922,41 @@ fn poll_cabinets(
     pack_asm: &mut Assembler,
     pack_replies: &mut Vec<CanBattery>,
 ) -> Result<Vec<CabinetStatus>, String> {
+    poll_cabinets_with(
+        |dst| {
+            let _ = send_paged(sock, TYPE_CABINET_STATUS, 0x00, dst, &[0x00]);
+        },
+        |t| sock.recv(t),
+        requested,
+        timeout,
+        pack_asm,
+        pack_replies,
+    )
+}
+
+/// Closure-seamed body of `poll_cabinets` (see `poll_once_collect_with`).
+fn poll_cabinets_with(
+    mut send_cab: impl FnMut(u8),
+    mut recv: impl FnMut(Duration) -> Result<Option<(u32, Vec<u8>)>, String>,
+    requested: &std::collections::BTreeSet<u8>,
+    timeout: Duration,
+    pack_asm: &mut Assembler,
+    pack_replies: &mut Vec<CanBattery>,
+) -> Result<Vec<CabinetStatus>, String> {
     if requested.is_empty() {
         return Ok(Vec::new());
     }
     for cab in requested {
-        let _ = send_paged(sock, TYPE_CABINET_STATUS, 0x00, cab << 4, &[0x00]);
+        send_cab(cab << 4);
     }
     let mut cab_asm = Assembler::new();
     let mut out: Vec<CabinetStatus> = Vec::new();
     let deadline = Instant::now() + timeout;
-    while out.len() < requested.len() && Instant::now() < deadline {
-        if let Some((id, data)) = sock.recv(Duration::from_millis(50))? {
+    drain_socket_window(
+        deadline,
+        Duration::from_millis(50),
+        &mut recv,
+        |id, data| {
             if let Some(f) = crate::can::parse_din(id, &data) {
                 ingest_cabinet_poll_frame(
                     &f,
@@ -762,8 +967,9 @@ fn poll_cabinets(
                     pack_replies,
                 );
             }
-        }
-    }
+            out.len() < requested.len()
+        },
+    )?;
     Ok(out)
 }
 
@@ -876,32 +1082,75 @@ fn update_known_cabinets(
 /// Discover cabinets via type-5 broadcast: `(cab, seat)` pairs (reply mask
 /// bit 7 = seat 1) and all answering cabinet IDs (even with seat mask 0).
 pub fn discover(sock: &CanSocket, timeout: Duration) -> Discovery {
+    discover_pass(sock, timeout).unwrap_or_default()
+}
+
+/// Type-5 discovery pass that propagates CAN socket receive errors (`Err`) so
+/// the active poller's `run_loop` exits on bus-off / `POLLERR` immediately
+/// instead of treating an aborted discovery as a valid empty roster pass. Only
+/// a completed (`Ok`) pass counts toward `discovery_rounds` startup convergence.
+fn discover_pass(sock: &CanSocket, timeout: Duration) -> Result<Discovery, String> {
     let _ = send_paged(sock, TYPE_DISCOVERY, 0x00, 0xff, &[0x04]);
     let mut out = Discovery::default();
     let deadline = Instant::now() + timeout;
     let mut asm = Assembler::new();
     while Instant::now() < deadline {
-        match sock.recv(Duration::from_millis(100)) {
-            Ok(Some((id, data))) => {
-                if let Some(f) = crate::can::parse_din(id, &data) {
-                    if f.typ != TYPE_DISCOVERY {
-                        continue;
-                    }
-                    if let Some(m) = asm.push(f) {
-                        if let Some((cabinet, seats)) = parse_discovery_reply(&m) {
-                            out.cabinets.insert(cabinet);
-                            out.packs.extend(seats);
-                        }
+        if let Some((id, data)) = sock.recv(Duration::from_millis(100))? {
+            if let Some(f) = crate::can::parse_din(id, &data) {
+                if f.typ != TYPE_DISCOVERY {
+                    continue;
+                }
+                if let Some(m) = asm.push(f) {
+                    if let Some((cabinet, seats)) = parse_discovery_reply(&m) {
+                        out.cabinets.insert(cabinet);
+                        out.packs.extend(seats);
                     }
                 }
             }
-            Ok(None) => {}
-            Err(_) => break,
         }
     }
     out.packs.sort();
     out.packs.dedup();
-    out
+    Ok(out)
+}
+
+/// Monotonically extend `expected_water` (never removes IDs) from:
+///   * configured nonzero cabinet IDs in `hardware.expected_bak_seats`;
+///   * non-assumed real `packs` cabinet IDs (excludes `assumed` fallback guesses
+///     like `(1,1)..(1,3)` so guessed addresses cannot deadlock water startup);
+///   * all type-5 `disc_cabinets` (including cabinets that answered with seat
+///     mask 0 — `Discovery::cabinets` keeps them);
+///   * cabinet IDs from validated type-9 `answers`.
+fn extend_expected_water(
+    expected_water: &mut std::collections::BTreeSet<u8>,
+    expected_bak_seats: &[(u8, u8)],
+    packs: &[(u8, u8)],
+    assumed: bool,
+    disc_cabinets: &std::collections::BTreeSet<u8>,
+    answers: &[CabinetStatus],
+) {
+    for (cab, _) in expected_bak_seats {
+        if *cab != 0 {
+            expected_water.insert(*cab);
+        }
+    }
+    if !assumed {
+        for (cab, _) in packs {
+            if *cab != 0 {
+                expected_water.insert(*cab);
+            }
+        }
+    }
+    for cab in disc_cabinets {
+        if *cab != 0 {
+            expected_water.insert(*cab);
+        }
+    }
+    for a in answers {
+        if a.cabinet != 0 {
+            expected_water.insert(a.cabinet);
+        }
+    }
 }
 
 /// One-shot probe used by `--can-poll`.
@@ -1172,6 +1421,13 @@ pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Stor
                 match run_loop(&iface, &telem, &cfg) {
                     Ok(()) => {}
                     Err(e) => {
+                        // Fail closed IMMEDIATELY on CAN socket/link loss (e.g.
+                        // POLLERR bus-off, open failure): re-engage the startup
+                        // water hold so policy 0 W, Controller gates and sleep
+                        // never wake/run non-zero during the 5 s backoff +
+                        // discovery window. Never touches `water_since` (an
+                        // active confirmed alarm stays active with its grace).
+                        hold_startup_on_can_link_loss(&telem, &cfg);
                         let msg = format!("active poll {iface}: {e} (retry 5s)");
                         let due = last_err_log
                             .as_ref()
@@ -1381,9 +1637,21 @@ impl SeatWatch {
     }
 }
 
+/// Re-engage fail-closed startup water hold on CAN socket/link loss or reopen
+/// (unless `allow_unmonitored_wake` explicitly opts out). Uses `update_no_ts` so
+/// `updated_at` is never dated fresh by link loss, and preserves `water_since`.
+fn hold_startup_on_can_link_loss(telem: &TelemStore, cfg: &crate::config::Store) {
+    let app = cfg.get();
+    if app.hardware.can_poll && app.policy.water.enabled && !app.policy.water.allow_unmonitored_wake
+    {
+        telem.update_can(|c| c.water_startup_hold = true);
+    }
+}
+
 /// Other sources update the global timestamp even when a BAK seat is silent.
-/// Single predicate for inhibiting pack-affecting CAN control during water:
-/// charge-MOS re-closing, proactive current-limit changes and heat-film frames.
+/// Single predicate for water interlock active: inhibits charge-MOS re-closing
+/// and proactive current-limit changes (heat film runs its own water hold path
+/// that commands OFF, never ON).
 pub(crate) fn pack_control_inhibited(can: &crate::telemetry::CanState) -> bool {
     can.water_hold()
 }
@@ -1476,12 +1744,13 @@ pub(crate) fn init_water_boot(telem: &TelemStore, cfg: &crate::config::Store) {
     }
 }
 
-/// Turns the cabinets' water readings into a latched water alarm plus a
-/// pre-alarm wet hold and fail-closed startup hold. All timing and freshness
-/// decisions use the monotonic `now: Instant` passed to `observe` — wall-clock
-/// NTP/RTC jumps cannot skip the 5 s confirm, the 10 s switch-off grace or the
-/// 10 min dry clear, nor reset freshness. (`water_since` unix is only a
-/// human/HA timestamp.)
+/// Turns the cabinets' water readings into a latched water alarm, a pre-alarm
+/// wet hold, a fail-closed startup hold and a mid-run type-9 silence hold.
+/// All timing and freshness decisions use the monotonic `now: Instant` passed
+/// to `observe` — wall-clock NTP/RTC jumps cannot skip the 5 s confirm, the
+/// 10 s alarm switch-off grace, the 60 s silence switch-off grace, the 30 s
+/// silence dry hysteresis or the 10 min water dry clear, nor reset freshness.
+/// (`water_since` unix is only a human/HA timestamp for confirmed water.)
 #[derive(Default)]
 pub(crate) struct WaterWatch {
     /// Last known `(water_raw, monotonic receipt instant)` per cabinet. A wet
@@ -1490,10 +1759,25 @@ pub(crate) struct WaterWatch {
     readings: std::collections::HashMap<u8, (u16, Instant)>,
     wet_since: Option<Instant>,
     dry_since: Option<Instant>,
-    /// Latches true once every expected cabinet has reported fresh dry at
-    /// least once since startup (startup hold never re-engages mid-run on a
-    /// transient CAN drop; an active alarm's dry timer still resets on silence).
-    startup_known: bool,
+    /// Canonical expected cabinet roster BEFORE `allow_absent_cabinets`:
+    /// monotonic union of `expected_water`, persisted `expected_cabinets` and
+    /// every cabinet with validated type-9 answers. Never shrinks on partial
+    /// rediscovery, and persisted in full (never `eff` after absent filtering).
+    known_roster: std::collections::BTreeSet<u8>,
+    /// True only after `startup_settled` (at least 2 completed discovery
+    /// rounds and at least `STARTUP_SETTLE` monotonic from first observe) AND `all_fresh_dry` on
+    /// this instance. Reset on `!monitoring` and starts false on every new
+    /// instance (process restart or socket reopen). Never used to bypass
+    /// mid-run unmonitored state: post-release silence engages `silence_hold`.
+    startup_released: bool,
+    first_observe_at: Option<Instant>,
+    /// Completed type-5 discovery passes since `run_loop` (re)start.
+    discovery_rounds: u32,
+    /// Start of current continuous pure type-9 silence (`missing_fresh`).
+    unmonitored_since: Option<Instant>,
+    silence_hold: bool,
+    silence_dry_since: Option<Instant>,
+    last_absent: std::collections::BTreeSet<u8>,
     persist_path: Option<std::path::PathBuf>,
     last_persist: Option<PersistedWater>,
     last_persist_err: Option<Instant>,
@@ -1502,11 +1786,24 @@ pub(crate) struct WaterWatch {
 impl WaterWatch {
     pub(crate) fn for_store(cfg: &crate::config::Store) -> Self {
         let path = cfg.dir().join(WATER_HOLD_FILE);
+        let last_persist = load_persisted(&path);
+        let mut known_roster = std::collections::BTreeSet::new();
+        if let Some(p) = &last_persist {
+            known_roster.extend(p.expected_cabinets.iter().copied().filter(|c| *c != 0));
+        }
         Self {
-            last_persist: load_persisted(&path),
+            last_persist,
             persist_path: Some(path),
+            known_roster,
             ..Default::default()
         }
+    }
+
+    /// Record how many type-5 discovery passes completed on this poller run.
+    /// `run_loop` calls this before every `observe`; unit tests inject exact
+    /// round counts deterministically without CAN sockets.
+    pub(crate) fn set_discovery_rounds(&mut self, rounds: u32) {
+        self.discovery_rounds = rounds;
     }
 
     fn fast_poll_needed(&self, can: &crate::telemetry::CanState) -> bool {
@@ -1515,8 +1812,8 @@ impl WaterWatch {
 
     /// Evaluate one poll round. `round_answers` are validated type-9 answers
     /// from requested cabinets (already filtered by `push_cabinet_reply`); `now`
-    /// is their monotonic receipt/round instant. Returns nothing; writes
-    /// `water_since`, `water_wet_hold`, `water_startup_hold` (and monotonic
+    /// is their monotonic receipt/round instant. Writes `water_since`,
+    /// `water_wet_hold`, `water_startup_hold`, `water_silence_hold` (and monotonic
     /// `water_switch_after`) into `telem.can` without bumping `updated_at`.
     pub(crate) fn observe(
         &mut self,
@@ -1528,33 +1825,47 @@ impl WaterWatch {
         now: Instant,
     ) {
         let monitoring = can_poll && wcfg.enabled;
-        let cur_can = telem.current().can;
+        self.known_roster
+            .extend(expected_water.iter().copied().filter(|cab| *cab != 0));
         if !monitoring {
+            self.known_roster.extend(self.readings.keys().copied());
             self.readings.clear();
             self.wet_since = None;
             self.dry_since = None;
-            self.startup_known = false;
+            self.startup_released = false;
+            self.first_observe_at = None;
+            self.unmonitored_since = None;
+            self.silence_hold = false;
+            self.silence_dry_since = None;
+            self.last_absent.clear();
+            let cur_can = telem.current().can;
             if cur_can.water_since != 0
                 || cur_can.water_wet_hold
                 || cur_can.water_startup_hold
+                || cur_can.water_silence_hold
                 || cur_can.water_switches_off
                 || !cur_can.water_status.is_empty()
+                || cur_can.water_switch_after.is_some()
             {
                 telem.update_no_ts(|s| {
                     s.can.water_since = 0;
                     s.can.water_switch_after = None;
                     s.can.water_wet_hold = false;
                     s.can.water_startup_hold = false;
+                    s.can.water_silence_hold = false;
                     s.can.water_switches_off = false;
                     s.can.water_status = String::new();
                 });
             }
+            // Preserve known expected roster on disk even while monitoring is
+            // temporarily disabled; only clear active holds (`active: false`).
+            let expected_cabinets = self.known_roster.iter().copied().collect();
             self.persist(
                 telem,
                 &PersistedWater {
                     active: false,
                     water_since_unix: 0,
-                    expected_cabinets: Vec::new(),
+                    expected_cabinets,
                 },
                 now,
             );
@@ -1564,21 +1875,55 @@ impl WaterWatch {
         for a in round_answers {
             if a.cabinet != 0 {
                 self.readings.insert(a.cabinet, (a.water_raw, now));
+                self.known_roster.insert(a.cabinet);
             }
         }
-        // Expected roster minus operator-declared absent cabinets, plus every
-        // cabinet that actually answered type-9 (proven real on the bus).
+        let first_at = *self.first_observe_at.get_or_insert(now);
+        let startup_settled = self.discovery_rounds >= STARTUP_DISCOVERY_ROUNDS
+            && now.saturating_duration_since(first_at) >= STARTUP_SETTLE;
+
+        // Belt-and-braces persistence restore when disk says an alarm is active
+        // but telemetry does not (e.g. `for_store` used without `init_water_boot`,
+        // or a poller restart into fresh telemetry). `init_water_boot` normally
+        // restores first, in which case `water_since != 0` already.
+        if telem.current().can.water_since == 0 {
+            if let Some(p) = self.last_persist.as_ref().filter(|p| p.active) {
+                let restored_since = if p.water_since_unix > 0 {
+                    p.water_since_unix
+                } else {
+                    crate::telemetry::now_unix()
+                };
+                telem.update_no_ts(|s| {
+                    s.can.water_since = restored_since;
+                    s.can.water_switch_after = Some(now);
+                });
+                telem.add_event(
+                    "error",
+                    "battery",
+                    "restored active water-leak alarm from persisted water hold: holding 0 W and switching inverters off until 10 min of fresh dry from every expected cabinet",
+                );
+            }
+        }
+
+        let cur_can = telem.current().can;
         let absent: std::collections::BTreeSet<u8> =
             wcfg.allow_absent_cabinets.iter().copied().collect();
-        let eff: std::collections::BTreeSet<u8> = expected_water
-            .iter()
-            .chain(self.readings.keys())
+        let absent_changed = absent != self.last_absent;
+        // `eff`: full monotonic expected roster minus operator-declared absent
+        // cabinets. `known_roster` (persisted below) is NEVER absent-filtered.
+        let eff: std::collections::BTreeSet<u8> = self
+            .known_roster
+            .difference(&absent)
             .copied()
-            .filter(|cab| *cab != 0 && !absent.contains(cab))
+            .filter(|cab| *cab != 0)
             .collect();
+        self.last_absent = absent;
 
         // Last-known wet counts wet (even if now silent). Dry time requires
-        // EVERY expected cabinet to have a fresh (< CABINET_FRESH) dry answer.
+        // EVERY non-absent expected cabinet to have a fresh (< CABINET_FRESH)
+        // dry answer. `all_fresh_dry` also stays false on an empty `eff` so an
+        // active `water_since` alarm can never be cleared by declaring every
+        // cabinet absent.
         let wet_cabs: Vec<u8> = eff
             .iter()
             .copied()
@@ -1596,8 +1941,72 @@ impl WaterWatch {
                         && now.saturating_duration_since(*at) <= CABINET_FRESH
                 })
             });
-        self.startup_known |= all_fresh_dry;
-        let startup_hold = !wcfg.allow_unmonitored_wake && !self.startup_known;
+        // Pure CAN type-9 silence: expected cabinet(s) without a FRESH answer
+        // (never answered, or last answer older than CABINET_FRESH = 25 s).
+        // A fresh WET answer is handled by `water_wet_hold`, not labelled silence.
+        let silent_cabs: Vec<u8> = eff
+            .iter()
+            .copied()
+            .filter(|cab| {
+                !self
+                    .readings
+                    .get(cab)
+                    .is_some_and(|(_, at)| now.saturating_duration_since(*at) <= CABINET_FRESH)
+            })
+            .collect();
+        let unmonitored_now = !eff.is_empty() && !silent_cabs.is_empty();
+        let unmonitored_start = if unmonitored_now {
+            Some(*self.unmonitored_since.get_or_insert(now))
+        } else {
+            self.unmonitored_since = None;
+            None
+        };
+
+        // Startup interlock: continuously fail-closed until initial discovery
+        // converged (>=2 rounds + >=10 s settle) AND every `eff` cabinet fresh
+        // dry. Never a one-way `startup_known` override of mid-run holds.
+        if !self.startup_released && startup_settled && all_fresh_dry {
+            self.startup_released = true;
+        }
+        let startup_hold = !wcfg.allow_unmonitored_wake && !self.startup_released;
+
+        // Mid-run silence hold (post-startup):
+        //  * engages IMMEDIATELY when a non-absent expected cabinet lacks a fresh
+        //    type-9 answer (>25 s without dry/answer, so 1-sample 10 s glitches
+        //    never trigger); reflected in `water_hold()` -> policy verified 0 W,
+        //    Controller refuses non-zero, EV water gate stops/blocks, sleep never
+        //    wakes switches. Does NOT set `water_since` or `water_wet_hold`.
+        //  * physical switch-off of already-ON switches happens via `sleep` once
+        //    `water_switch_after` (unmonitored_start + SILENCE_SWITCH_OFF_SECS)
+        //    passes (only when `!any_wet`; wet/alarm switch timing takes priority).
+        //  * clears after SILENCE_DRY_CLEAR_SECS (30 s) of continuous
+        //    `all_fresh_dry` — or immediately when `allow_absent_cabinets`
+        //    additions leave no non-absent cabinet lacking fresh data.
+        //  * `allow_unmonitored_wake` explicitly bypasses unmonitored holds
+        //    (startup AND silence) but NEVER `water_wet_hold` or `water_since`.
+        if wcfg.allow_unmonitored_wake || !self.startup_released {
+            self.silence_hold = false;
+            self.silence_dry_since = None;
+        } else if unmonitored_now {
+            self.silence_hold = true;
+            self.silence_dry_since = None;
+        } else if self.silence_hold {
+            if absent_changed && (all_fresh_dry || eff.is_empty()) {
+                self.silence_hold = false;
+                self.silence_dry_since = None;
+            } else if !all_fresh_dry {
+                self.silence_dry_since = None;
+            } else {
+                let dry_since = *self.silence_dry_since.get_or_insert(now);
+                if now.saturating_duration_since(dry_since)
+                    >= Duration::from_secs(SILENCE_DRY_CLEAR_SECS)
+                {
+                    self.silence_hold = false;
+                    self.silence_dry_since = None;
+                }
+            }
+        }
+        let silence_hold_next = self.silence_hold;
 
         let was = cur_can.water_since != 0;
         let next_alarm = if any_wet {
@@ -1640,6 +2049,9 @@ impl WaterWatch {
                         .unwrap_or(now),
                 )
             }
+        } else if silence_hold_next && unmonitored_now && !any_wet {
+            unmonitored_start
+                .and_then(|t| t.checked_add(Duration::from_secs(SILENCE_SWITCH_OFF_SECS)))
         } else {
             None
         };
@@ -1647,12 +2059,14 @@ impl WaterWatch {
         if cur_can.water_since != since_unix
             || cur_can.water_wet_hold != any_wet
             || cur_can.water_startup_hold != startup_hold
+            || cur_can.water_silence_hold != silence_hold_next
             || cur_can.water_switch_after != switch_after
         {
             telem.update_no_ts(|s| {
                 s.can.water_since = since_unix;
                 s.can.water_wet_hold = any_wet;
                 s.can.water_startup_hold = startup_hold;
+                s.can.water_silence_hold = silence_hold_next;
                 s.can.water_switch_after = switch_after;
             });
         }
@@ -1686,12 +2100,41 @@ impl WaterWatch {
             }
         }
 
+        if silence_hold_next && !cur_can.water_silence_hold {
+            telem.add_event(
+                "warn",
+                "battery",
+                format!(
+                    "cabinet type-9 silence on cabinet(s) {silent_cabs:?} (no fresh answer within {} s): holding 0 W, refusing non-zero setpoints and blocking wake now; switching on switches OFF after {} s continuous silence; clears after {} s fresh dry from all expected cabinets",
+                    CABINET_FRESH.as_secs(),
+                    SILENCE_SWITCH_OFF_SECS,
+                    SILENCE_DRY_CLEAR_SECS
+                ),
+            );
+        } else if !silence_hold_next && cur_can.water_silence_hold {
+            telem.add_event(
+                "info",
+                "battery",
+                if absent_changed {
+                    "cabinet silence hold released (absent cabinet override / roster update)".into()
+                } else {
+                    format!(
+                        "all expected cabinets fresh dry for {} s: cabinet silence hold cleared",
+                        SILENCE_DRY_CLEAR_SECS
+                    )
+                },
+            );
+        }
+
+        // Persist the full canonical roster (`known_roster`), never `eff` minus
+        // `allow_absent_cabinets`, so absent/silent cabinets are never forgotten.
+        let expected_cabinets = self.known_roster.iter().copied().collect();
         self.persist(
             telem,
             &PersistedWater {
                 active: next_alarm,
                 water_since_unix: since_unix,
-                expected_cabinets: eff.into_iter().collect(),
+                expected_cabinets,
             },
             now,
         );
@@ -1731,19 +2174,26 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     });
     telem.add_event("info", "can", format!("active BMS poll on {iface}"));
     init_water_boot(telem, cfg);
-    // Discover once; refresh every 60 s.
-    let initial_disc = discover(&sock, Duration::from_secs(3));
+    // On socket reopen inside the same process `init_water_boot` is a no-op
+    // (`water_boot_init` guard): re-engage fail-closed startup water hold BEFORE
+    // discovery/poll windows so a link loss never leaves an unheld window.
+    // Active `water_since` alarms and their monotonic switch-off grace are kept.
+    hold_startup_on_can_link_loss(telem, cfg);
+    // Discover once; confirmation pass a few seconds later, then refresh every 60 s.
+    // Socket `Err` (POLLERR/bus-off) propagates via `?` to outer 5 s backoff/reopen.
+    let initial_disc = discover_pass(&sock, Duration::from_secs(3))?;
     let (mut packs, init_assumed) = poll_targets(initial_disc.packs);
     let mut assumed = merge_expected_packs(
         &mut packs,
         &cfg.get().hardware.expected_bak_seats,
         init_assumed,
     );
-    // Persistent type-9 polling roster (`known_cabinets`, main's #85 roster:
-    // never shrunk by partial rediscovery) and expected-water roster
-    // (`expected_water`, which excludes unconfirmed fallback guess cabinets
-    // until they actually answer type-9 or type-5, so a guessed address cannot
-    // deadlock startup forever while still being probed).
+    // Persistent type-9 polling roster (`known_cabinets`: never shrunk by
+    // partial rediscovery, includes fallback guesses for probing) and canonical
+    // expected-water roster (`expected_water`: monotonic union of persisted
+    // roster, configured seats, discovery cabinets (even mask 0), non-assumed
+    // packs and validated type-9 answerers; excludes fallback guesses until
+    // proven real so a guessed address never deadlocks startup).
     let mut known_cabinets = std::collections::BTreeSet::new();
     let mut expected_water = std::collections::BTreeSet::new();
     if let Some(p) = load_persisted(&cfg.dir().join(WATER_HOLD_FILE)) {
@@ -1760,32 +2210,20 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         &packs,
         &initial_disc.cabinets,
     );
-    for cab in initial_disc
-        .cabinets
-        .iter()
-        .copied()
-        .filter(|c| *c != 0)
-        .chain(
-            packs
-                .iter()
-                .map(|(c, _)| *c)
-                .filter(|c| *c != 0 && !assumed),
-        )
-        .chain(
-            cfg.get()
-                .hardware
-                .expected_bak_seats
-                .iter()
-                .map(|(c, _)| *c)
-                .filter(|c| *c != 0),
-        )
-    {
-        expected_water.insert(cab);
-    }
+    extend_expected_water(
+        &mut expected_water,
+        &cfg.get().hardware.expected_bak_seats,
+        &packs,
+        assumed,
+        &initial_disc.cabinets,
+        &[],
+    );
+    let mut discovery_rounds = 1u32; // initial completed type-5 pass above
     let mut frames = 0u64;
     let mut last_disc = Instant::now();
     let mut last_cabinets: Option<Instant> = None;
     let mut water = WaterWatch::for_store(cfg);
+    water.set_discovery_rounds(discovery_rounds);
     let mut mos_watch = ChargeMosWatch::default();
     let mut watch = SeatWatch::default();
     let mut spread_alarmed = false;
@@ -1793,10 +2231,21 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut climit_prev = false;
     let mut hfilm = HeatFilm::new();
     let mut hfilm_prev = false;
+    let mut hfilm_water = HeatFilmWaterState::default();
+    let mut hfilm_water_logged = false;
+    let mut last_heat_targets: Vec<(u8, u8)> = Vec::new();
     loop {
         let mut disc_cabinets = std::collections::BTreeSet::new();
-        if last_disc.elapsed() > Duration::from_secs(60) {
-            let d = discover(&sock, Duration::from_secs(2));
+        // Startup confirmation pass a few seconds after the first one so two
+        // independent type-5 passes must agree before startup water release.
+        let discovery_due = if discovery_rounds < STARTUP_DISCOVERY_ROUNDS {
+            last_disc.elapsed() >= Duration::from_secs(STARTUP_CONFIRM_DISC_SECS)
+        } else {
+            last_disc.elapsed() > Duration::from_secs(60)
+        };
+        if discovery_due {
+            let d = discover_pass(&sock, Duration::from_secs(2))?;
+            discovery_rounds = discovery_rounds.saturating_add(1);
             if !d.packs.is_empty() {
                 packs = d.packs;
                 assumed = false;
@@ -1805,32 +2254,30 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             disc_cabinets = d.cabinets;
             last_disc = Instant::now();
         }
+        let cfg_now = cfg.get();
+        assumed = merge_expected_packs(&mut packs, &cfg_now.hardware.expected_bak_seats, assumed);
+        // Canonical expected-water roster only ever grows (never shrinks on a
+        // partial or empty rediscovery or pack poll miss).
+        extend_expected_water(
+            &mut expected_water,
+            &cfg_now.hardware.expected_bak_seats,
+            &packs,
+            assumed,
+            &disc_cabinets,
+            &[],
+        );
         update_known_cabinets(
             &mut known_cabinets,
-            &cfg.get().hardware.expected_bak_seats,
+            &cfg_now.hardware.expected_bak_seats,
             &packs,
             &disc_cabinets,
         );
-        for cab in disc_cabinets
-            .iter()
-            .copied()
-            .chain(
-                packs
-                    .iter()
-                    .map(|(c, _)| *c)
-                    .filter(|c| *c != 0 && !assumed),
-            )
-            .filter(|c| *c != 0)
-        {
-            expected_water.insert(cab);
-        }
+        known_cabinets.extend(expected_water.iter().copied());
         // Fallback probe addresses are guesses. Only actual discovery and
-        // replies can extend the configured roster, never shrink it on a retry.
+        // replies can extend the configured seat roster, never shrink it.
         if !assumed {
             telem.track_seats(&packs);
         }
-        let cfg_now = cfg.get();
-        assumed = merge_expected_packs(&mut packs, &cfg_now.hardware.expected_bak_seats, assumed);
         let absent: std::collections::BTreeSet<u8> = cfg_now
             .policy
             .water
@@ -1855,8 +2302,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             &mut pack_asm,
             &mut raw_got,
         )?;
-        // Poll cabinets every round while wet/alarm/startup hold is active so
-        // confirm, startup release and dry clear are prompt; every 10 s dry.
+        // Poll cabinets every round while wet/alarm/startup/silence hold is
+        // active so confirm, release and dry clear are prompt; every 10 s dry.
         let fast_water = water.fast_poll_needed(&telem.current().can);
         if !poll_roster.is_empty()
             && (fast_water || last_cabinets.is_none_or(|t| t.elapsed() >= CABINET_STATUS_EVERY))
@@ -1878,10 +2325,17 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             }
         }
         // Answered cabinets prove they exist on the bus: keep them expected.
-        for a in &cab_out {
-            expected_water.insert(a.cabinet);
-        }
+        extend_expected_water(
+            &mut expected_water,
+            &cfg_now.hardware.expected_bak_seats,
+            &packs,
+            assumed,
+            &disc_cabinets,
+            &cab_out,
+        );
+        known_cabinets.extend(expected_water.iter().copied());
         telem.set_cabinets(cab_out.clone(), &poll_roster);
+        water.set_discovery_rounds(discovery_rounds);
         water.observe(
             telem,
             &cab_out,
@@ -1906,7 +2360,21 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
         }
         frames += got.len() as u64;
         let stuck = watch.observe(telem, &packs, assumed, &got);
-        if got.is_empty() {
+        let coldest = got
+            .iter()
+            .filter(|b| !b.temps_c.is_empty())
+            .map(|b| b.temp_min_c)
+            .fold(f64::INFINITY, f64::min);
+        if !packs.is_empty() {
+            for p in &packs {
+                if !last_heat_targets.contains(p) {
+                    last_heat_targets.push(*p);
+                }
+            }
+            last_heat_targets.sort_unstable();
+        }
+        let got_empty = got.is_empty();
+        if got_empty {
             climit.below_release_since = None;
         } else {
             let water_hold = pack_control_inhibited(&telem.current().can);
@@ -1961,9 +2429,8 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 crate::can::apply_bank(&mut s.battery, &fresh);
             });
-            // Proactive current limiting and heat film: inhibited entirely
-            // during water hold (no current-limit release, no heat film ON or
-            // OFF commands, and no false "turned off" log claims).
+            // Proactive current limiting is inhibited during water hold (no
+            // current-limit release; heat film runs its own water-OFF path below).
             {
                 let cfg0 = cfg.get();
                 let d = &cfg0.policy.derate;
@@ -2006,38 +2473,6 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     telem.update_no_ts(|s| s.battery.current_limiting = on);
                 }
             }
-            {
-                let cfg0 = cfg.get();
-                let hf = &cfg0.policy.heat_film;
-                let coldest = list
-                    .iter()
-                    .filter(|b| !b.temps_c.is_empty())
-                    .map(|b| b.temp_min_c)
-                    .fold(f64::INFINITY, f64::min);
-                let on = if water_hold {
-                    hfilm_prev
-                } else {
-                    hfilm.drive(&sock, &packs, hf, coldest, cfg0.control.writes_enabled)
-                };
-                if !water_hold && on != hfilm_prev {
-                    let detail = if coldest.is_finite() {
-                        format!(" (coldest pack {:.1} °C)", coldest)
-                    } else {
-                        String::new()
-                    };
-                    telem.add_event(
-                        "info",
-                        "battery",
-                        if on {
-                            format!("heat film ON, mode {}{}", hf.mode, detail)
-                        } else {
-                            format!("heat film OFF, mode {}{}", hf.mode, detail)
-                        },
-                    );
-                    hfilm_prev = on;
-                }
-                telem.update_no_ts(|s| s.battery.heat_film_mode = hf.mode.clone());
-            }
             // Spread watch: log on state change only.
             if let Some((min, max)) = spread {
                 if max - min >= SOC_SPREAD_WARN {
@@ -2056,6 +2491,84 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     );
                 }
             }
+        }
+        // Heat film runs EVERY round (even when `got.is_empty()` — packs may
+        // drop BAK basic replies while a film keeps heating!). During water
+        // hold: never call `hfilm.drive` (never sends ON even if `hf.mode=="on"`
+        // or `battery_outdoors` is cold), instead send OFF immediately on hold
+        // entry and re-assert every 10 s; read-only emits a throttled DRY-RUN
+        // note and sends nothing. Reset local ON state after commanding OFF
+        // and update `last_toggle` so post-water ON respects normal cooldown.
+        {
+            let cfg0 = cfg.get();
+            let hf = &cfg0.policy.heat_film;
+            let writes = cfg0.control.writes_enabled;
+            let water_hold_now = pack_control_inhibited(&telem.current().can);
+            if water_hold_now {
+                let now_hf = Instant::now();
+                match heat_film_water_tick(true, writes, &mut hfilm_water, now_hf) {
+                    HeatFilmWaterAction::SendOff => {
+                        let targets = heat_film_off_targets(
+                            &packs,
+                            &telem.current().can.expected_seats,
+                            &last_heat_targets,
+                        );
+                        let sent = send_heat_film_off(&sock, &targets);
+                        hfilm.on = false;
+                        hfilm_prev = false;
+                        if sent > 0 {
+                            hfilm.last_toggle = now_hf;
+                            hfilm.fires += 1;
+                        }
+                        if !hfilm_water_logged {
+                            hfilm_water_logged = true;
+                            telem.add_event(
+                                "info",
+                                "battery",
+                                format!(
+                                    "heat film OFF for water hold (sent to {sent}/{} pack target(s); re-asserted every 10 s during hold)",
+                                    targets.len()
+                                ),
+                            );
+                        }
+                    }
+                    HeatFilmWaterAction::DryRunNote => {
+                        telem.add_event(
+                            "info",
+                            "battery",
+                            "DRY-RUN: would switch heat film off for water hold (read-only: no heat-film CAN frames sent)",
+                        );
+                    }
+                    HeatFilmWaterAction::None => {}
+                }
+            } else {
+                // Reset water tick state every non-hold round so re-entry into
+                // water hold is always immediate. Normal (non-water) drive and
+                // logs keep exact prior behaviour (only run when `got` non-empty).
+                let _ = heat_film_water_tick(false, writes, &mut hfilm_water, Instant::now());
+                hfilm_water_logged = false;
+                if !got_empty {
+                    let on = hfilm.drive(&sock, &packs, hf, coldest, writes);
+                    if on != hfilm_prev {
+                        let detail = if coldest.is_finite() {
+                            format!(" (coldest pack {:.1} °C)", coldest)
+                        } else {
+                            String::new()
+                        };
+                        telem.add_event(
+                            "info",
+                            "battery",
+                            if on {
+                                format!("heat film ON, mode {}{}", hf.mode, detail)
+                            } else {
+                                format!("heat film OFF, mode {}{}", hf.mode, detail)
+                            },
+                        );
+                        hfilm_prev = on;
+                    }
+                }
+            }
+            telem.update_no_ts(|s| s.battery.heat_film_mode = hf.mode.clone());
         }
         let _ = frames;
     }
@@ -2102,6 +2615,7 @@ mod tests {
         let expected = cab_set(&[1, 2]);
         let wcfg = crate::config::WaterConfig::default();
         let mut w = WaterWatch::default();
+        w.set_discovery_rounds(STARTUP_DISCOVERY_ROUNDS);
 
         // Startup hold until every expected cabinet reports fresh dry.
         w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(0.0));
@@ -2119,10 +2633,22 @@ mod tests {
             true,
             at(1.0),
         );
+        assert!(
+            telem.current().can.water_startup_hold,
+            "1 s after first observe: startup settle window (10 s) not met yet"
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(10.0),
+        );
         let can = telem.current().can;
         assert!(
             !can.water_startup_hold,
-            "all expected fresh dry -> startup known"
+            "settled (>=2 rounds, >=10 s) + all expected fresh dry -> startup released"
         );
         assert!(!can.water_hold());
         assert!(can.water_switch_after.is_none());
@@ -3359,16 +3885,18 @@ mod tests {
         // pack_control_inhibited is true on all water holds and false on clean bank.
         let t = TelemStore::new();
         assert!(!pack_control_inhibited(&t.current().can));
-        for kind in 0..3 {
+        for kind in 0..4 {
             t.update_can(|c| {
                 c.water_since = 0;
                 c.water_wet_hold = false;
                 c.water_startup_hold = false;
+                c.water_silence_hold = false;
             });
             t.update_can(|c| match kind {
                 0 => c.water_since = crate::telemetry::now_unix(),
                 1 => c.water_wet_hold = true,
-                _ => c.water_startup_hold = true,
+                2 => c.water_startup_hold = true,
+                _ => c.water_silence_hold = true,
             });
             assert!(pack_control_inhibited(&t.current().can));
         }
@@ -3401,15 +3929,17 @@ mod tests {
             "MOS watch still runs in normal inverter sleep"
         );
 
-        // Water holds (confirmed alarm, pre-alarm wet, startup hold): send = None in run_loop.
-        for kind in 0..3 {
+        // Water holds (confirmed alarm, pre-alarm wet, startup, silence):
+        // send = None in run_loop.
+        for kind in 0..4 {
             let tw = TelemStore::new();
             tw.update(|s| {
                 s.sleep.sleeping = false; // inverters NOT in planned sleep
                 match kind {
                     0 => s.can.water_since = crate::telemetry::now_unix(),
                     1 => s.can.water_wet_hold = true,
-                    _ => s.can.water_startup_hold = true,
+                    2 => s.can.water_startup_hold = true,
+                    _ => s.can.water_silence_hold = true,
                 }
             });
             let water_hold = tw.current().can.water_hold();
@@ -3701,5 +4231,878 @@ mod tests {
         let mut body = BASIC.to_vec();
         *body.last_mut().unwrap() += 1;
         assert_eq!(both_paths(bak_report(&body)), (false, false));
+    }
+
+    #[test]
+    fn startup_requires_discovery_convergence_and_never_latches_one_way() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_millis((s * 1000.0) as u64);
+        let wcfg = crate::config::WaterConfig::default();
+        let both_dry = |cab2: bool| {
+            if cab2 {
+                vec![cs(1, 720, 1), cs(2, 721, 1)]
+            } else {
+                vec![cs(1, 720, 1)]
+            }
+        };
+
+        // A. One discovery pass NEVER releases, even after 30 s with cab 1 dry.
+        let telem = TelemStore::new();
+        let mut w = WaterWatch::default();
+        w.set_discovery_rounds(1);
+        let exp1 = cab_set(&[1]);
+        w.observe(&telem, &both_dry(false), &exp1, &wcfg, true, at(0.0));
+        assert!(telem.current().can.water_startup_hold);
+        w.observe(&telem, &both_dry(false), &exp1, &wcfg, true, at(30.0));
+        assert!(
+            telem.current().can.water_hold(),
+            "one discovery round never satisfies startup convergence"
+        );
+
+        // B. Second discovery round completes, settle boundary is exact.
+        w.set_discovery_rounds(2);
+        // first_observe_at = 0.0, so 9.999 s still inside settle, 10.0 s out.
+        let telem_b = TelemStore::new();
+        let mut wb = WaterWatch::default();
+        wb.set_discovery_rounds(2);
+        wb.observe(&telem_b, &both_dry(false), &exp1, &wcfg, true, at(0.0));
+        wb.observe(&telem_b, &both_dry(false), &exp1, &wcfg, true, at(9.999));
+        assert!(telem_b.current().can.water_startup_hold, "9.999 s settle");
+        wb.observe(&telem_b, &both_dry(false), &exp1, &wcfg, true, at(10.0));
+        assert!(
+            !telem_b.current().can.water_hold(),
+            "10.0 s settle releases"
+        );
+
+        // C. Reviewer scenario: cab 1 dry -> startup released; cab 2 missed by
+        //    initial AND confirmation discovery, then found at t=60 s silent.
+        //    Must re-block IMMEDIATELY (no one-way startup_known trap).
+        let exp12 = cab_set(&[1, 2]);
+        w.observe(&telem, &both_dry(false), &exp1, &wcfg, true, at(35.0));
+        assert!(
+            !telem.current().can.water_hold(),
+            "pre-60 s released on exp {exp1:?}"
+        );
+        // t=60 s rediscovery adds cab 2 to expected_water; cab 2 has NO answer.
+        w.observe(&telem, &both_dry(false), &exp12, &wcfg, true, at(60.0));
+        let can = telem.current().can;
+        assert!(
+            can.water_hold(),
+            "late-discovered silent cab 2 must re-block"
+        );
+        assert!(
+            can.water_silence_hold,
+            "via mid-run silence/unmonitored hold"
+        );
+        assert_eq!(can.water_since, 0, "silence is NOT reported as water_since");
+        assert!(!can.water_wet_hold);
+        assert!(!telem.bank_ready(false));
+
+        // Declaring cab 2 allow_absent releases cleanly without touching cab 1.
+        let mut wcfg_abs = wcfg.clone();
+        wcfg_abs.allow_absent_cabinets = vec![2];
+        w.observe(&telem, &both_dry(false), &exp12, &wcfg_abs, true, at(61.0));
+        assert!(
+            !telem.current().can.water_hold(),
+            "allow_absent_cabinets=[2] releases cab 2 silence immediately"
+        );
+
+        // D. Alternative order: cab 2 found by confirmation discovery at t=8 s
+        //    (before startup release): cannot release at t=10 s until cab 2 dry.
+        let telem_d = TelemStore::new();
+        let mut wd = WaterWatch::default();
+        wd.observe(&telem_d, &both_dry(false), &exp1, &wcfg, true, at(0.0));
+        wd.set_discovery_rounds(2);
+        wd.observe(&telem_d, &both_dry(false), &exp12, &wcfg, true, at(8.0));
+        wd.observe(&telem_d, &both_dry(false), &exp12, &wcfg, true, at(10.0));
+        assert!(
+            telem_d.current().can.water_startup_hold,
+            "cab 2 discovered at t=8 s but still unconfirmed at t=10 s -> hold"
+        );
+        wd.observe(&telem_d, &both_dry(true), &exp12, &wcfg, true, at(11.0));
+        assert!(
+            !telem_d.current().can.water_hold(),
+            "cab 2 also fresh dry after settle + 2 rounds -> startup hold releases"
+        );
+    }
+
+    #[test]
+    fn midrun_silence_freshness_boundary_and_dry_hysteresis() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_millis((s * 1000.0) as u64);
+        let expected = cab_set(&[1, 2]);
+        let wcfg = crate::config::WaterConfig::default();
+        let telem = TelemStore::new();
+        let mut w = WaterWatch::default();
+        w.set_discovery_rounds(2);
+
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(0.0),
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(10.0),
+        );
+        assert!(
+            !telem.current().can.water_hold(),
+            "startup released at 10 s"
+        );
+
+        // Healthy ~12 s cadence (well under 25 s CABINET_FRESH) never holds.
+        for k in 0..10u64 {
+            let s = 10.0 + (k as f64) * 12.0;
+            w.observe(
+                &telem,
+                &[cs(1, 720, 1), cs(2, 720, 1)],
+                &expected,
+                &wcfg,
+                true,
+                at(s),
+            );
+            assert!(
+                !telem.current().can.water_hold(),
+                "healthy cadence hold at {s}"
+            );
+        }
+        // One missed 10 s sample for cab 2: last answer t=118 -> age at 130 is
+        // 12 s (<25 s) -> NO false hold on 1-sample glitch.
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(130.0));
+        assert!(
+            !telem.current().can.water_hold(),
+            "single missed sample tolerated"
+        );
+
+        // Explicit freshness boundary from fresh dry answers at t=200.
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(200.0),
+        );
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(225.0));
+        assert!(
+            !telem.current().can.water_hold(),
+            "age exactly CABINET_FRESH (25.0 s) still fresh"
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(225.001),
+        );
+        let can = telem.current().can;
+        assert!(
+            can.water_hold(),
+            "age >25 s -> silence hold engages immediately"
+        );
+        assert!(can.water_silence_hold && !can.water_wet_hold && !can.water_startup_hold);
+        assert_eq!(can.water_since, 0);
+        assert_eq!(
+            can.water_switch_after,
+            Some(at(285.001)),
+            "silence switch-off due at unmonitored_start (225.001) + 60 s"
+        );
+
+        // Continuous all-fresh-dry hysteresis: 29.999 s still held, 30.0 s clear.
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 721, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(300.0),
+        );
+        assert!(
+            telem.current().can.water_silence_hold,
+            "dry hysteresis active"
+        );
+        assert_eq!(
+            telem.current().can.water_switch_after,
+            None,
+            "no silence switch-off timer during dry hysteresis"
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(310.0),
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(320.0),
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(329.999),
+        );
+        // cab 2 last answer at 320.0 -> age at 329.999 is 9.999 s -> still all fresh dry
+        assert!(
+            telem.current().can.water_hold(),
+            "29.999 s dry hysteresis holds"
+        );
+        assert_eq!(telem.current().can.water_since, 0);
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(330.0),
+        );
+        assert!(
+            !telem.current().can.water_hold(),
+            "30.0 s continuous fresh dry clears silence hold"
+        );
+        assert_eq!(
+            telem.current().can.water_since,
+            0,
+            "never became water alarm"
+        );
+
+        // Re-silence during hysteresis resets the 30 s dry clock.
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(380.0),
+        );
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(405.0)); // cab 2 age 25 -> fresh
+        assert!(!telem.current().can.water_hold());
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(405.01)); // age 25.01 -> hold
+        assert!(telem.current().can.water_hold());
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(410.0),
+        );
+        assert!(
+            telem.current().can.water_silence_hold,
+            "hysteresis restarted"
+        );
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg, true, at(436.0)); // cab 2 age 26 -> missing again
+        assert!(telem.current().can.water_silence_hold);
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(440.0),
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(469.99),
+        );
+        assert!(telem.current().can.water_silence_hold);
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(470.0),
+        );
+        assert!(
+            !telem.current().can.water_hold(),
+            "clears 30 s after last reset"
+        );
+    }
+
+    #[test]
+    fn fresh_wet_is_not_silence_and_unmonitored_override_never_bypasses_wet() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let expected = cab_set(&[1, 2]);
+        let wcfg = crate::config::WaterConfig::default();
+        let telem = TelemStore::new();
+        let mut w = WaterWatch::default();
+        w.set_discovery_rounds(2);
+
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(0),
+        );
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(10),
+        );
+        assert!(!telem.current().can.water_hold());
+
+        // Short fresh wet dip: wet hold, NOT silence hold; clears at once on dry.
+        w.observe(
+            &telem,
+            &[cs(1, 600, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(20),
+        );
+        let can = telem.current().can;
+        assert!(can.water_wet_hold && can.water_hold());
+        assert!(
+            !can.water_silence_hold,
+            "fresh wet answer is not type-9 silence"
+        );
+        assert_eq!(can.water_since, 0);
+        w.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(22),
+        );
+        assert!(
+            !telem.current().can.water_hold(),
+            "short wet dip clears immediately without 30 s silence hysteresis"
+        );
+
+        // allow_unmonitored_wake=true bypasses startup AND silence holds...
+        let mut wcfg_ov = wcfg.clone();
+        wcfg_ov.allow_unmonitored_wake = true;
+        w.observe(&telem, &[cs(1, 720, 1)], &expected, &wcfg_ov, true, at(100));
+        assert!(
+            !telem.current().can.water_hold(),
+            "silence bypassed by override"
+        );
+
+        // ...but NEVER wet hold or confirmed water alarm.
+        w.observe(
+            &telem,
+            &[cs(1, 600, 1), cs(2, 720, 1)],
+            &expected,
+            &wcfg_ov,
+            true,
+            at(101),
+        );
+        assert!(telem.current().can.water_wet_hold);
+        assert!(
+            telem.current().can.water_hold(),
+            "wet still holds under override"
+        );
+        w.observe(&telem, &[cs(1, 600, 1)], &expected, &wcfg_ov, true, at(105));
+        assert_eq!(
+            telem.current().can.water_since,
+            0,
+            "5 s confirm from 101 not yet"
+        );
+        w.observe(&telem, &[cs(1, 600, 1)], &expected, &wcfg_ov, true, at(106));
+        assert_ne!(telem.current().can.water_since, 0, "5 s wet confirms alarm");
+        assert!(telem.current().can.water_hold());
+    }
+
+    #[test]
+    fn canonical_roster_and_persistence_survive_absent_filter_and_restart() {
+        // Pure run_loop roster union helper: never shrinks, excludes assumed guesses.
+        let mut ew = std::collections::BTreeSet::new();
+        let mut disc1 = cab_set(&[2]); // mask=0 cabinet discovered via type 5
+        disc1.insert(0); // cab 0 ignored
+        extend_expected_water(
+            &mut ew,
+            &[(0, 1), (3, 1), (3, 0)],
+            &[(1, 1), (9, 1)], // fallback guess packs (assumed=true)
+            true,
+            &disc1,
+            &[],
+        );
+        assert_eq!(
+            ew,
+            cab_set(&[2, 3]),
+            "configured + type-5 added, guess 9 excluded"
+        );
+        extend_expected_water(
+            &mut ew,
+            &[],
+            &[(4, 2)],
+            false,
+            &std::collections::BTreeSet::new(),
+            &[],
+        );
+        assert_eq!(ew, cab_set(&[2, 3, 4]), "non-assumed real packs added");
+        extend_expected_water(
+            &mut ew,
+            &[],
+            &[(4, 2)],
+            false,
+            &cab_set(&[2]),
+            &[cs(5, 720, 1)],
+        );
+        assert_eq!(
+            ew,
+            cab_set(&[2, 3, 4, 5]),
+            "type-9 answer added, partial rediscovery dropped nothing"
+        );
+
+        // Persistence roundtrip across WaterWatch instances.
+        let dir = std::env::temp_dir().join(format!("emaldo-water-roster-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"driver":{"hardware":{"can_poll":true},"policy":{"water":{"allow_absent_cabinets":[2]}}}}"#,
+        )
+        .unwrap();
+        let cfg = crate::config::Store::load(&cfg_path).unwrap();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let expected = cab_set(&[1, 2, 3]);
+        let wcfg = cfg.get().policy.water; // allow_absent_cabinets = [2]
+
+        let telem = TelemStore::new();
+        init_water_boot(&telem, &cfg);
+        let mut w1 = WaterWatch::for_store(&cfg);
+        w1.set_discovery_rounds(2);
+        // eff = {1,3}; cab 2 silent but allowed absent. At t=10 all eff fresh dry.
+        w1.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(3, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(0),
+        );
+        assert!(telem.current().can.water_startup_hold);
+        w1.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(3, 720, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(10),
+        );
+        assert!(
+            !telem.current().can.water_hold(),
+            "cab 2 absent -> no startup hold at settle"
+        );
+        let p1 = load_persisted(&dir.join(WATER_HOLD_FILE)).unwrap();
+        assert_eq!(
+            p1.expected_cabinets,
+            vec![1, 2, 3],
+            "persisted roster keeps absent-filtered cab 2"
+        );
+
+        // Raise confirmed alarm on cab 3; cab 2 stays silent (absent).
+        w1.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(3, 590, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(20),
+        );
+        w1.observe(
+            &telem,
+            &[cs(1, 720, 1), cs(3, 590, 1)],
+            &expected,
+            &wcfg,
+            true,
+            at(25),
+        );
+        let since = telem.current().can.water_since;
+        assert_ne!(since, 0, "confirmed alarm raised");
+        assert!(load_persisted(&dir.join(WATER_HOLD_FILE)).unwrap().active);
+
+        // Same-process WaterWatch restart with EMPTY readings must not clear it.
+        let mut w2 = WaterWatch::for_store(&cfg);
+        w2.set_discovery_rounds(1);
+        w2.observe(&telem, &[], &expected, &wcfg, true, at(26));
+        assert_eq!(
+            telem.current().can.water_since,
+            since,
+            "active alarm kept on empty restart round"
+        );
+        assert!(telem.current().can.water_hold());
+
+        // Full process restart simulation on a brand-new TelemStore:
+        // (a) via init_water_boot, (b) via WaterWatch::for_store alone.
+        let telem_boot = TelemStore::new();
+        init_water_boot(&telem_boot, &cfg);
+        assert_eq!(telem_boot.current().can.water_since, since);
+        let telem_direct = TelemStore::new();
+        let mut w_direct = WaterWatch::for_store(&cfg);
+        w_direct.observe(
+            &telem_direct,
+            &[],
+            &std::collections::BTreeSet::new(),
+            &wcfg,
+            true,
+            at(30),
+        );
+        assert_eq!(
+            telem_direct.current().can.water_since,
+            since,
+            "for_store alone restores persisted active alarm even with empty roster arg"
+        );
+        assert!(telem_direct.current().can.water_hold());
+
+        // Silent cabinet 2 remembered by new instance even if caller later
+        // passes a smaller `expected_water` and clears absent overrides: with
+        // default wcfg (cab 2 NOT absent), cab 2 silence keeps alarm from clearing.
+        let mut w_def = WaterWatch::for_store(&cfg);
+        w_def.set_discovery_rounds(2);
+        let default_wcfg = crate::config::WaterConfig::default();
+        // Feed only cab 1 dry for 700 s; cabs 2 and 3 (3 last-known wet, then dry once) —
+        // first verify cab 2 alone: declare 3 absent via new config? Use wcfg with absent [3]:
+        let mut wcfg_abs3 = default_wcfg.clone();
+        wcfg_abs3.allow_absent_cabinets = vec![3];
+        for k in 0..=70u64 {
+            w_def.observe(
+                &telem_direct,
+                &[cs(1, 720, 1)],
+                &cab_set(&[1]), // caller shrinks expected_water to {1} only!
+                &wcfg_abs3,
+                true,
+                at(100 + k * 10),
+            );
+            assert_ne!(
+                telem_direct.current().can.water_since,
+                0,
+                "cab 2 remembered from persistence; silence prevents dry clear at k={k}"
+            );
+        }
+        // Monitoring temporarily disabled: clears live holds and active flag,
+        // but does NOT wipe saved expected_cabinets roster to [].
+        let mut disabled = wcfg_abs3.clone();
+        disabled.enabled = false;
+        w_def.observe(&telem_direct, &[], &expected, &disabled, true, at(900));
+        assert!(!telem_direct.current().can.water_hold());
+        assert_eq!(telem_direct.current().can.water_since, 0);
+        let pd = load_persisted(&dir.join(WATER_HOLD_FILE)).unwrap();
+        assert!(!pd.active);
+        assert_eq!(
+            pd.expected_cabinets,
+            vec![1, 2, 3],
+            "!monitoring persistence preserves known expected roster"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn link_loss_reengages_fail_closed_hold_without_clearing_alarm() {
+        let dir = std::env::temp_dir().join(format!("emaldo-link-loss-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"driver":{"hardware":{"can_poll":true}}}"#).unwrap();
+        let cfg = crate::config::Store::load(&cfg_path).unwrap();
+
+        let telem = TelemStore::new();
+        init_water_boot(&telem, &cfg);
+        let ts = crate::telemetry::now_unix().max(1);
+        let due = Instant::now() + Duration::from_secs(5);
+        telem.update_can(|c| {
+            c.water_since = ts;
+            c.water_switch_after = Some(due);
+            c.water_startup_hold = false; // simulate previously released startup
+        });
+        hold_startup_on_can_link_loss(&telem, &cfg);
+        let can = telem.current().can;
+        assert!(can.water_startup_hold && can.water_hold());
+        assert_eq!(can.water_since, ts, "active confirmed alarm untouched");
+        assert_eq!(can.water_switch_after, Some(due), "switch grace untouched");
+
+        // allow_unmonitored_wake opts out of startup hold on link loss (not alarm).
+        let mut c = cfg.get();
+        c.policy.water.allow_unmonitored_wake = true;
+        cfg.set_runtime(c);
+        telem.update_can(|c| {
+            c.water_since = 0;
+            c.water_switch_after = None;
+            c.water_startup_hold = false;
+        });
+        hold_startup_on_can_link_loss(&telem, &cfg);
+        assert!(!telem.current().can.water_startup_hold);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn poll_loops_propagate_recv_errors_without_spinning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cab_set1 = cab_set(&[1, 2]);
+        // 1. poll_once_collect_with: Err on first recv -> immediate Err, 1 recv call.
+        let calls = AtomicUsize::new(0);
+        let sends = AtomicUsize::new(0);
+        let mut cab_asm = Assembler::new();
+        let mut cab_out = Vec::new();
+        let mut pack_asm = Assembler::new();
+        let mut pack_out = Vec::new();
+        let t0 = Instant::now();
+        let r = poll_once_collect_with(
+            |_dst, _frame| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_t| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("CAN poll: POLLERR bus-off".into())
+            },
+            &[(1, 1), (1, 2)],
+            Duration::from_secs(10),
+            &cab_set1,
+            &mut cab_asm,
+            &mut cab_out,
+            &mut pack_asm,
+            &mut pack_out,
+        );
+        assert!(r.is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exited on first Err, no spin"
+        );
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            2,
+            "pack polls sent before window"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "fast error exit: {t0:?}"
+        );
+
+        // 2. poll_cabinets_with: Err propagates immediately, requests sent to both.
+        let rcalls = AtomicUsize::new(0);
+        let mut sent_dsts = Vec::new();
+        let t1 = Instant::now();
+        let mut cab_pack_replies = Vec::new();
+        let r2 = poll_cabinets_with(
+            |dst| sent_dsts.push(dst),
+            |_t| {
+                rcalls.fetch_add(1, Ordering::SeqCst);
+                Err("CAN poll: POLLERR link down".into())
+            },
+            &cab_set1,
+            Duration::from_secs(10),
+            &mut pack_asm,
+            &mut cab_pack_replies,
+        );
+        assert!(r2.is_err());
+        assert_eq!(rcalls.load(Ordering::SeqCst), 1);
+        assert_eq!(sent_dsts, vec![0x10, 0x20]);
+        assert!(t1.elapsed() < Duration::from_millis(200));
+
+        // 3. Healthy scripted frames through same seam: both answer, early stop
+        //    before timeout with exactly 2 recv calls and decoded water values.
+        let type9 = |cab: u8, water: u16| -> (u32, Vec<u8>) {
+            let w = water.to_be_bytes();
+            (
+                din_id(TYPE_CABINET_STATUS, true, 1, cab << 4, 0x00),
+                vec![0x01, 0, 0, w[0], w[1], 0x20, 0, 0],
+            )
+        };
+        let mut queue = std::collections::VecDeque::from([type9(1, 721), type9(2, 722)]);
+        let hcalls = AtomicUsize::new(0);
+        let mut pack_replies = Vec::new();
+        let ok = poll_cabinets_with(
+            |_dst| {},
+            |_t| {
+                hcalls.fetch_add(1, Ordering::SeqCst);
+                Ok(queue.pop_front())
+            },
+            &cab_set1,
+            Duration::from_secs(5),
+            &mut pack_asm,
+            &mut pack_replies,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].water_raw, 721);
+        assert_eq!(ok[1].water_raw, 722);
+        assert_eq!(
+            hcalls.load(Ordering::SeqCst),
+            2,
+            "early exit once all answered"
+        );
+
+        // 4. Error AFTER several Ok(None)/frames also propagates immediately.
+        let mut step = 0usize;
+        let r4 = poll_once_collect_with(
+            |_dst, _f| Ok(()),
+            |_t| {
+                step += 1;
+                if step < 4 {
+                    Ok(None)
+                } else {
+                    Err("POLLHUP".into())
+                }
+            },
+            &[],
+            Duration::from_secs(30),
+            &cab_set1,
+            &mut cab_asm,
+            &mut cab_out,
+            &mut pack_asm,
+            &mut pack_out,
+        );
+        assert!(r4.is_err());
+        assert_eq!(step, 4);
+    }
+
+    #[test]
+    fn heat_film_water_tick_and_off_sender_semantics() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = HeatFilmWaterState::default();
+
+        // Not in water hold -> None, state reset.
+        assert_eq!(
+            heat_film_water_tick(false, true, &mut st, at(0)),
+            HeatFilmWaterAction::None
+        );
+        // Immediate SendOff on first water-hold tick, re-send every 10 s only.
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(0)),
+            HeatFilmWaterAction::SendOff
+        );
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(1)),
+            HeatFilmWaterAction::None
+        );
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(9)),
+            HeatFilmWaterAction::None
+        );
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(10)),
+            HeatFilmWaterAction::SendOff
+        );
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(19)),
+            HeatFilmWaterAction::None
+        );
+        // Exit hold resets timer; re-entry within 10 s still sends OFF immediately.
+        assert_eq!(
+            heat_film_water_tick(false, true, &mut st, at(12)),
+            HeatFilmWaterAction::None
+        );
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut st, at(13)),
+            HeatFilmWaterAction::SendOff
+        );
+
+        // Read-only: DryRunNote on entry and every 60 s (never SendOff, never ON).
+        let mut dry = HeatFilmWaterState::default();
+        assert_eq!(
+            heat_film_water_tick(true, false, &mut dry, at(0)),
+            HeatFilmWaterAction::DryRunNote
+        );
+        assert_eq!(
+            heat_film_water_tick(true, false, &mut dry, at(10)),
+            HeatFilmWaterAction::None
+        );
+        assert_eq!(
+            heat_film_water_tick(true, false, &mut dry, at(59)),
+            HeatFilmWaterAction::None
+        );
+        assert_eq!(
+            heat_film_water_tick(true, false, &mut dry, at(60)),
+            HeatFilmWaterAction::DryRunNote
+        );
+        // Read-only -> writes while hold active: immediate real OFF (last_sent still None).
+        assert_eq!(
+            heat_film_water_tick(true, true, &mut dry, at(61)),
+            HeatFilmWaterAction::SendOff
+        );
+        assert_eq!(
+            heat_film_water_tick(true, false, &mut dry, at(62)),
+            HeatFilmWaterAction::None
+        );
+
+        // Targets: union dedup, seat 0 / cab 0 filtered, fallback when packs empty.
+        let targets = heat_film_off_targets(
+            &[(1, 1), (2, 3), (0, 1), (1, 0)],
+            &[(3, 2)],
+            &[(1, 1), (4, 4)],
+        );
+        assert_eq!(targets, vec![(1, 1), (2, 3), (3, 2), (4, 4)]);
+        let empty_pack_targets = heat_film_off_targets(&[], &[(2, 1)], &[(1, 3)]);
+        assert_eq!(empty_pack_targets, vec![(1, 3), (2, 1)]);
+
+        // Simulate run_loop water branch even with `hf.mode == "on"`,
+        // `battery_outdoors == true` and cold packs: never sends ON, sends OFF
+        // to exact tunnel addresses and resets local hfilm state.
+        let hf = crate::config::HeatFilmConfig {
+            mode: "on".into(),
+            battery_outdoors: true,
+            ..Default::default()
+        };
+        assert!(HeatFilm::new().desired("on", true, hf.on_below_c, hf.off_above_c, -20.0));
+        let mut hfilm = HeatFilm::new();
+        hfilm.on = true;
+        let mut hfilm_prev = true;
+        let mut captured: Vec<(u8, Vec<u8>)> = Vec::new();
+        let act = heat_film_water_tick(true, true, &mut HeatFilmWaterState::default(), at(0));
+        assert_eq!(act, HeatFilmWaterAction::SendOff);
+        if act == HeatFilmWaterAction::SendOff {
+            let n = send_heat_film_off_with(&targets, |dst, frame| {
+                captured.push((dst, frame.to_vec()));
+                Ok(())
+            });
+            assert_eq!(n, targets.len());
+            hfilm.on = false;
+            hfilm_prev = false;
+        }
+        assert!(!hfilm.on && !hfilm_prev);
+        assert_eq!(
+            captured.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+            vec![0x11, 0x23, 0x32, 0x44]
+        );
+        for (_, frame) in &captured {
+            assert_eq!(frame, &heat_film_off_frame());
+            assert_ne!(frame, &heat_film_on_frame());
+            assert_eq!(&frame[..5], &[0x7e, 0x00, 0xe3, 0x01, 0x02]);
+        }
+
+        // Partial send failure: `sent` count reflects only Ok deliveries (honest log).
+        let mut calls = 0;
+        let sent_ok = send_heat_film_off_with(&targets, |_dst, _frame| {
+            calls += 1;
+            if calls == 1 {
+                Err("can send: ENETDOWN".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(sent_ok, targets.len() - 1);
     }
 }

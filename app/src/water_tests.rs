@@ -1063,6 +1063,7 @@ fn startup_fail_closed_and_mcu_auto_on_ordering_with_real_controller() {
 
     let expected = std::collections::BTreeSet::from([1u8, 2u8]);
     let mut ww = crate::can_poll::WaterWatch::default();
+    ww.set_discovery_rounds(2);
     let t0 = Instant::now();
     let wcfg = bank.cfg.get().policy.water;
 
@@ -1179,6 +1180,7 @@ fn startup_fail_closed_and_mcu_auto_on_ordering_with_real_controller() {
     });
     let expected2 = std::collections::BTreeSet::from([1u8, 2u8]);
     let mut ww2 = crate::can_poll::WaterWatch::default();
+    ww2.set_discovery_rounds(2);
     let t0b = Instant::now();
     let wcfg2 = bank2.cfg.get().policy.water;
     ww2.observe(
@@ -1224,7 +1226,7 @@ fn startup_fail_closed_and_mcu_auto_on_ordering_with_real_controller() {
         &expected2,
         &wcfg2,
         true,
-        t0b + Duration::from_secs(1),
+        t0b + Duration::from_secs(12),
     );
     assert!(!bank2.telem.current().can.water_hold());
     engine.tick_once_for_test();
@@ -1233,4 +1235,292 @@ fn startup_fail_closed_and_mcu_auto_on_ordering_with_real_controller() {
     assert_eq!(bank2.per_phase(1), 600);
     assert_eq!(bank2.hisolar_writes_on_bst.load(SeqCst), 0);
     bank2.cleanup();
+}
+
+#[test]
+fn midrun_type9_silence_real_controller_policy_sleep_hisolar() {
+    run_midrun_silence_real_case("hisolar");
+}
+
+#[test]
+fn midrun_type9_silence_real_controller_policy_sleep_bst() {
+    run_midrun_silence_real_case("bst");
+}
+
+fn run_midrun_silence_real_case(family: &str) {
+    // Switches physically ON ("1") on MCU nodes so we test both immediate 0 W
+    // and bounded-grace physical switch-off. Synthetic monotonic Instants only
+    // (no 60 s / 30 s real sleeps).
+    let bank = FakeBank::new(
+        &format!("silence-{family}"),
+        family,
+        3,
+        true,
+        true,
+        true,
+        false,
+        900,
+    );
+    assert_eq!(
+        bank.setpoint_reg(),
+        if family == "bst" { 0xFE1D } else { 0x0FD8 }
+    );
+    assert!(!bank.telem.current().can.water_hold());
+    assert_eq!(bank.per_phase(0), 900, "starts with 900 W latched setpoint");
+
+    let mcu_dir = bank.cfg.get().policy.sleep.mcu_dir.clone();
+    let nodes = || -> Vec<String> {
+        (0..3)
+            .map(|i| {
+                std::fs::read_to_string(Path::new(&mcu_dir).join(format!("inverter_{i}"))).unwrap()
+            })
+            .collect()
+    };
+
+    let expected = std::collections::BTreeSet::from([1u8, 2u8]);
+    let mut wcfg = bank.cfg.get().policy.water;
+    let mut ww = crate::can_poll::WaterWatch::default();
+    ww.set_discovery_rounds(2);
+    let t0 = Instant::now();
+    let at_ms = |ms: u64| t0 + Duration::from_millis(ms);
+    macro_rules! obs_both {
+        ($t:expr) => {
+            ww.observe(
+                &bank.telem,
+                &[
+                    crate::telemetry::CabinetStatus {
+                        cabinet: 1,
+                        water_raw: 720,
+                        last_seen: 1,
+                    },
+                    crate::telemetry::CabinetStatus {
+                        cabinet: 2,
+                        water_raw: 720,
+                        last_seen: 1,
+                    },
+                ],
+                &expected,
+                &wcfg,
+                true,
+                $t,
+            )
+        };
+    }
+    macro_rules! obs_cab1 {
+        ($t:expr) => {
+            ww.observe(
+                &bank.telem,
+                &[crate::telemetry::CabinetStatus {
+                    cabinet: 1,
+                    water_raw: 720,
+                    last_seen: 1,
+                }],
+                &expected,
+                &wcfg,
+                true,
+                $t,
+            )
+        };
+    }
+
+    // Startup release at t=10 s (2 discovery rounds + 10 s settle).
+    obs_both!(at_ms(0));
+    assert!(bank.telem.current().can.water_startup_hold);
+    obs_both!(at_ms(10_000));
+    assert!(!bank.telem.current().can.water_hold(), "startup released");
+
+    // Healthy ~12 s cadence never trips silence hold; boundary 25.0 s vs 25.001 s.
+    obs_both!(at_ms(22_000));
+    obs_both!(at_ms(34_000));
+    obs_both!(at_ms(60_000));
+    assert!(!bank.telem.current().can.water_hold());
+    obs_cab1!(at_ms(85_000)); // cab 2 age exactly 25.0 s -> still fresh
+    assert!(!bank.telem.current().can.water_hold(), "25.0 s still fresh");
+    obs_cab1!(at_ms(85_001)); // cab 2 age 25.001 s -> stale -> silence hold NOW
+    let can = bank.telem.current().can;
+    assert!(can.water_hold() && can.water_silence_hold);
+    assert_eq!(
+        can.water_since, 0,
+        "silence never sets water_since timestamp"
+    );
+    assert!(!can.water_wet_hold);
+    assert!(!crate::can_poll::bank_ready(
+        &can,
+        crate::telemetry::now_unix()
+    ));
+
+    // Real policy engine applies verified 0 W on family setpoint register.
+    let src = bank.src();
+    let engine = bank.engine(&src);
+    engine.tick_once_for_test();
+    bank.wait_confirmed(0);
+    bank.assert_all_phases(0);
+    assert_eq!(
+        bank.setpoint_reg(),
+        if family == "bst" { 0xFE1D } else { 0x0FD8 }
+    );
+    if family == "bst" {
+        assert_eq!(bank.hisolar_writes_on_bst.load(SeqCst), 0);
+    }
+    let st = bank.telem.current();
+    assert!(
+        st.policy.summary.contains("Water protection hold")
+            && !st.policy.summary.contains("WATER in the battery cabinet"),
+        "summary must not claim confirmed water during silence: {}",
+        st.policy.summary
+    );
+    assert!(
+        !st.can.water_switches_off,
+        "switches not switched off at silence start"
+    );
+
+    // Real Controller refuses non-zero setpoint during silence hold with zero bus writes.
+    let wmark = bank.writes_len();
+    bank.act.apply(1200, "non-zero during silence hold");
+    assert!(
+        wait_until(Duration::from_secs(5), || bank
+            .ctrl
+            .status()
+            .last_result
+            .contains("water")),
+        "nonzero refused: {}",
+        bank.ctrl.status().last_result
+    );
+    assert!(
+        bank.writes_slice(wmark).is_empty(),
+        "no Modbus write for refused nonzero"
+    );
+    bank.assert_all_phases(0);
+
+    // Switches ON: stay ON (not poked/woken, held at 0 W) through the 60 s grace,
+    // switch OFF exactly at unmonitored_start (85.001 s) + 60 s = 145.001 s.
+    bank.sleep.set_desired(false, "planner awake");
+    bank.sleep.tick_at_for_test(at_ms(145_000));
+    assert_eq!(
+        nodes(),
+        vec!["1", "1", "1"],
+        "1 ms before 60 s silence grace: not off yet"
+    );
+    assert!(!bank.telem.current().can.water_switches_off);
+
+    bank.sleep.tick_at_for_test(at_ms(145_001));
+    assert_eq!(
+        nodes(),
+        vec!["0", "0", "0"],
+        "60 s silence grace over -> switches OFF"
+    );
+    let st = bank.telem.current();
+    assert!(st.sleep.sleeping && st.can.water_switches_off);
+    assert_eq!(
+        st.can.water_since, 0,
+        "switch-off still not labelled water_since"
+    );
+    assert!(
+        !st.sleep.reason.contains("water in the battery cabinet"),
+        "honest silence reason: {}",
+        st.sleep.reason
+    );
+
+    // MCU auto-reverts a switch to 1: held off again on next tick (never woken).
+    std::fs::write(Path::new(&mcu_dir).join("inverter_1"), b"1").unwrap();
+    bank.sleep.set_desired(false, "planner awake");
+    bank.sleep.tick_at_for_test(at_ms(165_000));
+    assert_eq!(nodes(), vec!["0", "0", "0"], "MCU auto-on re-asserted OFF");
+
+    // Recovery hysteresis: 30 s continuous all-fresh-dry before clearing, and
+    // switches kept OFF throughout hysteresis (no premature wake).
+    obs_both!(at_ms(170_000));
+    assert!(
+        bank.telem.current().can.water_silence_hold,
+        "hysteresis running"
+    );
+    bank.sleep.set_desired(false, "planner awake");
+    bank.sleep.tick_at_for_test(at_ms(170_000));
+    assert_eq!(nodes(), vec!["0", "0", "0"]);
+    obs_both!(at_ms(180_000));
+    bank.sleep.tick_at_for_test(at_ms(180_000));
+    assert_eq!(nodes(), vec!["0", "0", "0"], "still off inside hysteresis");
+    obs_cab1!(at_ms(199_999)); // cab 2 last answer 180 -> age 19.999 s < 25 -> fresh
+    assert!(bank.telem.current().can.water_silence_hold);
+    assert_eq!(
+        bank.telem.current().can.water_switch_after,
+        None,
+        "no silence switch-off timer while all fresh dry"
+    );
+    obs_both!(at_ms(200_000));
+    assert!(
+        !bank.telem.current().can.water_hold(),
+        "30.0 s continuous fresh dry releases silence hold"
+    );
+    bank.sleep.set_desired(false, "planner awake");
+    bank.sleep.tick_at_for_test(at_ms(200_100));
+    assert_eq!(
+        nodes(),
+        vec!["1", "1", "1"],
+        "normal wake resumes after hold clears"
+    );
+
+    // allow_absent_cabinets: partial exclusion leaves other silent cabinet blocking;
+    // full exclusion of silent cabinets releases immediately.
+    let expected123 = std::collections::BTreeSet::from([1u8, 2u8, 3u8]);
+    obs_cab1!(at_ms(225_001)); // cab 2 last fresh at 200.0 -> age 25.001 s; cab 3 never fresh
+    assert!(
+        bank.telem.current().can.water_hold(),
+        "cabs 2 and 3 unmonitored -> hold"
+    );
+    wcfg.allow_absent_cabinets = vec![2];
+    ww.observe(
+        &bank.telem,
+        &[crate::telemetry::CabinetStatus {
+            cabinet: 1,
+            water_raw: 720,
+            last_seen: 1,
+        }],
+        &expected123,
+        &wcfg,
+        true,
+        at_ms(225_100),
+    );
+    assert!(
+        bank.telem.current().can.water_hold(),
+        "cab 3 still silent and not absent -> must still block"
+    );
+    wcfg.allow_absent_cabinets = vec![2, 3];
+    ww.observe(
+        &bank.telem,
+        &[crate::telemetry::CabinetStatus {
+            cabinet: 1,
+            water_raw: 720,
+            last_seen: 1,
+        }],
+        &expected123,
+        &wcfg,
+        true,
+        at_ms(225_200),
+    );
+    assert!(
+        !bank.telem.current().can.water_hold(),
+        "declaring both silent cabs absent releases silence hold immediately"
+    );
+
+    // Read-only mode during silence never drives switches and never claims OFF.
+    let mut rcfg = bank.cfg.get();
+    rcfg.control.writes_enabled = false;
+    bank.cfg.set_runtime(rcfg);
+    wcfg.allow_absent_cabinets = Vec::new();
+    obs_both!(at_ms(230_000));
+    obs_cab1!(at_ms(255_001)); // cab 2 stale -> silence hold in read-only
+    assert!(bank.telem.current().can.water_hold());
+    bank.sleep.tick_at_for_test(at_ms(320_001));
+    assert_eq!(nodes(), vec!["1", "1", "1"], "read-only never switches OFF");
+    let st = bank.telem.current();
+    assert!(!st.can.water_switches_off);
+    assert!(
+        st.sleep.reason.contains("read-only"),
+        "honest read-only: {}",
+        st.sleep.reason
+    );
+    assert_eq!(st.can.water_since, 0);
+
+    bank.cleanup();
 }

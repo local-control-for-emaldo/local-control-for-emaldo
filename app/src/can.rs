@@ -45,6 +45,31 @@ pub(crate) struct CanSocket {
     fd: libc::c_int,
 }
 
+/// Interpret `poll(2)` `revents` on a CAN_RAW socket. Returns `Ok(true)` when
+/// data is ready to read (`POLLIN` set — also alongside `POLLERR`/`POLLHUP` so
+/// queued error frames or data are drained and `recv` handles `n < 0`), and
+/// `Ok(false)` on a plain timeout or wake without `POLLIN`. `POLLNVAL` is always
+/// a fatal socket error; `POLLERR`/`POLLHUP` without `POLLIN` are fatal link /
+/// socket errors (bus-off, interface down): returning `Err` makes pollers exit
+/// with `Err` immediately instead of spinning `poll -> Ok(None)` at 100% CPU
+/// forever and never reaching the outer 5 s backoff / socket reopen loop.
+fn classify_poll_revents(revents: libc::c_short) -> Result<bool, String> {
+    if revents & libc::POLLNVAL != 0 {
+        return Err(format!(
+            "CAN poll: POLLNVAL (invalid socket fd, revents={revents:#x})"
+        ));
+    }
+    if revents & libc::POLLIN != 0 {
+        return Ok(true);
+    }
+    if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        return Err(format!(
+            "CAN poll: socket/link error or hangup without POLLIN (revents={revents:#x})"
+        ));
+    }
+    Ok(false)
+}
+
 impl CanSocket {
     pub(crate) fn open(iface: &str) -> Result<CanSocket, String> {
         let fd = unsafe { libc::socket(AF_CAN, libc::SOCK_RAW, CAN_RAW) };
@@ -86,7 +111,10 @@ impl CanSocket {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             pfd.revents = 0;
             let rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as libc::c_int) };
-            if rc >= 0 {
+            if rc == 0 {
+                return Ok(None);
+            }
+            if rc > 0 {
                 break;
             }
             let e = std::io::Error::last_os_error();
@@ -97,9 +125,9 @@ impl CanSocket {
                 return Ok(None);
             }
         }
-        // Timeout, or a poll wake without readable data: do not call a
-        // non-blocking recv that could fail immediately and spin callers.
-        if pfd.revents & libc::POLLIN == 0 {
+        // Timeout/wake without POLLIN -> Ok(None); POLLERR/POLLHUP without
+        // POLLIN or POLLNVAL -> Err (caller backs off and reopens socket).
+        if !classify_poll_revents(pfd.revents)? {
             return Ok(None);
         }
         let mut buf = [0u8; 16];
@@ -717,6 +745,73 @@ fn listen_loop(iface: &str, telem: &TelemStore) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_revents_classification_distinguishes_data_timeout_and_link_errors() {
+        assert_eq!(classify_poll_revents(0), Ok(false));
+        assert_eq!(classify_poll_revents(libc::POLLIN), Ok(true));
+        assert_eq!(classify_poll_revents(libc::POLLPRI), Ok(false));
+        assert!(classify_poll_revents(libc::POLLERR).is_err());
+        assert!(classify_poll_revents(libc::POLLHUP).is_err());
+        assert!(classify_poll_revents(libc::POLLERR | libc::POLLHUP).is_err());
+        assert!(classify_poll_revents(libc::POLLNVAL).is_err());
+        assert!(classify_poll_revents(libc::POLLNVAL | libc::POLLIN).is_err());
+        assert!(classify_poll_revents(libc::POLLNVAL | libc::POLLERR).is_err());
+        assert_eq!(
+            classify_poll_revents(libc::POLLIN | libc::POLLERR),
+            Ok(true),
+            "queued frames/error frames drained when POLLIN also set"
+        );
+        assert_eq!(
+            classify_poll_revents(libc::POLLIN | libc::POLLHUP),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn can_socket_recv_timeout_data_and_invalid_fd_paths() {
+        // AF_UNIX SOCK_DGRAM socketpair gives real socket fds (so libc::recv
+        // works) without SocketCAN/root: poll timeout blocks for the requested
+        // duration and returns Ok(None), readable datagram returns the frame,
+        // and an invalidated fd yields POLLNVAL Err.
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let sock = CanSocket { fd: fds[0] };
+        let t0 = Instant::now();
+        assert_eq!(sock.recv(Duration::from_millis(30)).unwrap(), None);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(20),
+            "poll must block for timeout, not spin: {:?}",
+            t0.elapsed()
+        );
+
+        let mut pkt = [0u8; 16];
+        pkt[..4].copy_from_slice(&0x93_01_10_00u32.to_le_bytes());
+        pkt[4] = 8;
+        pkt[8..16].copy_from_slice(&[1, 0, 0, 0x02, 0xd0, 0, 0, 0]);
+        let wn = unsafe { libc::write(fds[1], pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+        assert_eq!(wn, 16);
+        let got = sock.recv(Duration::from_millis(100)).unwrap().unwrap();
+        assert_eq!(got.0, 0x93_01_10_00);
+        assert_eq!(got.1, vec![1, 0, 0, 0x02, 0xd0, 0, 0, 0]);
+        drop(sock);
+        unsafe {
+            libc::close(fds[1]);
+        }
+
+        // Invalid fd: poll returns rc>0 with POLLNVAL -> Err, never Ok(None) spin.
+        // ManuallyDrop avoids a second close() on an fd number that could be reused.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0);
+        unsafe {
+            libc::close(fd);
+        }
+        let bad = std::mem::ManuallyDrop::new(CanSocket { fd });
+        assert!(bad.recv(Duration::from_millis(100)).is_err());
+    }
 
     fn hexbytes(s: &str) -> Vec<u8> {
         (0..s.len())

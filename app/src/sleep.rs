@@ -54,6 +54,8 @@ pub(crate) const WATER_REASSERT_MAX_SECS: u64 = 5;
 const POWER_CYCLE_OFF_SECS: u64 = 5;
 const WATER_REASON: &str = "water in the battery cabinet";
 const WATER_PRE_HOLD_REASON: &str = "water hold: wet sensor or cabinet dry status unconfirmed";
+/// Mid-run type-9 silence reason: never claims confirmed water in the cabinet.
+const WATER_SILENCE_REASON: &str = "cabinet water status unconfirmed (CAN type-9 silence)";
 
 fn read_node_fs(p: &Path) -> io::Result<String> {
     std::fs::read_to_string(p)
@@ -489,11 +491,31 @@ impl SleepController {
             // Cancel any pending power-cycle wake — water owns the switches.
             *self.power_cycle_off_at.lock().unwrap() = None;
             *self.awake_since.lock().unwrap() = None;
-            // Monotonic grace: `water_switch_after` is set by `WaterWatch`
-            // (`now_mono + 10 s`, or `now_mono` on restored active alarm).
-            let water_due = water_alarm && st.can.water_switch_after.is_none_or(|t| now >= t);
+            // Monotonic switch-off due instant from `WaterWatch`:
+            //   * confirmed alarm (`water_since != 0`): `water_switch_after`
+            //     (`now_mono + 10 s`, or `now_mono` on restored active alarm;
+            //     None also treated due for an active alarm);
+            //   * pure type-9 silence hold (`water_silence_hold` with no wet
+            //     sensor hold): `Some(deadline)` while silence persists
+            //     (`SILENCE_SWITCH_OFF_SECS` = 60 s continuous unmonitored), and
+            //     None during the 30 s dry clear hysteresis — where `all_off_now`
+            //     still keeps already-off switches off and never wakes them.
+            let silence_due = st.can.water_silence_hold
+                && !water_alarm
+                && !st.can.water_wet_hold
+                && st.can.water_switch_after.is_some_and(|t| now >= t);
+            let water_due =
+                (water_alarm && st.can.water_switch_after.is_none_or(|t| now >= t)) || silence_due;
             let all_off_now = self.all_off(mcu_dir);
             let reassert = Duration::from_secs(Self::water_reassert_secs(sc));
+            let silence_only = st.can.water_silence_hold && !water_alarm && !st.can.water_wet_hold;
+            // Identical to historical strings on every non-silence path; silence
+            // reports its own reason so CAN loss is never labelled wet water.
+            let base_reason = if silence_only {
+                WATER_SILENCE_REASON
+            } else {
+                WATER_REASON
+            };
 
             if !writes {
                 // Read-only: never touch the switches and report honestly.
@@ -506,6 +528,8 @@ impl SleepController {
                         "sleep",
                         if water_alarm {
                             format!("DRY-RUN: would switch inverters off ({WATER_REASON})")
+                        } else if silence_due {
+                            format!("DRY-RUN: would switch inverters off ({WATER_SILENCE_REASON})")
                         } else {
                             format!("DRY-RUN: would hold inverters off ({WATER_PRE_HOLD_REASON})")
                         },
@@ -517,6 +541,8 @@ impl SleepController {
                     s.sleep.sleeping = all_off_now;
                     s.sleep.reason = if water_alarm {
                         format!("{WATER_REASON} (read-only: switches not driven)")
+                    } else if silence_due {
+                        format!("{WATER_SILENCE_REASON} (read-only: switches not driven)")
                     } else {
                         format!("{WATER_PRE_HOLD_REASON} (read-only)")
                     };
@@ -534,9 +560,9 @@ impl SleepController {
             if water_due || all_off_now {
                 // Switch-off due: drive off now if any switch is not verified 0
                 // or re-assert interval elapsed. Also when `all_off_now` before
-                // `water_due` (already off during grace/pre-alarm): keep off.
-                // Units without MCU switch nodes (Power Store/BST) skip switch
-                // writes entirely and use the family 0 W setpoint stop instead.
+                // `water_due` (already off during grace/pre-alarm/dry hysteresis):
+                // keep off. Units without MCU switch nodes (Power Store/BST) skip
+                // switch writes entirely and use family 0 W setpoint stop instead.
                 let has_nodes = !Self::nodes(mcu_dir).is_empty();
                 let due_reassert =
                     now.saturating_duration_since(*self.last_write.lock().unwrap()) >= reassert;
@@ -555,10 +581,11 @@ impl SleepController {
                     }
                 }
                 let reason_txt = if after_off {
-                    WATER_REASON.to_string()
+                    base_reason.to_string()
                 } else {
-                    format!("{WATER_REASON} (switch-off unconfirmed — retrying)")
+                    format!("{base_reason} (switch-off unconfirmed — retrying)")
                 };
+                let silence_txt = silence_only;
                 self.telem.update_no_ts(|s| {
                     s.sleep.enabled = sc.enabled;
                     s.sleep.sleeping = after_off;
@@ -568,7 +595,11 @@ impl SleepController {
                     s.sleep.reason = reason_txt;
                     s.can.water_switches_off = after_off;
                     s.can.water_status = if after_off {
-                        "inverters switched off (all switch nodes read back 0)".into()
+                        if silence_txt {
+                            "CAN water status unconfirmed (silence): inverters switched off (all switch nodes read back 0)".into()
+                        } else {
+                            "inverters switched off (all switch nodes read back 0)".into()
+                        }
                     } else if !has_nodes {
                         "no MCU inverter switch nodes on this unit — family 0 W setpoint stop only (not power isolation)".into()
                     } else {
@@ -583,7 +614,7 @@ impl SleepController {
                         self.telem.add_event(
                             "info",
                             "sleep",
-                            format!("inverters off ({WATER_REASON})"),
+                            format!("inverters off ({base_reason})"),
                         );
                     }
                 } else {
@@ -598,7 +629,7 @@ impl SleepController {
                                     "sleep",
                                     format!(
                                         "water switch-off NOT confirmed: inverters do not all read 0 \
-                                         ({WATER_REASON}); holding 0 W setpoint and retrying switches"
+                                         ({base_reason}); holding 0 W setpoint and retrying switches"
                                     ),
                                 );
                             } else {
@@ -606,7 +637,7 @@ impl SleepController {
                                     "warn",
                                     "sleep",
                                     format!(
-                                        "water stop without MCU inverter switch nodes: holding family 0 W setpoint only ({WATER_REASON}) — not power isolation"
+                                        "water stop without MCU inverter switch nodes: holding family 0 W setpoint only ({base_reason}) — not power isolation"
                                     ),
                                 );
                             }
@@ -617,9 +648,9 @@ impl SleepController {
                 return;
             }
 
-            // Pre-switch-off grace (10 s) or pre-alarm wet / startup hold with
-            // switches currently ON: never drive ON, and report switches ON
-            // honestly (sleep.sleeping = false, water_switches_off = false).
+            // Pre-switch-off grace (10 s alarm / 60 s silence) or pre-alarm wet /
+            // startup hold with switches currently ON: never drive ON, and report
+            // switches ON honestly (sleep.sleeping = false, water_switches_off = false).
             *self.sleeping.lock().unwrap() = false;
             *self.water_off_logged.lock().unwrap() = false;
             self.telem.update_no_ts(|s| {
@@ -627,12 +658,22 @@ impl SleepController {
                 s.sleep.sleeping = false;
                 s.sleep.reason = if water_alarm {
                     format!("{WATER_REASON} (0 W grace — switch-off due after {WATER_OFF_DELAY_SECS} s)")
+                } else if st.can.water_silence_hold && !st.can.water_wet_hold {
+                    format!(
+                        "{WATER_SILENCE_REASON} (0 W grace — switch-off due after {} s continuous silence)",
+                        crate::can_poll::SILENCE_SWITCH_OFF_SECS
+                    )
                 } else {
                     WATER_PRE_HOLD_REASON.to_string()
                 };
                 s.can.water_switches_off = false;
                 s.can.water_status = if water_alarm {
                     format!("0 W stop enforced; switch-off after {WATER_OFF_DELAY_SECS} s grace")
+                } else if st.can.water_silence_hold && !st.can.water_wet_hold {
+                    format!(
+                        "0 W stop enforced; switches not woken; switch-off after {} s continuous CAN silence",
+                        crate::can_poll::SILENCE_SWITCH_OFF_SECS
+                    )
                 } else {
                     "water hold: switches not woken; enforcing 0 W until cabinets confirmed dry".into()
                 };

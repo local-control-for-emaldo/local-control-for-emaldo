@@ -307,10 +307,22 @@ pub struct CanState {
     #[serde(default)]
     pub water_wet_hold: bool,
     /// Fail-closed startup hold: cabinet water status on a `can_poll` unit has
-    /// not yet been confirmed fresh-dry from every expected cabinet. Blocks
-    /// waking switches that are off and blocks non-zero setpoints.
+    /// not yet been confirmed fresh-dry from every non-absent expected cabinet
+    /// after initial discovery converged (also re-engaged on CAN link loss /
+    /// socket reopen). Blocks waking switches that are off and blocks non-zero
+    /// setpoints (`can_poll::WaterWatch`).
     #[serde(default)]
     pub water_startup_hold: bool,
+    /// Mid-run cabinet silence / unmonitored hold: after startup released, at
+    /// least one non-absent expected cabinet lacks a fresh type-9 answer (never
+    /// answered or older than `CABINET_FRESH`). Included in `water_hold()` so
+    /// policy holds verified 0 W, Controller refuses non-zero setpoints, EV
+    /// stops/blocks and sleep never wakes switches, WITHOUT setting `water_since`
+    /// (CAN silence is not reported as confirmed water). Clears after 30 s
+    /// continuous all-fresh-dry, or immediately when `allow_absent_cabinets`
+    /// covers the silent cabinet(s) (`can_poll::WaterWatch`).
+    #[serde(default)]
+    pub water_silence_hold: bool,
     /// Physical inverter switch-off during water, verified by reading back
     /// every `inverter_*` node as `0` (maintained by `SleepController`). False
     /// while switch-off is pending, unconfirmed, read-only with switches on,
@@ -322,9 +334,11 @@ pub struct CanState {
     /// no MCU switch nodes). Shown on the web page and published to HA.
     #[serde(default)]
     pub water_status: String,
-    /// Monotonic instant when the post-alarm switch-off grace (10 s) expires.
+    /// Monotonic instant when switch-off becomes due: post-alarm 10 s grace for
+    /// a confirmed alarm, or `SILENCE_SWITCH_OFF_SECS` from the start of the
+    /// current continuous pure-silence stretch for `water_silence_hold`.
     /// Never wall-clock: NTP/RTC jumps cannot skip or restart the delay.
-    /// None when no alarm is active (or not set by `WaterWatch`).
+    /// None when no switch-off timer is active (or during silence dry hysteresis).
     #[serde(skip)]
     pub water_switch_after: Option<std::time::Instant>,
     /// Set once startup water boot state was initialised (`can_poll::init_water_boot`).
@@ -365,11 +379,27 @@ impl CanState {
     }
 
     /// Any water-leak interlock currently active: confirmed water alarm,
-    /// pre-alarm wet hold, or fail-closed startup water-status hold.
-    /// Single predicate shared by policy, Controller gates, sleep switch
-    /// control, EV charger control, MCU poller and software-update guard.
+    /// pre-alarm wet hold, fail-closed startup hold, or mid-run type-9 silence
+    /// hold. Single predicate shared by policy, Controller gates, sleep switch
+    /// control, EV charger control, MCU poller, pack control inhibition and
+    /// `bank_ready`. Software updates use `water_update_block` instead.
     pub fn water_hold(&self) -> bool {
-        self.water_since != 0 || self.water_wet_hold || self.water_startup_hold
+        self.water_since != 0
+            || self.water_wet_hold
+            || self.water_startup_hold
+            || self.water_silence_hold
+    }
+
+    /// Blocks web/software binary updates and restarts: confirmed water alarm
+    /// or active wet hold (`water_since != 0 || water_wet_hold`), where stopping
+    /// the driver would leave wet-cabinet switches unheld for MCU auto-wake.
+    /// Fail-closed startup-only and CAN-silence-only holds deliberately do NOT
+    /// block updates: restarting `lce-driver` re-runs `init_water_boot` before
+    /// policy/sleep and `WaterWatch` re-engages the hold, so installing a fix
+    /// binary for an offline cabinet cannot energize anything or wedge updates
+    /// behind a permanently absent cabinet.
+    pub fn water_update_block(&self) -> bool {
+        self.water_since != 0 || self.water_wet_hold
     }
 }
 

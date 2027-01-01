@@ -92,7 +92,9 @@ pub struct Updater {
     /// Optional telemetry link for the cabinet water interlock: software
     /// updates stop and restart the driver, and while the driver is stopped
     /// nothing holds inverter switches off (the MCU auto-wakes them in
-    /// 15–20 s). Updates are therefore refused during any water hold.
+    /// 15–20 s). Updates are refused during a confirmed water alarm or active
+    /// wet hold (`CanState::water_update_block`), not fail-closed startup-only
+    /// or CAN-silence-only holds.
     water_telem: std::sync::OnceLock<std::sync::Arc<crate::telemetry::Store>>,
 }
 
@@ -110,23 +112,27 @@ impl Updater {
         }
     }
 
-    /// Attach live telemetry so `install` can refuse during water holds.
+    /// Attach live telemetry so `install` can refuse during wet/alarm holds.
     pub fn set_telem(&self, telem: std::sync::Arc<crate::telemetry::Store>) {
         let _ = self.water_telem.set(telem);
     }
 
-    /// Refuse software update install/restart while a water hold is active.
+    /// Refuse software update install/restart while a confirmed water alarm or
+    /// wet hold is active. Startup-only / CAN-silence-only fail-closed holds do
+    /// not block updates: restarting runs `init_water_boot` synchronously before
+    /// policy/sleep and re-engages the hold, so an offline cabinet cannot trap
+    /// the unit on an old binary forever.
     fn check_water_allowed(&self) -> Result<(), String> {
         if let Some(telem) = self.water_telem.get() {
             let can = telem.current().can;
-            if can.water_hold() {
+            if can.water_update_block() {
                 let kind = if can.water_since != 0 {
                     "active water-leak alarm"
                 } else {
-                    "cabinet water protection hold (wet sensor or unconfirmed dry status)"
+                    "cabinet wet-sensor hold"
                 };
                 return Err(format!(
-                    "software update deferred: {kind} — restarting the driver would leave switches unheld and the MCU auto-wakes them in 15–20 s; retry once the water alarm has fully cleared"
+                    "software update deferred: {kind} — restarting the driver would leave switches unheld and the MCU auto-wakes them in 15–20 s; retry once the water alarm/wet hold has fully cleared"
                 ));
             }
         }
@@ -376,20 +382,69 @@ cp "$3" "$4.restore" && mv "$4.restore" "$4" && systemctl restart "$5""#;
     }
 
     /// Report this version healthy once it has run for a while with live
-    /// telemetry. Without this the rollback timer restores the old program.
+    /// telemetry. Without this the rollback timer restores the old program —
+    /// EXCEPT when active water protection or configured CAN water monitoring
+    /// explains a stale `updated_at` (`update_no_ts` water updates never date
+    /// BAK samples). Rolling back to a pre-water binary mid-event would remove
+    /// the interlock holding the bank safe, so the healthy marker is written
+    /// for those water-protected cases (process crash before 60 s still never
+    /// writes it and still rolls back).
     pub fn report_healthy_later(&self, telem: std::sync::Arc<crate::telemetry::Store>) {
         let path = self.dir.join(HEALTHY_FILE);
+        let dir = self.dir.clone();
         let version = self.status.lock().unwrap().current.clone();
         std::thread::spawn(move || {
             std::thread::sleep(HEALTHY_AFTER);
-            let age = crate::telemetry::now_unix().saturating_sub(telem.current().updated_at);
-            if age > HEALTHY_AFTER.as_secs() / 2 {
+            let st = telem.current();
+            let age = crate::telemetry::now_unix().saturating_sub(st.updated_at);
+            let fresh = age <= HEALTHY_AFTER.as_secs() / 2;
+            let can_water = can_water_monitoring_from_file(&dir);
+            if should_rollback_binary(fresh, st.can.water_hold(), can_water) {
                 telem.add_event("warn", "update", "no live telemetry; not reporting healthy");
-            } else if let Err(e) = write_file(&path, version.as_bytes(), 0o600) {
-                telem.add_event("warn", "update", format!("cannot report healthy: {e}"));
+            } else {
+                if !fresh {
+                    telem.add_event(
+                        "info",
+                        "update",
+                        "water protection / CAN water monitoring active despite non-BAK timestamp age; reporting binary healthy (no rollback into water)",
+                    );
+                }
+                if let Err(e) = write_file(&path, version.as_bytes(), 0o600) {
+                    telem.add_event("warn", "update", format!("cannot report healthy: {e}"));
+                }
             }
         });
     }
+}
+
+/// Pure rollback health decision: the 360 s systemd timer restores the previous
+/// binary iff `update-healthy` is missing/mismatched when it fires. Withholding
+/// the healthy marker (`should_rollback_binary == true`) is reserved for a
+/// binary that stayed alive 60 s without live telemetry and is NOT protected by
+/// water holds / CAN water monitoring. Never withhold it during an active water
+/// hold or when CAN water monitoring is configured.
+fn should_rollback_binary(
+    telemetry_fresh: bool,
+    water_hold: bool,
+    can_water_monitoring: bool,
+) -> bool {
+    !telemetry_fresh && !water_hold && !can_water_monitoring
+}
+
+/// `hardware.can_poll && policy.water.enabled` from `config.json` (defaults
+/// preserved via serde `#[serde(default)]`), without side effects on the live
+/// `ConfigStore`. Missing/unreadable config returns false; active `water_hold()`
+/// is checked separately from telemetry.
+fn can_water_monitoring_from_file(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Some(table) = crate::config::shared::driver_table(&text) else {
+        return false;
+    };
+    serde_json::from_value::<crate::config::Config>(table)
+        .map(|c| c.hardware.can_poll && c.policy.water.enabled)
+        .unwrap_or(false)
 }
 
 fn token_is_plausible(token: &str) -> bool {
@@ -928,19 +983,21 @@ mod tests {
         // No water hold: guard passes (install would fail later on service check, not water).
         assert!(updater.check_water_allowed().is_ok());
 
-        // All three hold layers defer updates; `install` returns the water error
-        // immediately without network downloads or service checks.
-        for kind in 0..3 {
+        // Confirmed water alarm and wet hold defer updates; `install` returns
+        // the water error immediately without network or service checks.
+        for kind in 0..2 {
             telem.update_can(|c| {
                 c.water_since = 0;
                 c.water_wet_hold = false;
                 c.water_startup_hold = false;
+                c.water_silence_hold = false;
             });
             telem.update_can(|c| match kind {
                 0 => c.water_since = crate::telemetry::now_unix(),
-                1 => c.water_wet_hold = true,
-                _ => c.water_startup_hold = true,
+                _ => c.water_wet_hold = true,
             });
+            assert!(telem.current().can.water_hold());
+            assert!(telem.current().can.water_update_block());
             assert!(
                 updater.check_water_allowed().is_err(),
                 "guard blocks kind {kind}"
@@ -955,13 +1012,85 @@ mod tests {
             );
         }
 
+        // Fail-closed startup-only and CAN-silence-only holds keep full
+        // `water_hold()` (policy/Controller/sleep/EV still held) but do NOT
+        // permanently trap software updates behind an offline cabinet.
+        for kind in 0..2 {
+            telem.update_can(|c| {
+                c.water_since = 0;
+                c.water_wet_hold = false;
+                c.water_startup_hold = false;
+                c.water_silence_hold = false;
+            });
+            telem.update_can(|c| match kind {
+                0 => c.water_startup_hold = true,
+                _ => c.water_silence_hold = true,
+            });
+            let can = telem.current().can;
+            assert!(can.water_hold(), "safety hold still active");
+            assert!(!can.water_update_block(), "not an update block");
+            assert!(updater.check_water_allowed().is_ok());
+            let t0 = std::time::Instant::now();
+            let err = updater.install("v99.99.99").unwrap_err();
+            assert!(
+                !err.contains("deferred") && !err.contains("water"),
+                "must pass water guard and fail on service/install target instead: {err}"
+            );
+            assert!(t0.elapsed() < Duration::from_millis(500));
+        }
+
         // Cleared alarm releases guard.
         telem.update_can(|c| {
             c.water_since = 0;
             c.water_wet_hold = false;
             c.water_startup_hold = false;
+            c.water_silence_hold = false;
         });
         assert!(updater.check_water_allowed().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_never_triggers_from_water_hold_or_can_water_monitoring_stale_ts() {
+        // Pure rollback decision: stale telemetry only rolls back when neither
+        // a water hold nor CAN water monitoring explains non-BAK updates.
+        assert!(!should_rollback_binary(true, false, false));
+        assert!(should_rollback_binary(false, false, false));
+        assert!(!should_rollback_binary(false, true, false));
+        assert!(!should_rollback_binary(false, false, true));
+        assert!(!should_rollback_binary(false, true, true));
+        assert!(!should_rollback_binary(true, true, true));
+
+        // Config-file predicate: hardware.can_poll && policy.water.enabled.
+        let dir =
+            std::env::temp_dir().join(format!("emaldo-update-watermon-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(!can_water_monitoring_from_file(&dir)); // no file yet
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver":{"hardware":{"can_poll":true},"policy":{"water":{"enabled":true}}}}"#,
+        )
+        .unwrap();
+        assert!(can_water_monitoring_from_file(&dir));
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver":{"hardware":{"can_poll":true},"policy":{"water":{"enabled":false}}}}"#,
+        )
+        .unwrap();
+        assert!(!can_water_monitoring_from_file(&dir));
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver":{"hardware":{"can_poll":false},"policy":{"water":{"enabled":true}}}}"#,
+        )
+        .unwrap();
+        assert!(!can_water_monitoring_from_file(&dir));
+        // Partial config (only can_poll set) keeps water.enabled default true.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"driver":{"hardware":{"can_poll":true}}}"#,
+        )
+        .unwrap();
+        assert!(can_water_monitoring_from_file(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

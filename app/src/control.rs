@@ -13,7 +13,8 @@
 //   4. control.writes_enabled: when false (the default) the write is
 //      validated and journaled as WOULD-WRITE but never touches the bus
 //   5. before the first real write: snapshot all writable registers to
-//      prerollback.json
+//      prerollback.json (exempt: all-zero family setpoint stop writes, which
+//      must never be blocked by a missing/unwritable snapshot)
 //   6. write + read-back verify; mismatch = alarm + safe-state event
 //
 // Everything lands in the write journal (writes.log, JSON lines, rotated
@@ -124,7 +125,8 @@ pub struct WriteRequest {
     /// planner rate limits, and uses the cached setpoint-block template to
     /// skip the pre-write FC03 read between periodic full verifications.
     /// Gates 1/2 (table + bounds), Gate 4 (`writes_enabled`), Gate 5
-    /// (snapshot), startup-zero and the dead-man still apply in full.
+    /// (snapshot; all-zero family setpoint stops exempt), startup-zero and the
+    /// dead-man still apply in full.
     pub fast: bool,
     /// Bypass the `skip_noop_writes` cache hit so the request always goes
     /// onto the RS485 wire (used by the bus-latency benchmark to measure
@@ -230,6 +232,10 @@ pub struct Controller {
     /// write journal still records every refused request, but an external
     /// caller retrying in a loop must not flood the event ring / OTLP / stderr.
     last_water_reject_log: Mutex<Option<(Instant, String)>>,
+    /// Rate-limiter for failed all-zero setpoint `error` events during water
+    /// hold: `(when, last rec.result)`. Only event emission is throttled; every
+    /// attempt still runs, journals and updates `rec.result`/`last_result`.
+    last_zero_error_log: Mutex<Option<(Instant, String)>>,
 }
 
 /// The setpoint register per inverter family: HiSolar `0x0FD8` (signed
@@ -242,6 +248,21 @@ fn setpoint_reg_fam(fam: &str) -> u16 {
     } else {
         crate::regs::hs_control::MAX_POWER
     }
+}
+
+/// True when a request is a genuine all-phase 0 W stop of THIS family's
+/// setpoint register: family setpoint register, effective post-hard-limit
+/// `value == 0`, and no non-zero phase offsets (offsets fan out to non-zero
+/// per-phase watts, so a 0 base with offsets is NOT an all-zero stop).
+fn is_all_zero_setpoint(
+    register: u16,
+    value: i32,
+    phase_offsets: Option<[i32; 3]>,
+    fam: &str,
+) -> bool {
+    register == setpoint_reg_fam(fam)
+        && value == 0
+        && phase_offsets.is_none_or(|o| o.iter().all(|&x| x == 0))
 }
 
 impl Controller {
@@ -329,6 +350,7 @@ impl Controller {
             last_full_verify: Mutex::new(None),
             last_stop_zero_log: Mutex::new(None),
             last_water_reject_log: Mutex::new(None),
+            last_zero_error_log: Mutex::new(None),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
@@ -527,6 +549,24 @@ impl Controller {
             fast: true,
             force_bus: true,
         });
+    }
+
+    /// Emit a write `error` event, throttled to once per 10 s for an identical
+    /// `result_key` when `throttle` (failed all-zero stop during water hold).
+    /// Never alters the returned record or `last_result`.
+    fn write_error_event(&self, result_key: &str, msg: String, throttle: bool) {
+        if throttle {
+            let mut last = self.last_zero_error_log.lock().unwrap();
+            let due = last
+                .as_ref()
+                .map(|(t, prev)| prev != result_key || t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if !due {
+                return;
+            }
+            *last = Some((Instant::now(), result_key.to_string()));
+        }
+        self.telem.add_event("error", "control", msg);
     }
 
     /// `request_system` with a per-phase split: `offsets` is added to the
@@ -817,7 +857,8 @@ impl Controller {
         // consume the caller's rate budget. Runs before Gate 4 so refusals
         // are reported as refusals (never "would-write") and never touch the bus.
         let can = self.telem.current().can;
-        if can.water_hold() {
+        let water_hold = can.water_hold();
+        if water_hold {
             let set_reg = setpoint_reg_fam(&fam);
             let alarm = can.water_since != 0;
             let nonzero_offsets = req.phase_offsets.is_some_and(|o| o.iter().any(|&x| x != 0));
@@ -923,8 +964,13 @@ impl Controller {
             );
             return rec;
         }
-        // Gate 5: snapshot before the first real write.
-        if req.source != "rollback" {
+        // Gate 5: snapshot before the first real write. An all-zero family
+        // setpoint stop (`0x0FD8`/`0xFE1D` = 0 with zero offsets) is ALWAYS
+        // exempt: on Power Store/BST 0xFE1D=0 is the sole stop layer, so a
+        // missing/unwritable `prerollback.json` (ENOSPC, read-only dir, failed
+        // snapshot FC03) must never prevent 0 W reaching the bus.
+        let all_zero_setpoint = is_all_zero_setpoint(req.register, value, req.phase_offsets, &fam);
+        if req.source != "rollback" && !all_zero_setpoint {
             if let Err(e) = self.ensure_snapshot() {
                 rec.result = format!("error: snapshot failed: {e}");
                 self.telem.add_event(
@@ -1044,13 +1090,13 @@ impl Controller {
                 );
             } else {
                 rec.result = format!("error: all inverters failed: {fails:?}");
-                self.telem.add_event(
-                    "error",
-                    "control",
+                self.write_error_event(
+                    &rec.result,
                     format!(
                         "write {}={} failed on all inverters: {fails:?}",
                         spec.name, req.value
                     ),
+                    all_zero_setpoint && water_hold,
                 );
             }
             return rec;
@@ -1180,13 +1226,13 @@ impl Controller {
                 );
             } else {
                 rec.result = format!("error: all inverters failed: {fails:?}");
-                self.telem.add_event(
-                    "error",
-                    "control",
+                self.write_error_event(
+                    &rec.result,
                     format!(
                         "write {}={} failed on all inverters: {fails:?}",
                         spec.name, req.value
                     ),
+                    all_zero_setpoint && water_hold,
                 );
             }
             return rec;
@@ -1258,13 +1304,13 @@ impl Controller {
             }
             Err(e) => {
                 rec.result = format!("error: {e}");
-                self.telem.add_event(
-                    "error",
-                    "control",
+                self.write_error_event(
+                    &rec.result,
                     format!(
                         "write {}={} ({}, {}) failed verification: {e}",
                         spec.name, req.value, req.source, req.reason
                     ),
+                    all_zero_setpoint && water_hold,
                 );
             }
         }
@@ -2789,5 +2835,369 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_zero_setpoint_predicate_matrix() {
+        for (fam, set_reg) in [
+            ("hisolar", crate::regs::hs_control::MAX_POWER),
+            ("bst", crate::regs::bst_control::MAX_POWER),
+        ] {
+            assert!(is_all_zero_setpoint(set_reg, 0, None, fam));
+            assert!(is_all_zero_setpoint(set_reg, 0, Some([0, 0, 0]), fam));
+            assert!(!is_all_zero_setpoint(set_reg, 1, None, fam));
+            assert!(!is_all_zero_setpoint(set_reg, -50, None, fam));
+            assert!(!is_all_zero_setpoint(
+                set_reg,
+                0,
+                Some([100, -50, -50]),
+                fam
+            ));
+            assert!(!is_all_zero_setpoint(set_reg, 0, Some([1, 0, -1]), fam));
+            // Other writable register or other family's setpoint register.
+            let other_reg = if fam == "bst" { 0x0FD8 } else { 0x0FD9 };
+            assert!(!is_all_zero_setpoint(other_reg, 0, None, fam));
+            assert!(!is_all_zero_setpoint(0x0FD3, 0, None, fam));
+        }
+    }
+
+    type B1WriteList = Arc<Mutex<Vec<(usize, u16, Vec<u16>)>>>;
+
+    struct B1Fixture {
+        ctrl: Arc<Controller>,
+        telem: Arc<TelemStore>,
+        dir: PathBuf,
+        state_dir: PathBuf,
+        maps: Vec<Arc<Mutex<HashMap<u16, u16>>>>,
+        writes: B1WriteList,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+        bst: bool,
+    }
+
+    impl B1Fixture {
+        fn new(tag: &str, family: &str, drop_writes: bool, initial_w: i32) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let dir = std::env::temp_dir()
+                .join(format!("emaldo-b1-{tag}-{family}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // `state_dir` lives under a REGULAR FILE: `prerollback.json` does
+            // not exist and `std::fs::write` fails immediately with ENOTDIR
+            // even as root, while the Modbus bus stays connected for 0 W.
+            let blocker = dir.join("not-a-dir");
+            std::fs::write(&blocker, b"file").unwrap();
+            let state_dir = blocker.join("state");
+
+            let bus = Bus::new();
+            let maps: Vec<Arc<Mutex<HashMap<u16, u16>>>> = (0..3)
+                .map(|_| Arc::new(Mutex::new(HashMap::new())))
+                .collect();
+            let writes: B1WriteList = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let drop_w = Arc::new(AtomicBool::new(drop_writes));
+            let bst = family == "bst";
+            let init_raw = if bst {
+                crate::regs::bst_encode_setpoint(initial_w).unwrap()
+            } else {
+                (initial_w as i64 & 0xFFFF) as u16
+            };
+            let mut handles = Vec::new();
+            for (i, map) in maps.iter().enumerate() {
+                {
+                    let mut m = map.lock().unwrap();
+                    if bst {
+                        m.insert(crate::regs::bst_control::MAX_POWER, init_raw);
+                        m.insert(0xFE1C, 0x1234);
+                    } else {
+                        m.insert(0x0FD8, init_raw);
+                        m.insert(0x0FDD, init_raw);
+                        m.insert(0x0FD9, 0);
+                        m.insert(0x0FDA, 560);
+                        m.insert(0x0FDC, 0);
+                    }
+                }
+                let (master, slave_path) = crate::ptytest::open_pty();
+                bus.attach_more(crate::serial::SerialPort::open(&slave_path, 9600).unwrap());
+                let (map_s, writes_s, stop_s, drop_s) =
+                    (map.clone(), writes.clone(), stop.clone(), drop_w.clone());
+                handles.push(std::thread::spawn(move || {
+                    let mut m = master;
+                    while let Some(req) = read_rtu_frame(&mut m, &stop_s) {
+                        let addr = u16::from_be_bytes([req[2], req[3]]);
+                        match req[1] {
+                            crate::modbus::FC_READ_HOLDING => {
+                                let n = u16::from_be_bytes([req[4], req[5]]) as usize;
+                                let g = map_s.lock().unwrap();
+                                let mut data = Vec::with_capacity(n * 2);
+                                for k in 0..n {
+                                    let w =
+                                        g.get(&(addr.wrapping_add(k as u16))).copied().unwrap_or(0);
+                                    data.extend_from_slice(&w.to_be_bytes());
+                                }
+                                drop(g);
+                                let mut r = vec![req[0], 3, data.len() as u8];
+                                r.extend_from_slice(&data);
+                                reply_rtu(&mut m, r);
+                            }
+                            crate::modbus::FC_WRITE_SINGLE => {
+                                let val = u16::from_be_bytes([req[4], req[5]]);
+                                writes_s.lock().unwrap().push((i, addr, vec![val]));
+                                if drop_s.load(Ordering::SeqCst) {
+                                    reply_rtu(&mut m, vec![req[0], req[1] | 0x80, 0x02]);
+                                } else {
+                                    map_s.lock().unwrap().insert(addr, val);
+                                    reply_rtu(&mut m, req[..6].to_vec());
+                                }
+                            }
+                            crate::modbus::FC_WRITE_MULTIPLE => {
+                                let bc = req[6] as usize;
+                                let mut vals = Vec::new();
+                                for j in 0..(bc / 2) {
+                                    vals.push(u16::from_be_bytes([req[7 + 2 * j], req[8 + 2 * j]]));
+                                }
+                                writes_s.lock().unwrap().push((i, addr, vals.clone()));
+                                if drop_s.load(Ordering::SeqCst) {
+                                    reply_rtu(&mut m, vec![req[0], req[1] | 0x80, 0x02]);
+                                } else {
+                                    let mut map = map_s.lock().unwrap();
+                                    for (j, v) in vals.iter().enumerate() {
+                                        map.insert(addr.wrapping_add(j as u16), *v);
+                                    }
+                                    drop(map);
+                                    reply_rtu(&mut m, req[..6].to_vec());
+                                }
+                            }
+                            other => panic!("unexpected fc {other}"),
+                        }
+                    }
+                }));
+            }
+
+            std::fs::write(dir.join("config.json"), b"{}").unwrap();
+            let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
+            let mut c = cfg.get();
+            c.hardware.inverter_family = family.into();
+            c.hardware.inverter_slave_id = if bst { 0xFF } else { 1 };
+            c.hardware.inverter_ports = bus.port_paths();
+            c.control.writes_enabled = true;
+            c.control.min_write_interval_ms = 0;
+            c.control.max_writes_per_minute = 100_000;
+            c.control.inverter_timeout_ms = 400;
+            c.control.skip_noop_writes = false;
+            c.control.deadman_secs = 10;
+            cfg.set_runtime(c);
+
+            let telem = TelemStore::new();
+            telem.update(|st| {
+                st.inverter_family = family.into();
+                st.battery.modules = 3;
+                st.battery.soc_percent = 50.0;
+                st.updated_at = crate::telemetry::now_unix();
+            });
+            let ctrl = Controller::new(cfg, telem.clone(), bus, state_dir.clone());
+            Self {
+                ctrl,
+                telem,
+                dir,
+                state_dir,
+                maps,
+                writes,
+                stop,
+                handles,
+                bst,
+            }
+        }
+
+        fn decoded_setpoint(&self) -> Vec<i32> {
+            let reg = setpoint_reg_fam(if self.bst { "bst" } else { "hisolar" });
+            self.maps
+                .iter()
+                .map(|m| {
+                    let raw = m.lock().unwrap().get(&reg).copied().unwrap_or(0);
+                    if self.bst {
+                        crate::regs::bst_decode_setpoint(raw)
+                    } else {
+                        raw as i16 as i32
+                    }
+                })
+                .collect()
+        }
+
+        fn latch_nonzero(&self, watts: i32) {
+            let reg = setpoint_reg_fam(if self.bst { "bst" } else { "hisolar" });
+            let raw = if self.bst {
+                crate::regs::bst_encode_setpoint(watts).unwrap()
+            } else {
+                (watts as i64 & 0xFFFF) as u16
+            };
+            for m in &self.maps {
+                let mut m = m.lock().unwrap();
+                m.insert(reg, raw);
+                if !self.bst {
+                    m.insert(0x0FDD, raw);
+                }
+            }
+            self.ctrl.status.lock().unwrap().verified.insert(reg, watts);
+        }
+
+        fn req(&self, value: i32, source: &str, offsets: Option<[i32; 3]>) -> WriteRequest {
+            WriteRequest {
+                register: setpoint_reg_fam(if self.bst { "bst" } else { "hisolar" }),
+                value,
+                source: source.into(),
+                reason: "B1 snapshot failure regression".into(),
+                system_watts: true,
+                phase_offsets: offsets,
+                fast: false,
+                force_bus: true,
+            }
+        }
+
+        fn wait_writes(&self, target: u64) {
+            let t0 = Instant::now();
+            while self.ctrl.status().write_count < target {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "timed out waiting for write_count {target}: {}",
+                    self.ctrl.status().last_result
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for B1Fixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn zero_setpoint_stop_writes_bypass_failed_snapshot_on_hisolar_and_bst() {
+        for family in ["hisolar", "bst"] {
+            let f = B1Fixture::new("stop", family, false, 1200);
+            let set_reg = setpoint_reg_fam(family);
+            assert!(!f.state_dir.join("prerollback.json").exists());
+            assert_eq!(f.decoded_setpoint(), vec![1200, 1200, 1200]);
+
+            // 1. SAFETY_SOURCE 0 W during water hold with snapshot write failing.
+            f.telem.update_can(|c| c.water_wet_hold = true);
+            f.ctrl
+                .request_system(set_reg, 0, SAFETY_SOURCE, "water safety stop");
+            f.wait_writes(1);
+            let st = f.ctrl.status();
+            assert!(
+                st.last_result.contains("max_power=0 -> written+verified"),
+                "{family}: {} (must not be blocked by snapshot)",
+                st.last_result
+            );
+            assert_eq!(f.decoded_setpoint(), vec![0, 0, 0]);
+            assert!(!f.state_dir.join("prerollback.json").exists());
+            assert!(!f.writes.lock().unwrap().is_empty(), "reached Modbus wire");
+
+            // 2. Real deadman_step enqueueing 0 W also bypasses failed snapshot.
+            f.latch_nonzero(900);
+            assert_eq!(f.decoded_setpoint(), vec![900, 900, 900]);
+            f.ctrl.backdate_heartbeat_for_test(120); // deadman_secs = 10
+            let before = f.ctrl.status().write_count;
+            f.ctrl.deadman_step(&mut None);
+            f.wait_writes(before + 1);
+            assert!(
+                f.ctrl
+                    .status()
+                    .last_result
+                    .contains("max_power=0 -> written+verified"),
+                "{family} deadman: {}",
+                f.ctrl.status().last_result
+            );
+            assert_eq!(f.decoded_setpoint(), vec![0, 0, 0]);
+
+            // 3. Nonzero setpoint with snapshot failure still refused by Gate 5.
+            f.telem.update_can(|c| c.water_wet_hold = false);
+            let wlen = f.writes.lock().unwrap().len();
+            let r = f.ctrl.process(&f.req(500, "policy", None));
+            assert!(
+                r.result.starts_with("error: snapshot failed:"),
+                "{family} nonzero must fail Gate 5: {}",
+                r.result
+            );
+            assert_eq!(f.writes.lock().unwrap().len(), wlen, "no bus write");
+
+            // 4. value == 0 with NONZERO phase_offsets is NOT exempt: Gate 5
+            //    still blocks it when snapshot fails (and no bus write happens).
+            let r = f
+                .ctrl
+                .process(&f.req(0, SAFETY_SOURCE, Some([120, -60, -60])));
+            assert!(
+                r.result.starts_with("error: snapshot failed:"),
+                "{family} nonzero-offset 0 must not be Gate 5 exempt: {}",
+                r.result
+            );
+            assert_eq!(f.writes.lock().unwrap().len(), wlen);
+
+            // Zero offsets ARE an all-zero stop -> exempt and verified on wire.
+            let r = f.ctrl.process(&f.req(0, SAFETY_SOURCE, Some([0, 0, 0])));
+            assert_eq!(r.result, "written+verified", "{family}: {}", r.result);
+            assert_eq!(f.decoded_setpoint(), vec![0, 0, 0]);
+
+            // During water_hold, nonzero phase_offsets are ALSO refused at the
+            // water gate before Gate 5 or bus writes.
+            f.telem.update_can(|c| c.water_wet_hold = true);
+            let wlen = f.writes.lock().unwrap().len();
+            let r = f
+                .ctrl
+                .process(&f.req(0, SAFETY_SOURCE, Some([100, 0, -100])));
+            assert!(
+                r.result.starts_with("rejected:"),
+                "water gate: {}",
+                r.result
+            );
+            assert_eq!(f.writes.lock().unwrap().len(), wlen);
+        }
+    }
+
+    #[test]
+    fn water_hold_zero_write_failures_throttle_events_not_results() {
+        for family in ["hisolar", "bst"] {
+            let f = B1Fixture::new("throttle", family, true, 700);
+            // drop_writes=true: FC16/FC06 answered with Modbus exception 2, so
+            // every write fails fast and deterministically with identical text.
+            f.telem.update_can(|c| c.water_wet_hold = true);
+            let req = f.req(0, SAFETY_SOURCE, None);
+            let first = f.ctrl.process(&req);
+            assert!(first.result.starts_with("error:"), "{}", first.result);
+            for _ in 1..5 {
+                let r = f.ctrl.process(&req);
+                assert_eq!(r.result, first.result, "rec.result accurate every attempt");
+            }
+            // EventLog coalesces identical lines with repeat count `n`; summing
+            // `n` counts actual `add_event` calls (what ring/OTLP/stderr saw).
+            let err_count = || {
+                f.telem
+                    .events()
+                    .iter()
+                    .filter(|e| e.level == "error" && e.message.contains("max_power=0"))
+                    .map(|e| u64::from(e.n))
+                    .sum::<u64>()
+            };
+            assert_eq!(
+                err_count(),
+                1,
+                "identical failed zero errors throttled to 1/10s"
+            );
+
+            // Outside water_hold the exact same failed zero writes are NOT throttled.
+            f.telem.update_can(|c| c.water_wet_hold = false);
+            for _ in 0..2 {
+                let r = f.ctrl.process(&req);
+                assert_eq!(r.result, first.result);
+            }
+            assert_eq!(err_count(), 3, "non-water failures still unthrottled");
+        }
     }
 }
