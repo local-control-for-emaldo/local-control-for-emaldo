@@ -1,4 +1,89 @@
-## Unreleased
+## v0.40.8 — 2027-01-01
+
+Patch release: merge **PR #87** (cabinet water-leak interlock) together with its
+pre-release safety follow-ups below and **PR #87**'s earlier safety rework,
+add **Phone** planner `threshold_source` (radio buttons in web UI), and include
+the SE4 phone-plan archive cross-check docs. Builds on `v0.40.7` (which includes
+the vendor lockout script/Debian APT switch, protection banner and merged PRs
+#84/#85/#86 with their review fixes).
+
+- **Independent post-merge safety-review fixes on water/CAN/EV paths
+  (`B1`, `B2`, `B3` + heat-film, CAN `POLLERR`, EV Stop flood, updater guard):**
+  - **B1 — 0 W stops never blocked by snapshot:** Gate 5 `ensure_snapshot` now
+    exempts genuine all-zero family setpoint stops (`is_all_zero_setpoint`:
+    `0x0FD8`/`0xFE1D` effective value `== 0` and zero/absent phase offsets).
+    A missing or unwritable `prerollback.json` (ENOSPC, read-only dir, failed
+    snapshot read) can no longer prevent `SAFETY_SOURCE` or `deadman` 0 W from
+    reaching the Modbus bus on HiSolar or BST (where `0xFE1D=0` is the sole
+    stop layer). Non-zero setpoints and `0` base with non-zero offsets still
+    require snapshots. Failed all-zero write `error` events during water hold
+    are event-throttled to once per 10 s per identical result without changing
+    `rec.result`, `last_result`, journaling or retry timing. Tested on real
+    `Controller` + PTY Modbus fake banks for HiSolar and BST with forced
+    `ENOTDIR` snapshot write failure.
+  - **B2 — cabinet roster convergence and type-9 silence fail-safe:** removed
+    the one-way `startup_known` latch. `water_startup_hold` now requires **2**
+    type-5 discovery passes (confirmation pass at 3 s) plus **10 s** monotonic
+    settle plus fresh dry from every `eff = known_roster - allow_absent`
+    cabinet before releasing, and starts false again on poller/socket restart
+    (`hold_startup_on_can_link_loss` raises it immediately on `run_loop` error
+    before the 5 s reconnect sleep without touching `water_since`).
+    `expected_water`/`known_roster` is a monotonic union of persisted
+    `water_hold.json` `expected_cabinets` (persisted unfiltered in full),
+    `expected_bak_seats`, all discovery cabinet IDs (incl. `mask==0`),
+    non-fallback packs and type-9 answerers, so cabinets missed by one pass or
+    listed absent are never forgotten (`allow_absent` filtering is live config
+    only). Added `can.water_silence_hold` (included in `water_hold()`, new JSON
+    field with `#[serde(default)]`): engages when an expected cabinet goes
+    >25 s (`CABINET_FRESH`) without a fresh answer (past startup release),
+    enforcing verified 0 W, non-zero setpoint refusal and EV stop/block and
+    preventing switch wake **without** setting `water_since`/`water_wet_hold`.
+    Already-ON switches are switched OFF (with read-back verify and ≤5 s
+    re-assert) after **60 s** continuous silence (`SILENCE_SWITCH_OFF_SECS`),
+    and silence holds clear after **30 s** continuous all-fresh-dry
+    (`SILENCE_DRY_CLEAR_SECS`) or immediately on `allow_absent` config changes
+    with no remaining non-fresh expected cabinet (never clears active alarms
+    on empty `eff`). `allow_unmonitored_wake = true` now explicitly bypasses
+    both startup and silence unmonitored holds (docs updated), never wet or
+    confirmed water alarms. Power Store/BST behavior and pre-alarm wet rules
+    unchanged.
+  - **B3 — bounded, water-cancellable EV serial poll and Stop flood throttle:**
+    new `ev::read_once_until` checks water abort before serial open, between
+    records and before/after every ≤50 ms read slice (and caps slices by the
+    3 s `EV_READ_MAX_BUDGET` < 10 s switch-off delay); per-transaction timeout
+    clamped to **100..=800 ms** (`ev_timeout_ms` 2000 no longer blocks 14 s).
+    `tick` runs `water_safety_gate` immediately after the read returns before
+    any session adoption, current/start policy or `publish_reading`. During
+    water hold, queued `Action::Stop` commands only call the throttled
+    `water_safety_gate` (serial stop interval **2 s**, `writes.log` journal
+    **30 s** per result key) via `handle_water_queued_stop` — never
+    `handle_command`, direct `send_water_stop`, per-command flash writes or
+    per-command events — and every `Stop` reply is sent immediately. Mid-read
+    abort yields `online=false`, `error="aborted: water protection hold"` and
+    zero post-abort request frames. Stress-tested with 500-command floods and
+    PTY serial scripts (repeated 5 rounds in parallel).
+  - **Heat-film OFF (not frozen ON) during water:** `heat_film_water_tick` runs
+    on every loop round even when `got.is_empty()`, sends
+    `heat_film_off_frame()` immediately on entry and every **10 s** to known
+    pack targets during `water_hold`, resets film tracking to off so post-water
+    cooldown applies, and never calls `hfilm.drive` (never turns ON) during
+    water. Read-only sends nothing and logs a dry-run note once per 60 s max.
+  - **CAN `POLLERR` no-spin and clean socket reopen:** `classify_poll_revents`
+    returns `Err` on `POLLNVAL`, `POLLERR` and `POLLHUP` without `POLLIN` (and
+    `CanSocket::recv` returns `Ok(None)` immediately on `rc==0` timeout), so
+    bus-off/interface-down events exit `poll_once_collect`/`poll_cabinets`/
+    `discover_pass` and `run_loop` via `?` to `start`'s throttled **5 s** sleep
+    and socket reopen instead of spinning at 100% CPU inside poll loops.
+  - **Software-update guard and rollback timer cannot wedge or roll back into
+    water:** `Updater::check_water_allowed` now uses
+    `CanState::water_update_block()` (`water_since != 0 || water_wet_hold`), so
+    startup-only and silence-only holds do not block installing a fix binary
+    (`init_water_boot` re-applies holds synchronously before policy/sleep on
+    restart). `should_rollback_binary` / `report_healthy_later` reports healthy
+    at 60 s whenever `water_hold()` is active or config enables CAN water
+    monitoring, preventing the 360 s timer from restoring a pre-water binary
+    just because water state updates skip `updated_at`.
+
 
 - **Theories doc updated with independent 4-month SE4 phone-plan archive cross-check (`docs/VENDOR_PRICE_THRESHOLDS.md`).**
   Cross-checked an archive shared by a second SE4 user (referred to strictly by

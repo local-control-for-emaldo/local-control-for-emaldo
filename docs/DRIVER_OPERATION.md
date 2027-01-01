@@ -662,7 +662,7 @@ v2.36.8).
   on, Modbus bus writes are off (`bus_enabled = false` / `simulate`), or no MCU
   inverter switch nodes exist / BST family is configured.
 
-### Three layers of water state (all timing monotonic)
+### Water interlock layers (all timing monotonic)
 
 All confirm, grace, freshness and dry timers use `std::time::Instant`
 (monotonic), never wall-clock `now_unix`, so NTP/RTC jumps cannot skip the
@@ -692,12 +692,24 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
    - **EV charger at once:** the built-in EV controller stops any active or
      waking session with a bounded stop (port-lock wait ≤ 800 ms, serial
      timeout ≤ 800 ms) and aborts `Waking` immediately. Water is checked
-     before serial `read_once`, before `ev_enable_sysfs`, before active-session
-     current changes and before draining non-urgent commands (200 ms loop
-     slices in normal mode; bounded 32-command refusal batches during water,
-     so even a command flood or a long `ev_poll_interval_secs` — clamped to
-     `1..=30` — cannot delay the stop, including during the 20 s startup
-     `settle_until`). `ev_enable_sysfs` never writes `inverter_* = 1` during
+     before serial polling, before `ev_enable_sysfs`, before active-session
+     current changes and before draining non-urgent commands. Serial polling
+     uses `ev::read_once_until` with a **3 s overall budget**
+     (`EV_READ_MAX_BUDGET`, well below the 10 s switch-off grace), per-transaction
+     timeout `ev_timeout_ms` clamped to **100..=800 ms**, and `abort` checks
+     before serial open, between records/retries and inside every ≤50 ms read
+     slice — a stalled gun cannot block EV water stop past the 10 s switch-off
+     budget. `water_safety_gate` runs **immediately after the poll returns**
+     before session adoption, auto current/start/stop logic or publishing
+     readings. During water hold, queued `Stop` commands never call
+     `handle_command` or touch serial/flash themselves: all go through the
+     throttled `water_safety_gate` (serial stop at most every **2 s** plus on
+     first entry; `writes.log` flash journal at most once per **30 s** per
+     result key), and every queued `Stop` reply is answered immediately with
+     non-`Stop` commands refused without serial or flash I/O in bounded
+     32-command batches every 10 ms. Even a 10,000-command flood or a long
+     `ev_poll_interval_secs` (clamped to `1..=30`) cannot delay water stop or
+     fill `writes.log`, including during the 20 s startup `settle_until`. `ev_enable_sysfs` never writes `inverter_* = 1` during
      any water hold and re-checks water immediately before `0x0FD3 = 1`; on
      BST it never sends `0x0FD3` at all. Sidecar `mcu_control` bursts that
      re-enable the EV gun are also paused during water holds.
@@ -712,6 +724,16 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
      the rail or policy silence (dead-man). `power_cycle` is non-blocking in
      the sleep tick (5 s off window handled by `tick`), refuses to start during
      water and re-checks water on fresh state right before driving switches on.
+   - **0 W stops never blocked by snapshot (Gate 5):** an all-zero family
+     setpoint write (`0x0FD8` HiSolar / `0xFE1D` BST = `0` after hard-limit
+     check, with zero/absent `phase_offsets`) is exempt from `ensure_snapshot()`
+     so a missing/unwritable `prerollback.json` (ENOSPC, read-only dir or failed
+     snapshot FC03 read) can never stop policy or `deadman` 0 W from reaching
+     the bus (critical on BST where `0xFE1D=0` is the sole stop layer). Non-zero
+     setpoints (and `0` base with non-zero phase offsets) still require the
+     snapshot. Failed 0 W write `error` events during water hold are throttled
+     to once per 10 s per identical result without changing `rec.result` or
+     retry cadence.
    - **0 W enforcement independent of `sleep.sleeping`:** while physical
      switch-off is not verified (pending grace, silent kernel write drop,
      failed read-back, missing nodes), `policy` keeps enforcing family-correct
@@ -732,8 +754,13 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
    auto-reset watchdog](#open-gate-concurrent-open-bugs-and-keep-alive-auto-reset-watchdog)).
    `poll_mcu` skips `assert_inverters_on` during any water hold even if
    `sleep.sleeping` is still false. The active CAN poller also inhibits
-   charge-MOS closing (`7E D3 01 05`), proactive current-limit changes and
-   heat-film frames while `water_hold` is active.
+   charge-MOS closing (`7E D3 01 05`) and proactive current-limit changes
+   while `water_hold` is active. For heat films it does **not** merely freeze
+   current state: on every water hold (even when BAK pack replies `got` are
+   empty) it commands `heat_film_off_frame()` immediately on entry and re-sends
+   every **10 s** to the known pack targets (union of `packs`,
+   `can.expected_seats` and last non-empty targets), never sending heat-film
+   ON. Read-only mode sends nothing and logs one throttled dry-run note.
 
 ### Dry clear and expected cabinet roster
 
@@ -763,11 +790,18 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
   assembler state preserved) and the dedicated type-9 poll window. Early exit
   counts only requested cabinets. Type-7 `position == 0` frames are never
   decoded as packs.
-- **CAN socket errors:** `CanSocket::recv` retries on `EINTR`; receive errors
-  propagate out of `run_loop` to `start`, which sleeps **5 s** before
-  reopening the socket (and throttles reconnect error events to once/min).
-  `can.active_poll` stays true across reconnects so `bank_ready` fails closed
-  on stale/missing packs rather than turning optimistic on socket failure.
+- **CAN socket errors / `POLLERR`:** `classify_poll_revents` maps `POLLNVAL`
+  always to `Err`, `POLLERR`/`POLLHUP` without `POLLIN` to `Err` (no `Ok(None)`
+  microsecond tight-spin at 100% CPU on interface-down/bus-off), and timeout
+  (`rc == 0`) to `Ok(None)`. Receive/discovery errors (`discover_pass` `?`)
+  exit `run_loop` immediately; `start` then calls
+  `hold_startup_on_can_link_loss` (re-engaging fail-closed `water_startup_hold`
+  via `update_no_ts` unless `allow_unmonitored_wake`, preserving `water_since`)
+  and sleeps **5 s** before reopening `CanSocket` with a fresh `WaterWatch`
+  (persisted `water_hold.json` keeps confirmed alarms and the full expected
+  roster; `water_startup_hold` holds 0 W and refuses non-zero setpoints until
+  startup settles and all expected cabinets report fresh dry again).
+  `can.active_poll` stays true so `bank_ready` fails closed on stale packs.
 - **Permanently absent cabinet (`policy.water.allow_absent_cabinets`):**
   default is fail closed — silence alone never drops a cabinet. For a cabinet
   physically removed or permanently broken, the operator can list its ID(s)
@@ -775,11 +809,17 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
   cabinets are then excluded from type-9 `poll_roster`, pruned from
   `can.cabinets` telemetry by `set_cabinets`, and excluded from wet and dry
   expectations. All remaining expected cabinets must still satisfy every
-  wet/dry/startup rule. (Note `water_wet_hold` and `water_startup_hold` are
-  computed from validated answers and ignore `allow_absent` cabinets; an old
-  `last_answer` on an absent cabinet no longer drives the interlock.)
+  rule. The effective expected set is `eff = known_roster - allow_absent`
+  (where `known_roster` persists every known expected cabinet unfiltered by
+  `allow_absent` so removing an ID from config immediately re-applies its
+  requirement); `eff` drives `water_wet_hold`, `water_startup_hold`,
+  `water_silence_hold` and the 10-minute dry clear. Silence holds clear
+  immediately when `allow_absent_cabinets` changes leave no remaining non-absent
+  expected cabinet lacking fresh data, but a confirmed `water_since` alarm
+  never clears on an empty `eff` (you cannot clear an active leak alarm by
+  declaring every cabinet absent).
 
-### Startup and restart interlock
+### Startup, silence and restart interlock
 
 - **Fail-closed startup hold (`can.water_startup_hold`):** on a `can_poll` unit
   with water monitoring enabled (and unless `policy.water.allow_unmonitored_wake`
@@ -788,29 +828,95 @@ human/HA timestamp of a confirmed alarm (`0` = no alarm).
   start (and `can_poll::start` also calls it idempotently). While it is true:
   - `SleepController` never wakes switches that are off — **there is no 30 s
     blind-wake timeout** (it holds off indefinitely through CAN failure);
-  - `policy` holds 0 W and `Controller` refuses non-zero setpoints from any
-    source, even if MCU auto-turned switches ON during downtime and packs
-    answer before water is known.
-  - It releases only once every expected cabinet has reported fresh dry since
-    startup (`startup_known` latches true once, so a later mid-run CAN drop
-    does not re-latch the startup flag; an active alarm's dry timer still
-    resets on silence). Operator overrides:
-    `policy.water.allow_unmonitored_wake = true` (skip fail-closed startup
-    gate explicitly) or `allow_absent_cabinets` for specific absent cabinets.
+  - `policy` holds verified family 0 W and `Controller` refuses non-zero
+    setpoints from any source, even if MCU auto-turned switches ON during
+    downtime and packs answer before water is known (switches already
+    physically ON are held at enforced 0 W until alarm/silence switch-off
+    criteria apply).
+  - It releases only when **all** of:
+    1. at least **`STARTUP_DISCOVERY_ROUNDS = 2`** type-5 discovery passes have
+       completed on this poller run (`run_loop` does a confirmation discovery
+       after `STARTUP_CONFIRM_DISC_SECS = 3 s`, then every 60 s; `observe`
+       receives the completed round count via `set_discovery_rounds`), and
+    2. at least **`STARTUP_SETTLE = 10 s`** monotonic time has elapsed since
+       the first `WaterWatch::observe` on this run (`first_observe_at`), and
+    3. every non-absent expected cabinet in `eff` has a **fresh dry** reading
+       (`>= 620`, monotonic age `<= CABINET_FRESH = 25 s`).
+    `startup_released` starts false on every new `WaterWatch` instance (process
+    start or socket reopen) and never bypasses later silence holds — there is
+    no one-way `startup_known` override that ignores newly discovered or
+    newly silent cabinets.
+- **Mid-run type-9 silence hold (`can.water_silence_hold`):** after startup has
+  released on this poller run, if any non-absent expected cabinet lacks a
+  fresh type-9 answer (never answered or last answer monotonic age
+  `> CABINET_FRESH = 25 s`, i.e. at least ~2 missed 10 s rounds — normal
+  healthy answer refresh gap is ~14.5–15 s max against 25 s freshness, leaving
+  ~10 s margin so a single dropped reply never trips):
+  - `water_silence_hold` engages immediately and is included in `water_hold()`,
+    so policy enforces verified 0 W, `Controller` refuses non-zero setpoints
+    and phase offsets, `bank_ready` is false, EV's `water_safety_gate` stops and
+    blocks charging, and `SleepController` never wakes switches (already-off
+    switches stay off with ≤5 s re-assert).
+  - **Pure silence never sets `water_since` or `water_wet_hold`** — CAN silence
+    is not reported to cloud/HA `0x0D` water as a confirmed wet leak (HA water
+    binary sensor stays driven by `can/water_since`), and UI `water_status` /
+    sleep reason reports `"cabinet water status unconfirmed (CAN type-9 silence)"`.
+  - **Physical switch-off of already-ON switches:** switches already ON stay
+    ON at enforced 0 W for a monotonic grace of **`SILENCE_SWITCH_OFF_SECS = 60 s`**
+    of continuous silence (`water_switch_after = unmonitored_start + 60 s`),
+    then `SleepController` drives switches off and verifies read-back `0` on
+    all nodes, holding them off with ≤5 s re-assert.
+  - **Dry hysteresis:** the silence hold clears only after
+    **`SILENCE_DRY_CLEAR_SECS = 30 s`** of continuous `all_fresh_dry` from every
+    `eff` cabinet (`water_switch_after` is `None` during hysteresis and
+    already-off switches remain held off); re-silence resets the 30 s clock.
+    It can also clear immediately when `allow_absent_cabinets` changes leave
+    no remaining non-absent expected cabinet lacking fresh data.
+  - Last-known wet still wins over silence: a cabinet whose last reading was
+    `< 620` stays in `wet_cabs` (`water_wet_hold` and `WATER_CONFIRM` path take
+    precedence), and an active confirmed `water_since` alarm still follows the
+    strict `WATER_DRY = 600 s` fresh-dry clear rule (silence resets `dry_since`).
+  - `allow_unmonitored_wake = true` bypasses both unmonitored holds
+    (`water_startup_hold` and `water_silence_hold`), and never bypasses
+    `water_wet_hold` or confirmed `water_since` alarms. New JSON telemetry field
+    `can.water_silence_hold` (`#[serde(default)]`, default `false`) exposes
+    silence hold state; `can.water_hold` remains a Rust method (not a JSON key).
 - **Persisted water hold (`water_hold.json`, next to `config.json`):** written
-  atomically (temp + rename) on alarm raise, roster change and clear. On
-  startup with water monitoring enabled, a persisted `active: true` hold
-  restores `water_since` immediately with `water_switch_after` set to now
-  (switch-off due **immediately**, because MCU auto-wakes switches 15–20 s
-  after the driver's last off write during downtime) and still requires full
-  10 min continuous fresh dry from every expected cabinet to clear. While the
-  driver is stopped nobody holds switches off (they can come on at setpoint 0);
-  the restored driver switches them off and holds 0 W again.
-- **Software update deferral:** `Updater` holds telemetry and
-  `Updater::install` refuses (before any network download, and again after
-  downloads/test-run immediately before arming rollback and swapping the
-  binary) whenever `can.water_hold()` is active — restarting the service
-  mid-alarm would leave switches unheld while the MCU auto-wakes them.
+  atomically (temp + rename). `expected_cabinets` always stores the **full
+  unfiltered `known_roster`** (before `allow_absent_cabinets` filtering) so a
+  cabinet is never forgotten by persisting while it was declared absent or
+  silent, and `!monitoring` saves `active: false` while keeping
+  `expected_cabinets`. On startup with water monitoring enabled, a persisted
+  `active: true` hold restores `water_since` immediately with
+  `water_switch_after` set to now (switch-off due **immediately**, because MCU
+  auto-wakes switches 15–20 s after the driver's last off write during
+  downtime) and still requires full 10 min continuous fresh dry from every
+  expected cabinet to clear (`WaterWatch` also has a belt-and-braces restore if
+  `last_persist.active` is true while telemetry `water_since == 0`, and an
+  in-memory active `water_since` survives `WaterWatch` socket restarts via
+  `cur_can.water_since`). While the driver is stopped nobody holds switches
+  off; the restarted driver restores holds and switches them off.
+- **Software update guard and rollback timer:** `Updater` uses
+  `CanState::water_update_block()` = `water_since != 0 || water_wet_hold`
+  (refusing before download and again before swap/restart) — **confirmed water
+  alarms and wet holds block updates**, where stopping the driver would leave
+  wet-cabinet switches unheld while MCU auto-wakes them. Startup-only and
+  silence-only holds (`water_startup_hold` / `water_silence_hold` without wet
+  alarm) do **not** block updates, so an offline cabinet cannot trap the unit
+  on an old binary forever (`init_water_boot` re-establishes holds synchronously
+  before policy/sleep on restart). Trade-off: restarting `lce-driver` during a
+  startup/silence-only hold briefly pauses driver switch re-assertion while
+  stopped (MCU can auto-wake in ~15–20 s; default `lce-driver` `ExecStartPre`
+  zeroes setpoints on start), so avoid non-essential updates during holds.
+  - The armed 360 s updater rollback timer (`should_rollback_binary` in
+    `report_healthy_later`) writes the `update-healthy` marker at 60 s whenever
+    live `water_hold()` is active **or** persisted config has
+    `hardware.can_poll && policy.water.enabled` (`can_water_monitoring_from_file`
+    reads `Updater.dir/config.json`), even though water telemetry updates via
+    `update_no_ts` and leaves `updated_at` stale. It never rolls back to a
+    pre-water binary merely because `updated_at` was not bumped by water state;
+    a process crash before 60 s (timer never gets healthy marker) or genuinely
+    stale non-water telemetry still rolls back.
 
 ### Power Store / BST stop strategy (no MCU switch isolation)
 

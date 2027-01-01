@@ -1145,15 +1145,21 @@ pub struct WaterConfig {
     pub enabled: bool,
     /// Cabinet IDs explicitly declared absent by the operator (e.g. a
     /// permanently removed or broken cabinet): they are not polled for type-9
-    /// status, their old telemetry entry is pruned, and their silence or last
-    /// reading does not block startup wake or reset the 10-minute dry timer.
-    /// Every other expected cabinet must still report fresh dry. Empty by
-    /// default — never silently drop a cabinet on silence alone.
+    /// status, their old telemetry entry is pruned, and they are excluded from
+    /// the effective expected roster (`eff`) for wet, startup, silence and
+    /// 10-minute dry-clear checks. Declaring a silent cabinet absent releases
+    /// its contribution to startup/silence holds as long as other non-absent
+    /// expected cabinets are fresh dry (an active `water_since` alarm never
+    /// clears on an empty `eff`). Empty by default — never silently drop a
+    /// cabinet on silence alone; also persisted inside full `known_roster`
+    /// so removing an ID from this list re-applies its requirement.
     pub allow_absent_cabinets: Vec<u8>,
-    /// Explicit operator override for fail-closed startup: allow waking
-    /// switches that were off at startup (and non-zero setpoints) before every
-    /// expected cabinet has reported fresh dry. Default false (fail closed —
-    /// a wet cabinet with no CAN reply can otherwise be woken blindly).
+    /// Explicit operator override for unmonitored (non-wet) holds: bypasses
+    /// both the fail-closed startup hold (`water_startup_hold`) and mid-run
+    /// type-9 silence holds (`water_silence_hold`) — allowing switch wake and
+    /// non-zero setpoints without fresh dry status from every expected cabinet.
+    /// NEVER bypasses `water_wet_hold` (sensor < 620) or a confirmed
+    /// `water_since` alarm. Default false (fail closed on unmonitored cabinets).
     pub allow_unmonitored_wake: bool,
 }
 
