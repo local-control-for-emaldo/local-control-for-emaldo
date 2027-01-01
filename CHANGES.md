@@ -60,8 +60,13 @@ the vendor lockout script/Debian APT switch, protection banner and merged PRs
     `handle_command`, direct `send_water_stop`, per-command flash writes or
     per-command events — and every `Stop` reply is sent immediately. Mid-read
     abort yields `online=false`, `error="aborted: water protection hold"` and
-    zero post-abort request frames. Stress-tested with 500-command floods and
-    PTY serial scripts (repeated 5 rounds in parallel).
+    zero post-abort request frames. Commands already dequeued inside the water
+    drain batch after the hold has cleared re-check live `water_hold()` and go
+    through `service_normal_command` (which itself re-checks
+    `water_safety_gate`) instead of returning a stale
+    `"refused: water protection hold"`. Stress-tested with 500-command floods,
+    drain-clear races and PTY serial scripts (including full-suite runs under
+    4-core CPU overload).
   - **Heat-film OFF (not frozen ON) during water:** `heat_film_water_tick` runs
     on every loop round even when `got.is_empty()`, sends
     `heat_film_off_frame()` immediately on entry and every **10 s** to known
