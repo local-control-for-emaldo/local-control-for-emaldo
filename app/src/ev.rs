@@ -326,6 +326,47 @@ pub struct EvGun {
     timeout: Duration,
 }
 
+/// Error text used when a bounded read is cancelled by its `abort` predicate.
+const READ_ABORT_ERROR: &str = "aborted: water protection hold";
+
+/// Internal outcome of a transaction that can also be cancelled or cut off by
+/// an overall wall-clock deadline. `Ev` carries ordinary protocol/I/O failures;
+/// cancellation and deadline expiry are distinct so best-effort status records
+/// never swallow them and continue polling a charger during a water alarm.
+#[derive(Debug)]
+enum TxFailure {
+    Ev(EvError),
+    Aborted,
+    Deadline,
+}
+
+impl From<EvError> for TxFailure {
+    fn from(e: EvError) -> Self {
+        TxFailure::Ev(e)
+    }
+}
+
+impl TxFailure {
+    fn into_legacy(self) -> EvError {
+        match self {
+            TxFailure::Ev(e) => e,
+            // Legacy callers pass no overall deadline and an always-false abort
+            // closure, so neither variant is reachable from those paths.
+            TxFailure::Aborted | TxFailure::Deadline => EvError::Timeout,
+        }
+    }
+}
+
+fn read_gate(deadline: Option<Instant>, abort: &dyn Fn() -> bool) -> Result<(), TxFailure> {
+    if abort() {
+        return Err(TxFailure::Aborted);
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(TxFailure::Deadline);
+    }
+    Ok(())
+}
+
 impl EvGun {
     pub fn open(port: &str, baud: u32, timeout: Duration) -> Result<EvGun, String> {
         Ok(EvGun {
@@ -335,38 +376,92 @@ impl EvGun {
     }
 
     fn transact(&mut self, req: &[u8]) -> Result<Response, EvError> {
-        std::thread::sleep(crate::modbus::frame_gap());
+        self.transact_with(req, None, &|| false)
+            .map_err(TxFailure::into_legacy)
+    }
+
+    /// One request/response exchange whose every blocking read slice is capped
+    /// both by `self.timeout` (per transaction, starting after TX drain, matching
+    /// legacy `transact`) and by the overall `deadline`, if given.
+    ///
+    /// `abort` is checked before the inter-frame delay, immediately before the
+    /// request write, after TX drain, and before and after every `read_timeout`
+    /// slice. Partial/garbled replies therefore cannot spin past either limit,
+    /// and a cancelled read never writes another request frame after `abort()`.
+    fn transact_with(
+        &mut self,
+        req: &[u8],
+        deadline: Option<Instant>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Response, TxFailure> {
+        read_gate(deadline, abort)?;
+        let mut gap = crate::modbus::frame_gap();
+        if let Some(d) = deadline {
+            gap = gap.min(d.saturating_duration_since(Instant::now()));
+        }
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
+        read_gate(deadline, abort)?;
         self.port.flush_rx();
+        read_gate(deadline, abort)?;
         self.port.write_all(req).map_err(EvError::Io)?;
         if !self.port.drain_tx() {
-            return Err(EvError::Io("tx did not drain".into()));
+            return Err(EvError::Io("tx did not drain".into()).into());
         }
-        let deadline = Instant::now() + self.timeout;
+        read_gate(deadline, abort)?;
+        let tx_deadline = Instant::now() + self.timeout;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 128];
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            read_gate(deadline, abort)?;
+            let now = Instant::now();
+            let mut left = tx_deadline.saturating_duration_since(now);
             if left.is_zero() {
-                return Err(EvError::Timeout);
+                return Err(EvError::Timeout.into());
             }
-            let wait = left.min(Duration::from_millis(200));
+            if let Some(d) = deadline {
+                left = left.min(d.saturating_duration_since(now));
+                if left.is_zero() {
+                    return Err(TxFailure::Deadline);
+                }
+            }
+            // Bounded reads poll in short slices so `abort()` interrupts an
+            // unanswered or partially-answered transaction promptly. Legacy
+            // callers keep their exact 200 ms slice cadence.
+            let max_slice = if deadline.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(200)
+            };
+            let wait = left.min(max_slice);
             let n = match self.port.read_timeout(&mut chunk, wait) {
                 Ok(n) => n,
                 Err(e) if e == "timeout" => 0,
-                Err(e) => return Err(EvError::Io(e)),
+                Err(e) => return Err(EvError::Io(e).into()),
             };
+            read_gate(deadline, abort)?;
             buf.extend_from_slice(&chunk[..n]);
             match parse_response(&buf, req) {
                 Ok((resp, _)) => return Ok(resp),
                 Err(EvError::Timeout) => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
     }
 
     pub fn read_identity(&mut self) -> Result<Identity, EvError> {
-        let firmware = self.transact(&read_record(REC_FIRMWARE))?;
-        let serial = self.transact(&read_record(REC_SERIAL))?;
+        self.read_identity_with(None, &|| false)
+            .map_err(TxFailure::into_legacy)
+    }
+
+    fn read_identity_with(
+        &mut self,
+        deadline: Option<Instant>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Identity, TxFailure> {
+        let firmware = self.transact_with(&read_record(REC_FIRMWARE), deadline, abort)?;
+        let serial = self.transact_with(&read_record(REC_SERIAL), deadline, abort)?;
         Ok(Identity {
             serial: decode_text_record(&serial.data).ok_or(EvError::BadLength)?,
             version: decode_text_record(&firmware.data).ok_or(EvError::BadLength)?,
@@ -374,23 +469,38 @@ impl EvGun {
     }
 
     pub fn read_status(&mut self) -> Result<GunStatus, EvError> {
-        let state = self.transact(&read_record(REC_STATE))?;
-        let max_current = self.transact(&read_max_current())?;
-        let error = self.transact(&read_record(REC_ERROR))?;
+        self.read_status_with(None, &|| false)
+            .map_err(TxFailure::into_legacy)
+    }
+
+    fn read_status_with(
+        &mut self,
+        deadline: Option<Instant>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<GunStatus, TxFailure> {
+        let state = self.transact_with(&read_record(REC_STATE), deadline, abort)?;
+        let max_current = self.transact_with(&read_max_current(), deadline, abort)?;
+        let error = self.transact_with(&read_record(REC_ERROR), deadline, abort)?;
         // Block and measurement records are only served once a session is
         // active; on an idle gun they time out. Read them best-effort so a
-        // healthy idle charger still yields a status.
-        let block = self.transact(&read_record(REC_STATUS_BLOCK)).ok();
+        // healthy idle charger still yields a status — but never swallow an
+        // abort or overall deadline into another serial transaction.
+        let block = match self.transact_with(&read_record(REC_STATUS_BLOCK), deadline, abort) {
+            Ok(b) => Some(b),
+            Err(TxFailure::Ev(_)) => None,
+            Err(cancel) => return Err(cancel),
+        };
         let mut measurements: Option<[&Response; 6]> = None;
         let mut meas_buf: Vec<Response> = Vec::with_capacity(6);
         let mut all = true;
         for rec in REC_MEASUREMENTS {
-            match self.transact(&read_record(rec)) {
+            match self.transact_with(&read_record(rec), deadline, abort) {
                 Ok(r) => meas_buf.push(r),
-                Err(_) => {
+                Err(TxFailure::Ev(_)) => {
                     all = false;
                     break;
                 }
+                Err(cancel) => return Err(cancel),
             }
         }
         if all && meas_buf.len() == 6 {
@@ -398,6 +508,7 @@ impl EvGun {
             measurements = Some(refs);
         }
         GunStatus::from_core(&state, &max_current, &error, block.as_ref(), measurements)
+            .map_err(TxFailure::Ev)
     }
 
     pub fn set_max_current(&mut self, amps: u8) -> Result<Response, EvError> {
@@ -421,6 +532,9 @@ impl EvGun {
     }
 }
 
+/// Best-effort full gun read with the exact historical non-gated behavior and
+/// per-transaction timeout semantics (no overall deadline, `abort` always
+/// false) for non-safety callers such as the CLI `--ev-probe` diagnostic.
 pub fn read_once(port: &str, baud: u32, timeout: Duration) -> Reading {
     let mut r = Reading {
         at: crate::telemetry::now_unix(),
@@ -446,6 +560,84 @@ pub fn read_once(port: &str, baud: u32, timeout: Duration) -> Reading {
             r.status = Some(s);
         }
         Err(e) => r.error = Some(e.to_string()),
+    }
+    r
+}
+
+/// Bounded, cancellable `read_once` for safety-critical callers.
+///
+/// - Never opens the serial port and writes zero bytes if `abort()` is already
+///   true (or `deadline` has already passed) on entry, or if `abort()` becomes
+///   true immediately after open.
+/// - Uses `per_tx_timeout` per transaction (response budget after TX drain) and
+///   caps every blocking read slice by both that budget and `deadline`.
+/// - Checks `abort()` and `deadline` before every transaction (including inside
+///   best-effort block/measurement loops) and between read slices within a
+///   transaction.
+///
+/// Result semantics on cancellation: `online` is always `false` and `error` is
+/// `Some("aborted: water protection hold")`; `status` is left `None` (never a
+/// partial group), while `identity` is retained only if the complete two-record
+/// identity group finished before cancellation. On deadline expiry (without
+/// abort) `error` is `"timeout"` with the same complete-group field rule. Normal
+/// success and non-cancellation failures keep `read_once`'s exact semantics.
+pub fn read_once_until(
+    port: &str,
+    baud: u32,
+    per_tx_timeout: Duration,
+    deadline: Instant,
+    abort: &dyn Fn() -> bool,
+) -> Reading {
+    let mut r = Reading {
+        at: crate::telemetry::now_unix(),
+        ..Default::default()
+    };
+    let overall = Some(deadline);
+    if let Err(e) = read_gate(overall, abort) {
+        r.error = Some(match e {
+            TxFailure::Aborted => READ_ABORT_ERROR.into(),
+            _ => EvError::Timeout.to_string(),
+        });
+        return r;
+    }
+    let mut gun = match EvGun::open(port, baud, per_tx_timeout) {
+        Ok(g) => g,
+        Err(e) => {
+            r.error = Some(format!("open: {e}"));
+            return r;
+        }
+    };
+    if let Err(e) = read_gate(overall, abort) {
+        r.error = Some(match e {
+            TxFailure::Aborted => READ_ABORT_ERROR.into(),
+            _ => EvError::Timeout.to_string(),
+        });
+        return r;
+    }
+    match gun.read_identity_with(overall, abort) {
+        Ok(id) => r.identity = Some(id),
+        Err(TxFailure::Aborted) => {
+            r.error = Some(READ_ABORT_ERROR.into());
+            return r;
+        }
+        Err(TxFailure::Deadline) => {
+            r.error = Some(EvError::Timeout.to_string());
+            return r;
+        }
+        Err(TxFailure::Ev(e)) => {
+            r.error = Some(e.to_string());
+            return r;
+        }
+    }
+    match gun.read_status_with(overall, abort) {
+        Ok(s) if !abort() => {
+            r.online = true;
+            r.status = Some(s);
+        }
+        Ok(_) => r.error = Some(READ_ABORT_ERROR.into()),
+        Err(TxFailure::Aborted) => r.error = Some(READ_ABORT_ERROR.into()),
+        Err(TxFailure::Deadline) => r.error = Some(EvError::Timeout.to_string()),
+        Err(TxFailure::Ev(e)) => r.error = Some(e.to_string()),
     }
     r
 }
@@ -729,5 +921,291 @@ mod tests {
         assert_eq!(seen[0], hex("01 04 00 34 ce 41"));
         assert_eq!(seen[1], hex("01 04 00 35 0e 80"));
         assert_eq!(seen.last().unwrap(), &hex("01 10 00 30 00 01 c6 01"));
+    }
+
+    type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<(Instant, Vec<u8>)>>>;
+
+    struct ScriptedGunServer {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        requests: RequestLog,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ScriptedGunServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn script_frame(fc: u8, data: &[u8]) -> Vec<u8> {
+        let mut body = vec![SLAVE, fc, data.len() as u8];
+        body.extend_from_slice(data);
+        body.extend_from_slice(&crc_hi_first(&body));
+        body
+    }
+
+    fn full_gun_reply(req: &[u8]) -> Option<Vec<u8>> {
+        let write =
+            req[1] == FC_WRITE_MULTIPLE || (req[1] == FC_READ_HOLDING && req.get(4) == Some(&1));
+        if write {
+            return Some(req.to_vec());
+        }
+        if req[1] == FC_READ_HOLDING {
+            return Some(script_frame(FC_READ_HOLDING, &[0x10]));
+        }
+        match req[3] {
+            REC_FIRMWARE => {
+                let mut d = b"V1.0\r".to_vec();
+                d.resize(13, 0);
+                Some(script_frame(FC_READ_INPUT, &d))
+            }
+            REC_SERIAL => {
+                let mut d = b"EV0001\r".to_vec();
+                d.resize(13, 0);
+                Some(script_frame(FC_READ_INPUT, &d))
+            }
+            REC_STATE => Some(script_frame(FC_READ_INPUT, &[0x02])),
+            REC_ERROR => Some(script_frame(FC_READ_INPUT, &[0x00])),
+            REC_STATUS_BLOCK => Some(script_frame(FC_READ_INPUT, &[0, 0, 0, 0])),
+            r if REC_MEASUREMENTS.contains(&r) => Some(script_frame(FC_READ_INPUT, &[0, 0, 0, 0])),
+            _ => None,
+        }
+    }
+
+    /// Poll-driven PTY Modbus script server. Keeps its own slave fd open so the
+    /// master never sees hangup between client opens; records request arrival
+    /// instants and replies with `script` (None = stay silent).
+    fn spawn_scripted_gun<F>(script: F) -> (ScriptedGunServer, String)
+    where
+        F: Fn(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex};
+
+        let (mut master, path) = open_pty();
+        let keepalive = crate::serial::SerialPort::open(&path, 9600).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests: RequestLog = Arc::new(Mutex::new(Vec::<(Instant, Vec<u8>)>::new()));
+        let (s_stop, s_req) = (stop.clone(), requests.clone());
+        let handle = std::thread::spawn(move || {
+            let _keepalive = keepalive;
+            let mut pending = Vec::<u8>::new();
+            while !s_stop.load(SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 10) };
+                if rc <= 0 || pfd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let mut buf = [0u8; 256];
+                match master.read(&mut buf) {
+                    Ok(n) if n > 0 => pending.extend_from_slice(&buf[..n]),
+                    _ => continue,
+                }
+                while pending.len() >= 6 {
+                    let want = if pending[1] == FC_READ_INPUT { 6 } else { 8 };
+                    if pending.len() < want {
+                        break;
+                    }
+                    let req: Vec<u8> = pending.drain(..want).collect();
+                    s_req.lock().unwrap().push((Instant::now(), req.clone()));
+                    if let Some(reply) = script(&req) {
+                        if master.write_all(&reply).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        (
+            ScriptedGunServer {
+                stop,
+                requests,
+                handle: Some(handle),
+            },
+            path,
+        )
+    }
+
+    #[test]
+    fn read_once_until_pre_aborted_does_no_serial_io() {
+        use std::os::unix::io::AsRawFd;
+        let (master, path) = open_pty();
+        let t0 = Instant::now();
+        let r = read_once_until(
+            &path,
+            9600,
+            Duration::from_millis(200),
+            t0 + Duration::from_secs(5),
+            &|| true,
+        );
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+        assert!(!r.online);
+        assert!(r.identity.is_none() && r.status.is_none());
+        assert_eq!(r.error.as_deref(), Some("aborted: water protection hold"));
+
+        let mut pfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, 30) };
+        assert_eq!(pfd.revents & libc::POLLIN, 0, "bytes written on PTY master");
+    }
+
+    #[test]
+    fn read_once_until_abort_after_400ms_stops_further_transactions() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex};
+        // Answer identity and core status, then go silent on block/measurements
+        // so the read is still working through status transactions at 400 ms.
+        let (srv, path) = spawn_scripted_gun(|req| {
+            if req[1] == FC_READ_INPUT
+                && (req[3] == REC_STATUS_BLOCK || REC_MEASUREMENTS.contains(&req[3]))
+            {
+                return None;
+            }
+            full_gun_reply(req)
+        });
+        let requests = srv.requests.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let fired_at = Arc::new(Mutex::new(None::<Instant>));
+        let (f_flag, f_at) = (flag.clone(), fired_at.clone());
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            *f_at.lock().unwrap() = Some(Instant::now());
+            f_flag.store(true, SeqCst);
+        });
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(900);
+        let r = read_once_until(&path, 9600, Duration::from_millis(200), deadline, &|| {
+            flag.load(SeqCst)
+        });
+        let elapsed = t0.elapsed();
+        timer.join().unwrap();
+        drop(srv);
+        let abort_at = fired_at.lock().unwrap().expect("timer fired");
+
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "ended early: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(1200), "took {elapsed:?}");
+        assert!(!r.online);
+        assert_eq!(r.error.as_deref(), Some("aborted: water protection hold"));
+        let id = r.identity.expect("complete identity preserved");
+        assert_eq!(id.serial, "EV0001");
+        assert_eq!(id.version, "V1.0");
+        assert!(r.status.is_none(), "incomplete status must not be reported");
+
+        let reqs = requests.lock().unwrap();
+        assert!(!reqs.is_empty(), "gun saw requests before abort");
+        let after_flag = reqs.iter().filter(|(t, _)| *t >= abort_at).count();
+        assert!(
+            after_flag <= 1,
+            "at most one in-flight frame may arrive at/after abort: {after_flag} in {reqs:?}"
+        );
+        let well_after = reqs
+            .iter()
+            .filter(|(t, _)| *t >= abort_at + Duration::from_millis(100))
+            .count();
+        assert_eq!(well_after, 0, "new transactions after abort: {reqs:?}");
+    }
+
+    #[test]
+    fn read_once_until_abort_interrupts_partial_frame_read_loop() {
+        // Send an incomplete frame so transact stays in its internal read/retry
+        // loop instead of returning a protocol error; per-tx timeout is 2 s but
+        // abort at 200 ms must interrupt that loop promptly with no 2nd request.
+        let (srv, path) = spawn_scripted_gun(|_| Some(vec![1, 0x04, 13, b'V']));
+        let requests = srv.requests.clone();
+        let started = Instant::now();
+        let r = read_once_until(
+            &path,
+            9600,
+            Duration::from_secs(2),
+            started + Duration::from_secs(5),
+            &|| started.elapsed() >= Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        drop(srv);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "ended early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "abort did not cut loop: {elapsed:?}"
+        );
+        assert!(!r.online && r.identity.is_none() && r.status.is_none());
+        assert_eq!(r.error.as_deref(), Some("aborted: water protection hold"));
+        assert_eq!(requests.lock().unwrap().len(), 1, "only one request frame");
+    }
+
+    #[test]
+    fn read_once_until_deadline_caps_slow_transactions_and_stops_new_ones() {
+        // Every record answers after 120 ms (< per_tx_timeout 400 ms), so without
+        // an overall deadline the full 12-transaction read would take ~1.8 s.
+        // With a 900 ms overall deadline it must stop at 900 ms and write no new
+        // request after the deadline.
+        let (srv, path) = spawn_scripted_gun(|req| {
+            std::thread::sleep(Duration::from_millis(120));
+            full_gun_reply(req)
+        });
+        let requests = srv.requests.clone();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(900);
+        let r = read_once_until(&path, 9600, Duration::from_millis(400), deadline, &|| false);
+        let elapsed = started.elapsed();
+        drop(srv);
+
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "early return: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "overran deadline: {elapsed:?}"
+        );
+        assert!(!r.online && r.status.is_none());
+        assert_eq!(r.error.as_deref(), Some("timeout"));
+        assert!(r.identity.is_some(), "identity completed before 900 ms");
+        let reqs = requests.lock().unwrap();
+        assert!(reqs.len() < 12, "ran full transaction list: {}", reqs.len());
+        assert!(
+            reqs.iter()
+                .all(|(t, _)| *t <= deadline + Duration::from_millis(30)),
+            "requests issued past deadline: last at {:?}, deadline {deadline:?}",
+            reqs.last().map(|(t, _)| *t)
+        );
+    }
+
+    #[test]
+    fn read_once_wrapper_still_completes_happy_path_on_pty() {
+        let (srv, path) = spawn_scripted_gun(full_gun_reply);
+        let requests = srv.requests.clone();
+        let r = read_once(&path, 9600, Duration::from_millis(400));
+        drop(srv);
+        assert_eq!(r.error, None);
+        assert!(r.online);
+        let id = r.identity.unwrap();
+        assert_eq!(
+            (id.serial.as_str(), id.version.as_str()),
+            ("EV0001", "V1.0")
+        );
+        let s = r.status.unwrap();
+        assert_eq!(s.state, 0x02);
+        assert_eq!(s.max_current_a(), Some(16));
+        assert!(s.measurements_valid);
+        assert_eq!(requests.lock().unwrap().len(), 12, "2 identity + 10 status");
     }
 }
